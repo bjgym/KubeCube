@@ -68,18 +68,22 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	// left out so that a caller gets "not implemented" instead of the router's
 	// "not found", which reads like a wrong path.
 	group.POST(relative(agentapi.RenderMember()), toolNotImplemented(appv1.ToolRenderMember))
-	group.POST(relative(agentapi.ValidateChange()), toolNotImplemented(appv1.ToolValidateChange))
 	group.GET("/charts/:chart/versions", toolNotImplemented(appv1.ToolListChartVersions))
-	group.POST(relative(agentapi.ChangeSets()), toolNotImplemented(appv1.ToolSandboxApply))
-	group.POST("/sandbox/changesets/:changeset/rollback", toolNotImplemented(appv1.ToolSandboxRollback))
-	group.POST(relative(agentapi.SmokeTests()), toolNotImplemented(appv1.ToolRunSmokeTest))
-	group.DELETE(relative(agentapi.Sandbox()), toolNotImplemented(appv1.ToolDestroySandbox))
-	group.POST(relative(agentapi.ChangeRequests()), toolNotImplemented(appv1.ToolProposeChange))
-	group.POST(relative(agentapi.PermissionRequests()), toolNotImplemented(appv1.ToolRequestPermission))
-	group.GET(relative(agentapi.Requests()), toolNotImplemented(appv1.ToolListRequests))
-	group.GET("/requests/:id", toolNotImplemented(appv1.ToolGetRequest))
-	group.POST("/requests/:id/await", toolNotImplemented(appv1.ToolAwaitRequest))
-	group.POST("/requests/:id/cancel", toolNotImplemented(appv1.ToolCancelRequest))
+
+	// The sandbox write path: what a sandbox session applies, returns to and
+	// checks, and what hands a validated change to a person.
+	AddSandboxApisTo(group)
+	AddChangeRequestApisTo(group)
+
+	// The request pipeline: a session asks for scope it does not hold, polls what
+	// it left behind, waits on one record and withdraws an undecided one. These
+	// are served rather than stubbed: the receipts they answer with are what
+	// every asynchronous tool returns.
+	group.POST(relative(agentapi.PermissionRequests()), createPermissionRequest)
+	group.GET(relative(agentapi.Requests()), listAgentRequests)
+	group.GET("/requests/:id", getAgentRequest)
+	group.POST("/requests/:id/await", awaitAgentRequest)
+	group.POST("/requests/:id/cancel", cancelAgentRequest)
 }
 
 // relative turns a path from the contract package into one a group can register,

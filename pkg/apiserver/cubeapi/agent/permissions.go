@@ -17,22 +17,31 @@ limitations under the License.
 package agent
 
 import (
+	"context"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 // listAgentPermissions answers the authorizations recorded in one namespace.
 //
-// This release reads them only: an authorization is what an agent's read is
-// checked against, and the surface that lets a person write one is the release
-// that compiles and evaluates them. Reading is still needed here because a
-// reviewer, and the console beside the session, has to see what is in force.
+// Reading is still needed here even though the surface now writes authorizations
+// too: a reviewer, and the console beside the session, has to see what is in
+// force. The list is the whole set, including the ones reported as absorbed,
+// because absorption changes what a list shows and never what a decision reads.
 func (h *Handler) listAgentPermissions(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -99,4 +108,494 @@ func (h *Handler) getAgentPermission(c *gin.Context) {
 	}
 
 	succeed(c, permission)
+}
+
+// createAgentPermission records one authorization a person writes.
+//
+// The platform forces the source: a person's authorization is a Manual one. A
+// Baseline is derived from a group's sessions and a Request one from an approved
+// request, and letting a hand-written object claim either would let it claim the
+// lifecycle that goes with it.
+func (h *Handler) createAgentPermission(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace := c.Query("namespace")
+
+	requested := &appv1.AgentPermission{}
+	if err := decodeBody(c, requested); err != nil {
+		fail(c, http.StatusBadRequest, "the authorization could not be read: %s", err.Error())
+		return
+	}
+	if namespace == "" {
+		namespace = requested.Namespace
+	}
+	if namespace == "" {
+		fail(c, http.StatusBadRequest, "an authorization names the namespace it lives in")
+		return
+	}
+	if requested.Name == "" {
+		fail(c, http.StatusBadRequest, "an authorization names an object")
+		return
+	}
+	if err := validateManualPermission(&requested.Spec); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	if !authorizeNow(c, requested.Spec.Cluster, user, constants.CreateVerb, namespace, "agentpermissions", "") {
+		return
+	}
+
+	requested.Namespace = namespace
+	requested.Spec.Source = appv1.PermissionSourceManual
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if err := cli.Direct().Create(c.Request.Context(), requested); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			fail(c, http.StatusConflict, "the authorization %s/%s already exists", namespace, requested.Name)
+			return
+		}
+		fail(c, http.StatusInternalServerError, "recording the authorization: %s", err.Error())
+		return
+	}
+
+	c = audit.SetAuditInfo(c, audit.CreateAgentPermission, requested.Name, requested)
+	succeed(c, requested)
+}
+
+// validateManualPermission refuses an authorization the platform will not write
+// by hand.
+//
+// The checks are the ones the decision would otherwise take on trust: an
+// authorization with no scope reaches nothing, one that names both a session and
+// a group is two audiences at once, and a tool outside the authorizable set is a
+// tool an authorization cannot grant.
+func validateManualPermission(spec *appv1.AgentPermissionSpec) error {
+	if spec.Cluster == "" {
+		return fmt.Errorf("an authorization names the cluster its objects live in")
+	}
+	if spec.Effect != appv1.PermissionEffectAllow && spec.Effect != appv1.PermissionEffectDeny {
+		return fmt.Errorf("an authorization is either an Allow or a Deny")
+	}
+	if spec.Source != "" && spec.Source != appv1.PermissionSourceManual {
+		return fmt.Errorf("a person writes a Manual authorization: the %s kinds are derived by the platform", spec.Source)
+	}
+	if (spec.SessionRef == nil) == (spec.GroupRef == nil) {
+		return fmt.Errorf("an authorization names exactly one of a session and a group")
+	}
+	if len(spec.Tools) == 0 {
+		return fmt.Errorf("an authorization names at least one tool, or it grants nothing")
+	}
+	for _, tool := range spec.Tools {
+		if !permission.IsAuthorizable(tool) {
+			return fmt.Errorf("the tool %s is not one an authorization may grant: it widens what a session reads, never what it writes",
+				tool)
+		}
+	}
+	if spec.SessionRef != nil && len(spec.Namespaces) == 0 {
+		return fmt.Errorf("an authorization names the namespaces it reaches: a session authorization with none reaches nothing")
+	}
+	if spec.TTL != nil && spec.TTL.Duration <= 0 {
+		return fmt.Errorf("the authorization's ttl is not positive")
+	}
+	return nil
+}
+
+// deleteAgentPermission removes one authorization.
+func (h *Handler) deleteAgentPermission(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	object, found := readAgentPermission(c, namespace, name)
+	if !found {
+		return
+	}
+	cluster := object.Spec.Cluster
+	if cluster == "" {
+		cluster = constants.LocalCluster
+	}
+	if !authorizeNow(c, cluster, user, constants.DeleteVerb, namespace, "agentpermissions", "") {
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if err := cli.Direct().Delete(c.Request.Context(), object); err != nil {
+		if apierrors.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "the authorization was not found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "deleting the authorization: %s", err.Error())
+		return
+	}
+
+	succeed(c, gin.H{"deleted": true, "name": name, "namespace": namespace})
+}
+
+// revokeAgentPermission ends an authorization before its TTL does.
+//
+// The object is kept: a revoked authorization is the record of what was allowed
+// and when it stopped, and deleting it would delete the record with the
+// authority. What ends is the phase the decision reads.
+func (h *Handler) revokeAgentPermission(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	object, found := readAgentPermission(c, namespace, name)
+	if !found {
+		return
+	}
+	cluster := object.Spec.Cluster
+	if cluster == "" {
+		cluster = constants.LocalCluster
+	}
+	if !authorizeNow(c, cluster, user, constants.UpdateVerb, namespace, "agentpermissions", "status") {
+		return
+	}
+	if object.Status.Phase == appv1.PermissionPhaseRevoked {
+		succeed(c, object)
+		return
+	}
+
+	object.Status.Phase = appv1.PermissionPhaseRevoked
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if err := cli.Direct().Status().Update(c.Request.Context(), object); err != nil {
+		fail(c, http.StatusInternalServerError, "revoking the authorization: %s", err.Error())
+		return
+	}
+
+	c = audit.SetAuditInfo(c, audit.RevokeAgentPermission, name, nil)
+	succeed(c, object)
+}
+
+// resolveAgentPermission previews what one authorization reaches.
+//
+// The preview is what a reviewer reads, and it is computed from live objects
+// rather than stored: a stored count is a count of what matched when the object
+// was written, and what a person is deciding about is what matches now.
+func (h *Handler) resolveAgentPermission(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	object, found := readAgentPermission(c, namespace, name)
+	if !found {
+		return
+	}
+	cluster := object.Spec.Cluster
+	if cluster == "" {
+		cluster = constants.LocalCluster
+	}
+	if !authorizeNow(c, cluster, user, constants.GetVerb, namespace, "agentpermissions", "") {
+		return
+	}
+
+	preview := scopePreview{Namespaces: len(object.Spec.Namespaces), Sample: []previewObject{}}
+	preview.AbsorbedBy = object.Status.AbsorbedBy
+
+	if object.Spec.Source == appv1.PermissionSourceBaseline || object.Spec.SessionRef == nil {
+		// A baseline has no stored scope: it reaches the group's live members, and
+		// the controller's own count is the only answer that describes it.
+		preview.Objects = object.Status.Resolved.Objects
+		preview.Namespaces = object.Status.Resolved.Namespaces
+		preview.Truncated = object.Status.Resolved.Truncated
+		succeed(c, preview)
+		return
+	}
+
+	computed, err := previewOf(c, *object.Spec.SessionRef, object.Spec.Namespaces, object.Spec.Target)
+	if err != nil {
+		fail(c, http.StatusBadGateway, "previewing the authorization's scope: %s", err.Error())
+		return
+	}
+	computed.AbsorbedBy = object.Status.AbsorbedBy
+	succeed(c, computed)
+}
+
+// readAgentPermission reads one authorization and answers the call when it is not
+// there.
+func readAgentPermission(c *gin.Context, namespace, name string) (*appv1.AgentPermission, bool) {
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return nil, false
+	}
+	object := &appv1.AgentPermission{}
+	if err := cli.Direct().Get(c.Request.Context(), clientKey(namespace, name), object); err != nil {
+		failNotFound(c, "authorization", err)
+		return nil, false
+	}
+	return object, true
+}
+
+// scopePreview is what a reviewer sees of a scope before deciding on it.
+//
+// It is the preview the console shows beside an authorization or a request: the
+// count is the objects the scope reaches now, the sample is a few of them so a
+// person can tell a scope that reaches the right things from one that reaches the
+// wrong ones, and truncated says the count stopped at a bound rather than
+// covering everything.
+type scopePreview struct {
+	Objects    int             `json:"objects"`
+	Namespaces int             `json:"namespaces"`
+	Truncated  bool            `json:"truncated"`
+	Sample     []previewObject `json:"sample"`
+	AbsorbedBy string          `json:"absorbedBy,omitempty"`
+}
+
+// previewObject is one object a preview sample names.
+type previewObject struct {
+	Namespace  string `json:"namespace,omitempty"`
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+}
+
+const (
+	// maxPreviewObjects bounds the work one preview does, so a scope that reaches
+	// a very large namespace still answers.
+	maxPreviewObjects = 500
+
+	// previewSampleSize is how many objects a preview shows. A reader needs an
+	// example rather than a list, and the count is the number that matters.
+	previewSampleSize = 10
+)
+
+// previewOf reads what one scope reaches, on behalf of the session it belongs to.
+func previewOf(c *gin.Context, ref appv1.ObjectRef, namespaces []string, target appv1.PermissionTarget) (scopePreview, error) {
+	session, err := sessionOfRef(c.Request.Context(), ref)
+	if err != nil {
+		return scopePreview{}, err
+	}
+
+	access, err := memberAccessFor(session.Spec.GroupRef.Cluster, session.Spec.Owner.User, string(session.UID))
+	if err != nil {
+		return scopePreview{}, err
+	}
+
+	scope, err := permission.ScopeOf(appv1.AgentPermissionSpec{Namespaces: namespaces, Target: target})
+	if err != nil {
+		return scopePreview{}, err
+	}
+
+	return previewScope(c.Request.Context(), access, scope)
+}
+
+// sessionOfRef reads the session one reference names.
+func sessionOfRef(ctx context.Context, ref appv1.ObjectRef) (*appv1.AgentSession, error) {
+	if ref.Name == "" {
+		return nil, fmt.Errorf("the authorization belongs to no session, so it has no scope to preview")
+	}
+	cli, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	session := &appv1.AgentSession{}
+	if err := cli.Direct().Get(ctx, clientKey(ref.Namespace, ref.Name), session); err != nil {
+		return nil, fmt.Errorf("reading the session the authorization belongs to: %w", err)
+	}
+	if ref.UID != "" && string(session.UID) != ref.UID {
+		return nil, fmt.Errorf("the session %s/%s is no longer the one the authorization was written for", ref.Namespace, ref.Name)
+	}
+	return session, nil
+}
+
+// previewScope counts the objects one scope reaches in the member cluster it
+// belongs to.
+//
+// The scope is applied with the same matcher a decision uses, so the preview and
+// the decision cannot disagree about what a scope reaches: the difference between
+// them is timing, not rules.
+func previewScope(ctx context.Context, access *memberAccess, scope permission.Scope) (scopePreview, error) {
+	preview := scopePreview{Sample: make([]previewObject, 0, previewSampleSize), Namespaces: len(scope.Namespaces)}
+
+	if scope.Empty() {
+		return preview, fmt.Errorf("the scope constrains nothing, and an empty scope is not an authorization")
+	}
+	if len(scope.Namespaces) == 0 {
+		return preview, fmt.Errorf("the scope names no namespace, so it reaches nothing")
+	}
+
+	count := 0
+	stopped := false
+	record := func(namespace string, object *unstructured.Unstructured, gvk string) bool {
+		count++
+		if len(preview.Sample) < previewSampleSize {
+			preview.Sample = append(preview.Sample, previewObject{
+				Namespace: namespace, APIVersion: gvk, Kind: object.GetKind(), Name: object.GetName(),
+			})
+		}
+		if count >= maxPreviewObjects {
+			preview.Truncated = true
+			stopped = true
+		}
+		return stopped
+	}
+
+	switch {
+	case len(scope.Objects) > 0:
+		for _, object := range scope.Objects {
+			if stopped {
+				break
+			}
+			if object.Namespace == "" || !containsString(scope.Namespaces, object.Namespace) {
+				continue
+			}
+			gvk, gvr, err := access.resolve(object.APIVersion, object.Kind)
+			if err != nil {
+				continue
+			}
+			item, err := access.dynamic.Resource(gvr).Namespace(object.Namespace).Get(ctx, object.Name, metav1.GetOptions{})
+			if err != nil {
+				// An object that is not there is not reached: a preview counts what a
+				// decision could act on.
+				continue
+			}
+			target := permission.Target{
+				Namespace: object.Namespace, GVK: gvk, Name: object.Name,
+				Labels: item.GetLabels(), Annotations: item.GetAnnotations(),
+			}
+			if !scope.Matches(target) {
+				continue
+			}
+			record(object.Namespace, item, gvk.GroupVersion().String())
+		}
+
+	case len(scope.Kinds) > 0:
+		selector := labels.SelectorFromSet(scope.MatchLabels).String()
+		for _, namespace := range scope.Namespaces {
+			if stopped {
+				break
+			}
+			for _, gvk := range scope.Kinds {
+				if stopped {
+					break
+				}
+				mapping, err := access.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+				if err != nil {
+					continue
+				}
+				list, err := access.dynamic.Resource(mapping.Resource).Namespace(namespace).List(ctx, metav1.ListOptions{
+					LabelSelector: selector,
+				})
+				if err != nil {
+					continue
+				}
+				for i := range list.Items {
+					item := &list.Items[i]
+					target := permission.Target{
+						Namespace: namespace, GVK: gvk, Name: item.GetName(),
+						Labels: item.GetLabels(), Annotations: item.GetAnnotations(),
+					}
+					if !scope.Matches(target) {
+						continue
+					}
+					if record(namespace, item, gvk.GroupVersion().String()) {
+						break
+					}
+				}
+			}
+		}
+
+	default:
+		// The scope names no kind, which the matcher reads as "every namespaced
+		// kind": the preview has to read what the cluster serves to count them.
+		if access.discovery == nil {
+			return preview, fmt.Errorf("the scope names no kind, and the cluster cannot be enumerated to preview it")
+		}
+		lists, err := access.discovery.ServerPreferredNamespacedResources()
+		if err != nil && len(lists) == 0 {
+			return preview, fmt.Errorf("reading what the cluster serves: %w", err)
+		}
+		for _, resourceList := range lists {
+			if stopped {
+				break
+			}
+			group, version, err := splitAPIVersion(resourceList.GroupVersion)
+			if err != nil {
+				continue
+			}
+			for _, resource := range resourceList.APIResources {
+				if stopped {
+					break
+				}
+				if strings.Contains(resource.Name, "/") || !listsVerb(resource.Verbs) {
+					continue
+				}
+				if resource.Kind == "Secret" || resource.Kind == "Event" {
+					continue
+				}
+				gvk := schema.GroupVersionKind{Group: group, Version: version, Kind: resource.Kind}
+				gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: resource.Name}
+				for _, namespace := range scope.Namespaces {
+					list, err := access.dynamic.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{
+						LabelSelector: labels.SelectorFromSet(scope.MatchLabels).String(),
+					})
+					if err != nil {
+						continue
+					}
+					for i := range list.Items {
+						item := &list.Items[i]
+						target := permission.Target{
+							Namespace: namespace, GVK: gvk, Name: item.GetName(),
+							Labels: item.GetLabels(), Annotations: item.GetAnnotations(),
+						}
+						if !scope.Matches(target) {
+							continue
+						}
+						if record(namespace, item, gvk.GroupVersion().String()) {
+							break
+						}
+					}
+					if stopped {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	preview.Objects = count
+	return preview, nil
+}
+
+// containsString reports whether a list holds one value.
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// listsVerb reports whether a kind can be listed.
+func listsVerb(verbs []string) bool {
+	for _, verb := range verbs {
+		if verb == "list" {
+			return true
+		}
+	}
+	return false
 }

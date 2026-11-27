@@ -25,7 +25,9 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentpermission"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentsession"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/binding"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/changerequest"
 	cluster "github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/cluster"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/permissionrequest"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/quota"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/tenancy"
@@ -49,6 +51,12 @@ func init() {
 	setupFns["agentsession"] = agentsession.SetupWithManager
 	// derives the baseline authorization a group's sessions decide against
 	setupFns["agentpermission"] = agentpermission.SetupWithManager
+	// decides the permission requests a session submits, and creates the
+	// authorization an approval produces (one line, approved by the Lead)
+	setupFns["permissionrequest"] = permissionrequest.SetupWithManager
+	// advances a change request once enough people have approved it, and marks
+	// it applied once a person records landing it
+	setupFns["changerequest"] = changerequest.SetupWithManager
 }
 
 // SetupWithManager set up controllers into manager

@@ -18,7 +18,10 @@ package agentapi
 
 import (
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 // RequestKind is what kind of thing a receipt describes. The three exist
@@ -91,6 +94,25 @@ type Receipt struct {
 	// Links are the console pages a person can open for the same record, so an
 	// agent can tell a human where to look without composing a URL itself.
 	Links map[string]string `json:"links,omitempty"`
+
+	// GrantRef names the authorization an approved permission request produced.
+	// It is beside the receipt rather than inside it because it is about a
+	// different record: the request is finished, and what it produced is a grant
+	// the caller reads with.
+	GrantRef *RequestGrant `json:"grantRef,omitempty"`
+}
+
+// RequestGrant names one authorization a request produced.
+type RequestGrant struct {
+	// Namespace is where the authorization lives.
+	Namespace string `json:"namespace"`
+
+	// Name of the authorization.
+	Name string `json:"name"`
+
+	// UID of the authorization, so a reader that cached it can tell whether the
+	// name still means the same object.
+	UID string `json:"uid,omitempty"`
 }
 
 // Terminal reports whether the phase is one the record does not leave.
@@ -152,6 +174,33 @@ func WaitingOnFor(kind RequestKind, phase string) []string {
 	default:
 		return nil
 	}
+}
+
+// KindOfID answers which kind of record one request id names, by the prefix the
+// platform names requests with.
+//
+// The id is the only thing a route receives, and the three kinds live in three
+// different objects, so the prefix is what says where to look. An id with no
+// known prefix names nothing this platform issued, which is answered as "not
+// found" rather than guessed at.
+func KindOfID(id string) (RequestKind, bool) {
+	switch {
+	case hasPrefix(id, constants.RequestIDPrefixPermission):
+		return RequestKindPermission, true
+	case hasPrefix(id, constants.RequestIDPrefixChange):
+		return RequestKindChange, true
+	case hasPrefix(id, constants.RequestIDPrefixSmoke):
+		return RequestKindSmoke, true
+	default:
+		return "", false
+	}
+}
+
+// hasPrefix reports whether an id begins with one request prefix as a segment:
+// the platform issues names of the form "<prefix>-<digest>", so a bare prefix
+// names no record.
+func hasPrefix(id, prefix string) bool {
+	return strings.HasPrefix(id, prefix+"-")
 }
 
 // Validate checks that a receipt describes something a caller can act on. It

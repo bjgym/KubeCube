@@ -88,37 +88,28 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.DELETE("/agentsessions/:namespace/:name", h.revokeSession)
 	r.POST("/agentsessions/:namespace/:name/token", h.issueToken)
 
-	// Authorizations. Reading is enough to run a read-only session; creating,
-	// revoking and previewing one belong to the release that compiles and
-	// evaluates them, so they answer 501 rather than pretending to succeed.
+	// Authorizations. Reading runs a read-only session; the rest is the lifecycle
+	// a person drives from the console: a Manual authorization is written by hand,
+	// revoked in place, and previewed against the cluster before it is saved.
 	r.GET("/agentpermissions", h.listAgentPermissions)
 	r.GET("/agentpermissions/:namespace/:name", h.getAgentPermission)
-	r.POST("/agentpermissions", notImplemented("creating an authorization"))
-	r.DELETE("/agentpermissions/:namespace/:name", notImplemented("deleting an authorization"))
-	r.POST("/agentpermissions/:namespace/:name/revoke", notImplemented("revoking an authorization"))
-	r.GET("/agentpermissions/:namespace/:name/resolved", notImplemented("previewing an authorization's scope"))
+	r.POST("/agentpermissions", h.createAgentPermission)
+	r.DELETE("/agentpermissions/:namespace/:name", h.deleteAgentPermission)
+	r.POST("/agentpermissions/:namespace/:name/revoke", h.revokeAgentPermission)
+	r.GET("/agentpermissions/:namespace/:name/resolved", h.resolveAgentPermission)
 
-	// Requests and change requests are what a session submits and a person
-	// decides; that lifecycle is not part of this release.
-	r.GET("/permissionrequests", notImplemented("listing permission requests"))
-	r.GET("/permissionrequests/:namespace/:name", notImplemented("reading a permission request"))
-	r.POST("/permissionrequests/:namespace/:name/approve", notImplemented("approving a permission request"))
-	r.POST("/permissionrequests/:namespace/:name/reject", notImplemented("rejecting a permission request"))
-	r.GET("/changerequests", notImplemented("listing change requests"))
-	r.GET("/changerequests/:namespace/:name", notImplemented("reading a change request"))
-	r.POST("/changerequests/:namespace/:name/approve", notImplemented("approving a change request"))
-	r.POST("/changerequests/:namespace/:name/reject", notImplemented("rejecting a change request"))
-	r.POST("/changerequests/:namespace/:name/land", notImplemented("landing a change request"))
-	r.POST("/changerequests/:namespace/:name/cancel", notImplemented("cancelling a change request"))
-}
+	// Permission requests are what a session submits and a person decides. The
+	// decision is a ledger entry: the controller is what advances the phase, so
+	// the console cannot approve a request by accident of two writes racing.
+	r.GET("/permissionrequests", h.listPermissionRequests)
+	r.GET("/permissionrequests/:namespace/:name", h.getPermissionRequest)
+	r.GET("/permissionrequests/:namespace/:name/resolved", h.resolvePermissionRequest)
+	r.POST("/permissionrequests/:namespace/:name/approve", h.approvePermissionRequest)
+	r.POST("/permissionrequests/:namespace/:name/reject", h.rejectPermissionRequest)
 
-// notImplemented answers a route whose feature is not in this release. It is a
-// refusal rather than a stub that writes something plausible, because a route
-// that silently succeeds would tell a caller it had done something it had not.
-func notImplemented(what string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		fail(c, http.StatusNotImplemented, "%s is not implemented in this release", what)
-	}
+	// Change requests land through the channel that already owns those objects;
+	// that surface is served beside the sandbox writer.
+	AddChangeRequestHumanApisTo(r, h)
 }
 
 // checkAuthorize is the human API's authorization boundary.

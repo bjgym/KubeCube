@@ -16,12 +16,16 @@ limitations under the License.
 
 // Package agentsession advances an AgentSession's lifecycle.
 //
-// M1 is the read-only milestone: a readonly session is made Ready and given an
-// expiry, and no token is signed here. A token is a person's explicit action
-// (D12), so the controller holds no key and has no way to spend one. A sandbox
-// session is left Pending with a condition that says why: writing needs the
-// sandbox path M2 brings, and a session that promises a capability the platform
-// does not have yet is worse than one that is visibly waiting.
+// A readonly session is made Ready and given an expiry, and no token is signed
+// here: a token is a person's explicit action (D12), so the controller holds no
+// key and has no way to spend one.
+//
+// A sandbox session is given a disposable namespace in the member cluster it is
+// scoped to — a LimitRange, a ResourceQuota that inherits the project's quota
+// chain, and a default deny NetworkPolicy — and is made Ready only once a
+// SubjectAccessReview says its owner may write in that namespace. The sandbox is
+// torn down when the session ends, because a namespace left behind keeps its
+// quota reserved and keeps a session's name in the cluster.
 package agentsession
 
 import (
@@ -52,8 +56,11 @@ const (
 	// flight.
 	Finalizer = "agentsession.finalizers.kubecube.io"
 
-	// SandboxUnsupportedCondition says a sandbox session is waiting for the
-	// sandbox path rather than for something the user did.
+	// SandboxUnsupportedCondition is no longer written: it was the M1 marker for
+	// a sandbox session waiting for this path. It stays named here because the
+	// readonly branch removes it from sessions that were pending when the
+	// sandbox path landed, and a condition nobody removes would sit on a Ready
+	// session forever.
 	SandboxUnsupportedCondition = "SandboxUnsupported"
 
 	// GroupUnavailableCondition says the group a session names cannot be read, so
@@ -84,6 +91,11 @@ const (
 // Reconciler advances one session.
 type Reconciler struct {
 	client.Client
+
+	// Sandbox reads and writes the session's disposable namespace in the member
+	// cluster the session is scoped to. The pivot's own client cannot: a sandbox
+	// lives beside the group's members, not on the platform.
+	Sandbox SandboxCluster
 }
 
 // Reconcile moves one session to the phase its facts allow.
@@ -94,7 +106,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if !session.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.revoke(ctx, req.NamespacedName)
+		return ctrl.Result{}, r.revoke(ctx, req.NamespacedName, session)
 	}
 
 	if err := r.ensureFinalizer(ctx, req.NamespacedName); err != nil {
@@ -110,8 +122,12 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 
 	// A session that already ended is never brought back: a token was refused or
 	// may have been issued against it, and re-enabling one would resurrect a
-	// credential nobody re-approved.
+	// credential nobody re-approved. Its sandbox is disposed of as well, so the
+	// quota it reserved is released.
 	if isTerminal(session.Status.Phase) {
+		if err := r.destroySandbox(ctx, session); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.retireToken(ctx, key, session)
 	}
 
@@ -123,7 +139,7 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 	case "", appv1.SessionModeReadOnly:
 		return r.makeReady(ctx, session, now)
 	case appv1.SessionModeSandbox:
-		return ctrl.Result{}, r.holdSandbox(ctx, session)
+		return r.ensureSandbox(ctx, session, now)
 	default:
 		return ctrl.Result{}, r.holdUnknownMode(ctx, session)
 	}
@@ -190,21 +206,6 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 	return ctrl.Result{RequeueAfter: time.Until(expiresAt.Time)}, nil
 }
 
-// holdSandbox keeps a sandbox session Pending with the reason on it.
-func (r *Reconciler) holdSandbox(ctx context.Context, session *appv1.AgentSession) error {
-	status := session.Status
-	status.Phase = appv1.SessionPhasePending
-	status.ObservedGeneration = session.Generation
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:               SandboxUnsupportedCondition,
-		Status:             metav1.ConditionTrue,
-		Reason:             "ReadOnlyMilestone",
-		Message:            "a sandbox session is admitted when the sandbox path lands; it stays Pending until then",
-		ObservedGeneration: session.Generation,
-	})
-	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
-}
-
 // holdUnknownMode refuses a mode the platform does not know.
 func (r *Reconciler) holdUnknownMode(ctx context.Context, session *appv1.AgentSession) error {
 	status := session.Status
@@ -221,7 +222,9 @@ func (r *Reconciler) holdUnknownMode(ctx context.Context, session *appv1.AgentSe
 }
 
 // expire retires a session that reached its expiry: the token id goes first,
-// because a token whose jti no longer matches is refused on the next call.
+// because a token whose jti no longer matches is refused on the next call, and
+// then the sandbox goes, because a sandbox that outlives its session keeps the
+// project's quota reserved for nobody.
 func (r *Reconciler) expire(ctx context.Context, session *appv1.AgentSession) error {
 	status := session.Status
 	status.Phase = appv1.SessionPhaseExpired
@@ -234,7 +237,10 @@ func (r *Reconciler) expire(ctx context.Context, session *appv1.AgentSession) er
 		Message:            fmt.Sprintf("the session reached its expiry at %s", session.Status.ExpiresAt.UTC().Format(time.RFC3339)),
 		ObservedGeneration: session.Generation,
 	})
-	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+	if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
+		return err
+	}
+	return r.destroySandbox(ctx, session)
 }
 
 // retireToken clears a jti left on a session that already ended.
@@ -248,9 +254,15 @@ func (r *Reconciler) retireToken(ctx context.Context, key types.NamespacedName, 
 	return r.writeStatus(ctx, key, status)
 }
 
-// revoke retires a session that is being deleted and then lets the object go.
-func (r *Reconciler) revoke(ctx context.Context, key types.NamespacedName) error {
+// revoke retires a session that is being deleted, disposes of its sandbox, and
+// then lets the object go. The sandbox goes before the finalizer is removed: a
+// finalizer that had been released first would leave a namespace nobody can find
+// again by session, holding quota nobody released.
+func (r *Reconciler) revoke(ctx context.Context, key types.NamespacedName, session *appv1.AgentSession) error {
 	if err := r.writeRevoked(ctx, key); err != nil {
+		return err
+	}
+	if err := r.destroySandbox(ctx, session); err != nil {
 		return err
 	}
 	return r.removeFinalizer(ctx, key)
@@ -373,7 +385,10 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, key types.NamespacedNa
 
 // SetupWithManager sets up the controller with the Manager.
 func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
-	r := &Reconciler{Client: mgr.GetClient()}
+	r := &Reconciler{
+		Client:  mgr.GetClient(),
+		Sandbox: setupSandboxCluster(),
+	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&appv1.AgentSession{}).

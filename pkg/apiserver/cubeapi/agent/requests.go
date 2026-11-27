@@ -1,0 +1,946 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
+	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
+	"github.com/kubecube-io/kubecube/pkg/utils/response"
+)
+
+const (
+	// minAwaitSeconds and maxAwaitSeconds bound one bounded wait. The ceiling is
+	// the design's: a longer wait outlives the proxy chain in front of the
+	// platform, and a wait that is cut off by a proxy answers nothing.
+	minAwaitSeconds = 1
+	maxAwaitSeconds = 25
+
+	// maxRequestListItems bounds one list of a session's requests, so a session
+	// that has left thousands of records still answers.
+	maxRequestListItems = 200
+
+	// maxReasonLength is the limit the CRD puts on a request's reason. It is
+	// checked here so the caller is told which field is too long rather than
+	// receiving the API server's unreadable refusal.
+	maxReasonLength = 500
+)
+
+// permissionRequestSubmission is what request_permission sends.
+//
+// It is the arguments rather than the object: the platform names the request, so
+// that a retry with the same key lands on the same name, and it records the
+// session from the token rather than from a field the caller could set.
+type permissionRequestSubmission struct {
+	Namespaces []string               `json:"namespaces"`
+	Target     appv1.PermissionTarget `json:"target"`
+	Tools      []appv1.ToolName       `json:"tools"`
+	Reason     string                 `json:"reason"`
+	TTL        *metav1.Duration       `json:"ttl,omitempty"`
+
+	// IdempotencyKey is the caller's key. It is required: a submission that
+	// cannot be retried safely is one a caller must not make over a network.
+	IdempotencyKey string `json:"idempotencyKey"`
+}
+
+// awaitBody is what a bounded wait sends.
+type awaitBody struct {
+	TimeoutSeconds int `json:"timeoutSeconds"`
+}
+
+// awaitGuard counts the bounded waits of one session.
+//
+// One session may wait on one request at a time. The limit is not about capacity:
+// a model that waits on several requests at once is a model that has lost track
+// of what it asked for, and the second wait would hold a connection open for an
+// answer the caller is not reading yet.
+type awaitGuard struct {
+	mu     sync.Mutex
+	active map[string]bool
+}
+
+func newAwaitGuard() *awaitGuard {
+	return &awaitGuard{active: make(map[string]bool)}
+}
+
+// acquire takes the one wait of a session, or reports that it is taken.
+func (g *awaitGuard) acquire(sessionUID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active[sessionUID] {
+		return false
+	}
+	g.active[sessionUID] = true
+	return true
+}
+
+func (g *awaitGuard) release(sessionUID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.active, sessionUID)
+}
+
+// sessionWaits is the process-wide guard. A wait is a request being served by
+// this process, so the count is process-wide: a second replica is a second
+// process, and its waits are bounded by its own guard.
+var sessionWaits = newAwaitGuard()
+
+// createPermissionRequest answers request_permission: a session asking for scope
+// it does not hold.
+//
+// The request is recorded, not decided: a person decides it, and the receipt is
+// the handle the session polls meanwhile. The name is derived from the session and
+// the caller's key, so a retry that reaches the platform twice creates one
+// request rather than two: the API server's uniqueness is the reservation.
+func createPermissionRequest(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if !sessionHasTool(session, appv1.ToolRequestPermission) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolRequestPermission)
+		return
+	}
+
+	submission := &permissionRequestSubmission{}
+	if err := decodeBody(c, submission); err != nil {
+		fail(c, http.StatusBadRequest, "the request could not be read: %s", err.Error())
+		return
+	}
+	if err := validatePermissionRequest(session, submission); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	uid := string(session.UID)
+	name, err := agentapi.RequestName(constants.RequestIDPrefixPermission, uid, submission.IdempotencyKey)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	digest, err := agentapi.ArgsDigest(submission)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "hashing the request's arguments: %s", err.Error())
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	request := &appv1.PermissionRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: session.Namespace,
+			Labels:    map[string]string{constants.LabelSessionUID: uid},
+		},
+		Spec: appv1.PermissionRequestSpec{
+			SessionRef: appv1.ObjectRef{
+				Namespace: session.Namespace,
+				Name:      session.Name,
+				UID:       uid,
+			},
+			Namespaces:     submission.Namespaces,
+			Target:         submission.Target,
+			Tools:          submission.Tools,
+			Reason:         submission.Reason,
+			TTL:            submission.TTL,
+			IdempotencyKey: submission.IdempotencyKey,
+			ArgsDigest:     digest,
+		},
+	}
+
+	if err := cli.Direct().Create(c.Request.Context(), request); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			fail(c, http.StatusInternalServerError, "recording the permission request: %s", err.Error())
+			return
+		}
+
+		// The name is the caller's key's name, so an existing object is either the
+		// record this submission made before or a key reused for other arguments.
+		existing := &appv1.PermissionRequest{}
+		if err := cli.Direct().Get(c.Request.Context(), clientKey(session.Namespace, name), existing); err != nil {
+			fail(c, http.StatusInternalServerError, "reading the recorded permission request: %s", err.Error())
+			return
+		}
+		if !agentapi.SameSubmission(existing.Spec.ArgsDigest, digest) {
+			fail(c, http.StatusConflict, "%s", agentapi.ErrDigestMismatch.Error())
+			return
+		}
+		succeed(c, requestregistry.ReceiptOfPermissionRequest(existing))
+		return
+	}
+
+	requestregistry.Notify(name)
+	c = audit.SetAuditInfo(c, audit.CreatePermissionRequest, name, submission)
+	succeedAccepted(c, requestregistry.ReceiptOfPermissionRequest(request))
+}
+
+// validatePermissionRequest refuses a submission the platform will not record.
+//
+// The refusals are about the shape of the ask: a scope that constrains nothing
+// would be a request for the whole cluster, a write tool is never granted by this
+// path, and a reason is what an approver decides on. A request the platform
+// cannot describe is not one a person should be asked to decide.
+func validatePermissionRequest(session appv1.AgentSession, submission *permissionRequestSubmission) error {
+	if strings.TrimSpace(submission.Reason) == "" {
+		return fmt.Errorf("a permission request needs a reason, because that is what an approver decides on")
+	}
+	if len(submission.Reason) > maxReasonLength {
+		return fmt.Errorf("the reason is %d characters long, and a request may carry at most %d",
+			len(submission.Reason), maxReasonLength)
+	}
+	if submission.IdempotencyKey == "" {
+		return fmt.Errorf("a permission request needs an idempotency key, because a retry must not ask twice")
+	}
+	if len(submission.Namespaces) == 0 {
+		return fmt.Errorf("a permission request names at least one namespace: an empty scope reaches everything")
+	}
+	if len(submission.Tools) == 0 {
+		return fmt.Errorf("a permission request names at least one tool")
+	}
+	if _, err := permission.ParseKinds(submission.Target.Kinds); err != nil {
+		return fmt.Errorf("the requested kinds cannot be read: %w", err)
+	}
+	if submission.TTL != nil && submission.TTL.Duration <= 0 {
+		return fmt.Errorf("the requested ttl is not positive")
+	}
+
+	for _, tool := range submission.Tools {
+		if !permission.IsAuthorizable(tool) {
+			return fmt.Errorf("the tool %s is never granted by a permission request: this path widens what a session reads, never what it writes",
+				tool)
+		}
+		if !sessionHasTool(session, tool) {
+			return fmt.Errorf("the requested tool %s is not one this session may call, so granting it would grant nothing", tool)
+		}
+	}
+
+	return nil
+}
+
+// listAgentRequests answers the requests this session has left behind.
+//
+// The list is built from the session's own records rather than from a label
+// selector over every namespace: the session knows its namespace, and a list that
+// searched wider would have to be filtered back down anyway.
+func listAgentRequests(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if !sessionHasTool(session, appv1.ToolListRequests) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolListRequests)
+		return
+	}
+
+	kind, kindAsked, err := requestKindFilter(c.Query("kind"))
+	if err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	phase := c.Query("phase")
+
+	items := make([]agentapi.Receipt, 0)
+	uid := string(session.UID)
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	if !kindAsked || kind == agentapi.RequestKindPermission {
+		permissions := &appv1.PermissionRequestList{}
+		if err := cli.Direct().List(c.Request.Context(), permissions, client.InNamespace(session.Namespace)); err != nil {
+			fail(c, http.StatusInternalServerError, "listing the session's permission requests: %s", err.Error())
+			return
+		}
+		for i := range permissions.Items {
+			request := &permissions.Items[i]
+			if request.Spec.SessionRef.UID != uid || !phaseMatches(phase, string(request.Status.Phase)) {
+				continue
+			}
+			items = append(items, requestregistry.ReceiptOfPermissionRequest(request))
+		}
+	}
+
+	if !kindAsked || kind == agentapi.RequestKindChange {
+		changes := &appv1.ChangeRequestList{}
+		if err := cli.Direct().List(c.Request.Context(), changes, client.InNamespace(session.Namespace)); err != nil {
+			fail(c, http.StatusInternalServerError, "listing the session's change requests: %s", err.Error())
+			return
+		}
+		for i := range changes.Items {
+			request := &changes.Items[i]
+			if request.Spec.SessionRef.UID != uid || !phaseMatches(phase, string(request.Status.Phase)) {
+				continue
+			}
+			items = append(items, requestregistry.ReceiptOfChangeRequest(request))
+		}
+	}
+
+	if !kindAsked || kind == agentapi.RequestKindSmoke {
+		for _, record := range session.Status.SmokeTests {
+			if !phaseMatches(phase, recordPhase(record)) {
+				continue
+			}
+			items = append(items, requestregistry.ReceiptOfSmokeTest(record))
+		}
+	}
+
+	if len(items) > maxRequestListItems {
+		items = items[:maxRequestListItems]
+	}
+
+	succeed(c, listResult{Total: len(items), Items: items})
+}
+
+// getAgentRequest answers one request the session made.
+func getAgentRequest(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if !sessionHasTool(session, appv1.ToolGetRequest) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolGetRequest)
+		return
+	}
+
+	answer, ok := lookupRequest(c, session, c.Param("id"))
+	if !ok {
+		return
+	}
+	succeed(c, answer)
+}
+
+// awaitAgentRequest answers await_request: it holds the call, bounded, until the
+// request moves or the caller's time is up.
+//
+// A timeout is a normal answer rather than an error: the request is still pending,
+// the caller is told so, and the receipt says how long to wait before asking
+// again. What a wait maps to an error is the record going away: the session no
+// longer sees it; or the session itself ending underneath the wait.
+func awaitAgentRequest(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if !sessionHasTool(session, appv1.ToolAwaitRequest) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolAwaitRequest)
+		return
+	}
+
+	uid := string(session.UID)
+	if !sessionWaits.acquire(uid) {
+		fail(c, http.StatusTooManyRequests, "this session is already waiting on a request")
+		return
+	}
+	defer sessionWaits.release(uid)
+
+	timeout := awaitTimeoutOf(c)
+
+	registry, err := registryFor(session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	receipt, err := registry.Await(c.Request.Context(), c.Param("id"), timeout)
+	if err != nil {
+		if errors.Is(err, requestregistry.ErrNotFound) {
+			fail(c, http.StatusNotFound, "the request was not found")
+			return
+		}
+		if c.Request.Context().Err() != nil {
+			// The caller left while waiting; there is nobody to answer.
+			return
+		}
+		fail(c, http.StatusInternalServerError, "waiting on the request: %s", err.Error())
+		return
+	}
+
+	// A wait is long enough for the session to have ended under it, so the answer
+	// is only sent if the session is still the one the request arrived with.
+	if !revalidateAgentSession(c, session) {
+		return
+	}
+
+	succeed(c, receipt)
+}
+
+// cancelAgentRequest answers cancel_request: a session withdrawing a request a
+// person has not decided.
+//
+// Only a pending record is cancellable. Once somebody has taken responsibility
+// for a change, withdrawing it is another request; once a permission is decided,
+// the decision is the record.
+func cancelAgentRequest(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if !sessionHasTool(session, appv1.ToolCancelRequest) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolCancelRequest)
+		return
+	}
+
+	id := c.Param("id")
+	kind, known := agentapi.KindOfID(id)
+	if !known {
+		fail(c, http.StatusNotFound, "the request was not found")
+		return
+	}
+
+	// The record is read first for the same reason every other answer reads it:
+	// the wait is about state, and a record this session may not see does not
+	// exist for it.
+	registry, err := registryFor(session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	current, err := registry.Lookup(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, requestregistry.ErrNotFound) {
+			fail(c, http.StatusNotFound, "the request was not found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if current.NextAction == agentapi.ActionDone {
+		fail(c, http.StatusConflict, "the request is %s, and a request that is finished is not withdrawn", current.Phase)
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	var answer agentapi.Receipt
+	switch kind {
+	case agentapi.RequestKindPermission:
+		answer, err = cancelPermissionRequest(c, cli, session.Namespace, id)
+	case agentapi.RequestKindChange:
+		answer, err = cancelChangeRequest(c, cli, session.Namespace, id)
+	case agentapi.RequestKindSmoke:
+		answer, err = cancelSmokeTest(c, cli, session, id)
+	}
+	if err != nil {
+		var conflict *cancelConflict
+		if errors.As(err, &conflict) {
+			fail(c, http.StatusConflict, "%s", conflict.Error())
+			return
+		}
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	requestregistry.Notify(id)
+	c = audit.SetAuditInfo(c, audit.CancelRequest, id, nil)
+	succeed(c, answer)
+}
+
+// cancelConflict is a cancellation that the record's state refuses. It is a
+// distinct type so the handler can answer 409 rather than 500.
+type cancelConflict struct {
+	reason string
+}
+
+func (e *cancelConflict) Error() string { return e.reason }
+
+func cancelPermissionRequest(c *gin.Context, cli interface {
+	Direct() client.Client
+}, namespace, name string) (agentapi.Receipt, error) {
+	latest := &appv1.PermissionRequest{}
+	if err := cli.Direct().Get(c.Request.Context(), clientKey(namespace, name), latest); err != nil {
+		return agentapi.Receipt{}, err
+	}
+	if latest.Status.Phase != "" && latest.Status.Phase != appv1.PermissionRequestPhasePending {
+		return agentapi.Receipt{}, &cancelConflict{reason: fmt.Sprintf("the request is %s, and only a pending request is withdrawn", latest.Status.Phase)}
+	}
+
+	latest.Status.Phase = appv1.PermissionRequestPhaseCancelled
+	latest.Status.Message = "withdrawn by the session"
+	if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
+		return agentapi.Receipt{}, fmt.Errorf("withdrawing the permission request: %w", err)
+	}
+	return requestregistry.ReceiptOfPermissionRequest(latest), nil
+}
+
+func cancelChangeRequest(c *gin.Context, cli interface {
+	Direct() client.Client
+}, namespace, name string) (agentapi.Receipt, error) {
+	latest := &appv1.ChangeRequest{}
+	if err := cli.Direct().Get(c.Request.Context(), clientKey(namespace, name), latest); err != nil {
+		return agentapi.Receipt{}, err
+	}
+
+	phase := latest.Status.Phase
+	if phase == "" {
+		phase = appv1.ChangeRequestPhasePending
+	}
+	next, err := resourcegroup.NextPhase(phase, resourcegroup.EventCancel)
+	if err != nil {
+		return agentapi.Receipt{}, &cancelConflict{reason: err.Error()}
+	}
+
+	latest.Status.Phase = next
+	latest.Status.Message = "withdrawn by the session"
+	if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
+		return agentapi.Receipt{}, fmt.Errorf("withdrawing the change request: %w", err)
+	}
+	return requestregistry.ReceiptOfChangeRequest(latest), nil
+}
+
+func cancelSmokeTest(c *gin.Context, cli interface {
+	Direct() client.Client
+}, session appv1.AgentSession, name string) (agentapi.Receipt, error) {
+	// The record is an entry in the session's status, so the session is read
+	// again: the wait may have outlived the copy the middleware established.
+	latest := &appv1.AgentSession{}
+	if err := cli.Direct().Get(c.Request.Context(), clientKey(session.Namespace, session.Name), latest); err != nil {
+		return agentapi.Receipt{}, err
+	}
+
+	for i := range latest.Status.SmokeTests {
+		record := &latest.Status.SmokeTests[i]
+		if record.Name != name {
+			continue
+		}
+		if record.Phase != "" && record.Phase != "Pending" {
+			return agentapi.Receipt{}, &cancelConflict{reason: fmt.Sprintf("the smoke test is %s, and only a pending one is withdrawn", record.Phase)}
+		}
+		record.Phase = "Cancelled"
+		if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
+			return agentapi.Receipt{}, fmt.Errorf("withdrawing the smoke test: %w", err)
+		}
+		// TODO(sandbox): the Job the smoke test created is deleted by the executor
+		// that owns the sandbox; this record is the decision, not the cleanup.
+		return requestregistry.ReceiptOfSmokeTest(*record), nil
+	}
+
+	return agentapi.Receipt{}, &cancelConflict{reason: "the smoke test is no longer recorded"}
+}
+
+// lookupRequest answers one request, or answers the request itself when it is not
+// there.
+func lookupRequest(c *gin.Context, session appv1.AgentSession, id string) (agentapi.Receipt, bool) {
+	registry, err := registryFor(session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return agentapi.Receipt{}, false
+	}
+
+	receipt, err := registry.Lookup(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, requestregistry.ErrNotFound) {
+			fail(c, http.StatusNotFound, "the request was not found")
+			return agentapi.Receipt{}, false
+		}
+		fail(c, http.StatusInternalServerError, "reading the request: %s", err.Error())
+		return agentapi.Receipt{}, false
+	}
+
+	// The receipt already carries the grant name when the request produced one, so
+	// there is nothing else to read here: the answer is the record's state.
+	return receipt, true
+}
+
+// registryFor builds the registry that reads this session's requests.
+func registryFor(session appv1.AgentSession) (*requestregistry.Registry, error) {
+	cli, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	return &requestregistry.Registry{
+		Store: requestregistry.NewClientStore(cli.Direct()),
+		Scope: requestregistry.Scope{
+			Namespace:   session.Namespace,
+			SessionName: session.Name,
+			SessionUID:  string(session.UID),
+		},
+	}, nil
+}
+
+// revalidateAgentSession re-reads the session a request was established under.
+//
+// A bounded wait is long enough for the session to have been revoked, to have
+// expired, or to have rotated its token underneath the call. The answer is about
+// the session that asked, so it is only sent while that session still stands:
+// phase, token id and expiry are read again rather than trusted from the copy the
+// middleware established.
+func revalidateAgentSession(c *gin.Context, session appv1.AgentSession) bool {
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return false
+	}
+
+	fresh := &appv1.AgentSession{}
+	if err := cli.Direct().Get(c.Request.Context(), clientKey(session.Namespace, session.Name), fresh); err != nil {
+		response.FailReturn(c, errcode.AuthenticateError)
+		c.Abort()
+		return false
+	}
+
+	expired := fresh.Status.ExpiresAt != nil && !time.Now().Before(fresh.Status.ExpiresAt.Time)
+	rotated := session.Status.TokenJTI != fresh.Status.TokenJTI
+	if string(fresh.UID) != string(session.UID) ||
+		fresh.Status.Phase != appv1.SessionPhaseReady ||
+		fresh.Status.TokenJTI == "" ||
+		fresh.Status.ExpiresAt == nil ||
+		expired ||
+		rotated {
+		response.FailReturn(c, errcode.AuthenticateError)
+		c.Abort()
+		return false
+	}
+	return true
+}
+
+// awaitTimeoutOf reads the bounded wait one call asks for, clamped to what the
+// platform will hold.
+func awaitTimeoutOf(c *gin.Context) time.Duration {
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return env.MCPAwaitTimeout()
+	}
+
+	asked := 0
+	if len(body) > 0 {
+		parsed := &awaitBody{}
+		if err := json.Unmarshal(body, parsed); err == nil {
+			asked = parsed.TimeoutSeconds
+		}
+	}
+
+	seconds := asked
+	if seconds <= 0 {
+		seconds = int(env.MCPAwaitTimeout().Seconds())
+	}
+	if seconds < minAwaitSeconds {
+		seconds = minAwaitSeconds
+	}
+	if seconds > maxAwaitSeconds {
+		seconds = maxAwaitSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// requestKindFilter reads the kind a list asks for.
+func requestKindFilter(raw string) (agentapi.RequestKind, bool, error) {
+	if raw == "" {
+		return "", false, nil
+	}
+	switch agentapi.RequestKind(raw) {
+	case agentapi.RequestKindPermission, agentapi.RequestKindChange, agentapi.RequestKindSmoke:
+		return agentapi.RequestKind(raw), true, nil
+	default:
+		return "", false, fmt.Errorf("the kind %q is not one of PermissionRequest, ChangeRequest or SmokeTest", raw)
+	}
+}
+
+// phaseMatches reports whether a record is in the phase a list asked for.
+func phaseMatches(asked, phase string) bool {
+	if asked == "" {
+		return true
+	}
+	if phase == "" {
+		phase = requestregistry.PendingPhase
+	}
+	return phase == asked
+}
+
+// recordPhase reads a smoke test's phase the way a receipt reports it.
+func recordPhase(record appv1.SmokeTestRecord) string {
+	if record.Phase == "" {
+		return requestregistry.PendingPhase
+	}
+	return record.Phase
+}
+
+// sessionHasTool reports whether a session may call one tool.
+func sessionHasTool(session appv1.AgentSession, tool appv1.ToolName) bool {
+	for _, granted := range session.Spec.Tools {
+		if granted == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// listPermissionRequests answers the requests in one namespace.
+//
+// The list is what a reviewer works from, so it is authorized as a list rather
+// than per object: the console's RBAC is the boundary, and a reviewer who may not
+// list the namespace may not see the queue at all.
+func (h *Handler) listPermissionRequests(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace := c.Query("namespace")
+
+	if !authorizeNow(c, constants.LocalCluster, user, constants.ListVerb, namespace, "permissionrequests", "") {
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	list := &appv1.PermissionRequestList{}
+	opts := []client.ListOption{}
+	if namespace != "" {
+		opts = append(opts, client.InNamespace(namespace))
+	}
+	if err := cli.Direct().List(c.Request.Context(), list, opts...); err != nil {
+		fail(c, http.StatusInternalServerError, "listing permission requests: %s", err.Error())
+		return
+	}
+
+	phase := c.Query("phase")
+	items := make([]appv1.PermissionRequest, 0, len(list.Items))
+	for i := range list.Items {
+		request := list.Items[i]
+		if !phaseMatches(phase, string(request.Status.Phase)) {
+			continue
+		}
+		items = append(items, request)
+	}
+
+	succeed(c, listResult{Total: len(items), Items: items})
+}
+
+// getPermissionRequest answers one permission request, with the preview and the
+// approval ledger a reviewer needs to decide it.
+func (h *Handler) getPermissionRequest(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	request, found := readPermissionRequest(c, namespace, name)
+	if !found {
+		return
+	}
+	if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
+		return
+	}
+
+	// The object is the answer, not a wrapper around it: its status carries the
+	// ledger and the required count a reviewer reads, and the console's detail
+	// page reads the object's own shape.
+	succeed(c, request)
+}
+
+// approvePermissionRequest records one person's approval.
+//
+// The API writes the ledger and nothing else: whether the request is now approved
+// is the controller's decision, because the rule that counts approvals is the
+// platform's and the console is not the place to reimplement it. The same person
+// approving twice is refused, and so is the requester: a request signed off by
+// the session that asked for it is not a second opinion.
+func (h *Handler) approvePermissionRequest(c *gin.Context) {
+	h.decidePermissionRequest(c, true)
+}
+
+// rejectPermissionRequest records one person's rejection, which ends the request.
+func (h *Handler) rejectPermissionRequest(c *gin.Context) {
+	h.decidePermissionRequest(c, false)
+}
+
+func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	if !authorizeNow(c, constants.LocalCluster, user, constants.UpdateVerb, namespace, "permissionrequests", "status") {
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	var decided *appv1.PermissionRequest
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &appv1.PermissionRequest{}
+		if err := cli.Direct().Get(c.Request.Context(), clientKey(namespace, name), latest); err != nil {
+			return err
+		}
+		if latest.Status.Phase != "" && latest.Status.Phase != appv1.PermissionRequestPhasePending {
+			return &decisionConflict{reason: fmt.Sprintf("the request is %s, and a decided request is not decided again", latest.Status.Phase)}
+		}
+
+		requester := latest.Status.Requester
+		if requester == "" {
+			requester = requesterOf(c, latest)
+		}
+		if requester == user {
+			return &decisionConflict{reason: "the requester's own approval does not count: this request needs somebody else"}
+		}
+		for _, record := range latest.Status.Approvals {
+			if record.User == user {
+				return &decisionConflict{reason: "you have already decided this request"}
+			}
+		}
+
+		latest.Status.Approvals = append(latest.Status.Approvals, appv1.ApprovalRecord{User: user, At: metav1.Now()})
+		if approve {
+			latest.Status.Requester = requester
+		} else {
+			latest.Status.Phase = appv1.PermissionRequestPhaseRejected
+			latest.Status.Message = "rejected by " + user
+		}
+
+		if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
+			return err
+		}
+		decided = latest
+		return nil
+	})
+	if err != nil {
+		var conflict *decisionConflict
+		if errors.As(err, &conflict) {
+			fail(c, http.StatusConflict, "%s", conflict.Error())
+			return
+		}
+		if apierrors.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "the permission request was not found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "recording the decision: %s", err.Error())
+		return
+	}
+
+	requestregistry.Notify(name)
+	if approve {
+		c = audit.SetAuditInfo(c, audit.ApprovePermissionRequest, name, nil)
+	} else {
+		c = audit.SetAuditInfo(c, audit.RejectPermissionRequest, name, nil)
+	}
+
+	succeedAccepted(c, requestregistry.ReceiptOfPermissionRequest(decided))
+}
+
+// decisionConflict is a decision the request's state or the caller's identity
+// refuses. It is a distinct type so the handler can answer 409 rather than 500.
+type decisionConflict struct {
+	reason string
+}
+
+func (e *decisionConflict) Error() string { return e.reason }
+
+// requesterOf reads who asked, from the session the request names.
+//
+// It is a fallback: the controller records the requester on the status, and this
+// reads it from the session only when a request is decided before the controller
+// has looked at it.
+func requesterOf(c *gin.Context, request *appv1.PermissionRequest) string {
+	cli, err := pivot()
+	if err != nil {
+		return ""
+	}
+	session := &appv1.AgentSession{}
+	key := clientKey(request.Spec.SessionRef.Namespace, request.Spec.SessionRef.Name)
+	if err := cli.Direct().Get(c.Request.Context(), key, session); err != nil {
+		return ""
+	}
+	if request.Spec.SessionRef.UID != "" && string(session.UID) != request.Spec.SessionRef.UID {
+		return ""
+	}
+	return session.Spec.Owner.User
+}
+
+// readPermissionRequest reads one request and answers the call when it is not
+// there.
+func readPermissionRequest(c *gin.Context, namespace, name string) (*appv1.PermissionRequest, bool) {
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return nil, false
+	}
+	request := &appv1.PermissionRequest{}
+	if err := cli.Direct().Get(c.Request.Context(), clientKey(namespace, name), request); err != nil {
+		if apierrors.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "the permission request was not found")
+			return nil, false
+		}
+		fail(c, http.StatusInternalServerError, "reading the permission request: %s", err.Error())
+		return nil, false
+	}
+	return request, true
+}
+
+// resolvePermissionRequest previews what approving one request would grant.
+func (h *Handler) resolvePermissionRequest(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	request, found := readPermissionRequest(c, namespace, name)
+	if !found {
+		return
+	}
+	if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
+		return
+	}
+
+	preview, err := previewOf(c, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target)
+	if err != nil {
+		fail(c, http.StatusBadGateway, "previewing the request's scope: %s", err.Error())
+		return
+	}
+	succeed(c, preview)
+}

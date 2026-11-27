@@ -54,7 +54,7 @@ func newGroup() *appv1.ResourceGroup {
 
 func newSession(mode appv1.SessionMode) *appv1.AgentSession {
 	return &appv1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{Name: testSessionName, Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: testSessionName, Namespace: testNamespace, UID: types.UID("session-uid")},
 		Spec: appv1.AgentSessionSpec{
 			Owner: appv1.SessionOwner{User: "admin"},
 			GroupRef: appv1.GroupRef{
@@ -82,7 +82,7 @@ func newReconciler(t *testing.T, objects ...client.Object) (*Reconciler, client.
 		WithStatusSubresource(&appv1.AgentSession{}, &appv1.ResourceGroup{}).
 		Build()
 
-	return &Reconciler{Client: fakeClient}, fakeClient
+	return &Reconciler{Client: fakeClient, Sandbox: newFakeSandboxCluster()}, fakeClient
 }
 
 func mustReconcile(t *testing.T, r *Reconciler, name string) ctrl.Result {
@@ -171,26 +171,24 @@ func TestSessionTTLFollowsTheGroupCap(t *testing.T) {
 	}
 }
 
-// A sandbox session is not admitted in M1, and it says so instead of silently
-// behaving like a readonly one.
-func TestSandboxSessionStaysPendingWithACondition(t *testing.T) {
-	r, fakeClient := newReconciler(t, newSession(appv1.SessionModeSandbox))
+// A session that names no group at all is refused rather than given a sandbox
+// whose quota chain cannot be resolved. The sandbox path itself is covered in
+// sandbox_test.go.
+func TestSandboxSessionWithoutAGroupStaysPending(t *testing.T) {
+	session := newSession(appv1.SessionModeSandbox)
+	r, fakeClient := newReconciler(t, session)
 
 	result := mustReconcile(t, r, testSessionName)
-	if result.RequeueAfter != 0 {
-		t.Errorf("a sandbox session is requeued after %v, want no poll before M2", result.RequeueAfter)
+	if result.RequeueAfter != groupLookupInterval {
+		t.Errorf("the session is retried after %v, want %v", result.RequeueAfter, groupLookupInterval)
 	}
 
 	got := readSession(t, fakeClient)
 	if got.Status.Phase != appv1.SessionPhasePending {
 		t.Errorf("mode sandbox: phase = %q, want it to stay %q", got.Status.Phase, appv1.SessionPhasePending)
 	}
-	if got.Status.ExpiresAt != nil {
-		t.Errorf("mode sandbox: an expiry was written for a session that cannot become Ready")
-	}
-	condition := conditionOf(got, SandboxUnsupportedCondition)
-	if condition == nil || condition.Status != metav1.ConditionTrue {
-		t.Errorf("sandbox unsupported condition = %+v, want it true", condition)
+	if condition := conditionOf(got, GroupUnavailableCondition); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Errorf("group unavailable condition = %+v, want it true", condition)
 	}
 }
 

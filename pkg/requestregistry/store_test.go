@@ -1,0 +1,178 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package requestregistry
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+const (
+	storeNamespace = "demo-space1"
+	storeSession   = "sess-1"
+	storeSessionID = "uid-1"
+)
+
+func storeScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := appv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("building the scheme: %v", err)
+	}
+	return scheme
+}
+
+func storeClient(t *testing.T, objects ...client.Object) *ClientStore {
+	t.Helper()
+	return NewClientStore(fake.NewClientBuilder().
+		WithScheme(storeScheme(t)).
+		WithObjects(objects...).
+		Build())
+}
+
+func storeSessionObject(smokeTests ...appv1.SmokeTestRecord) *appv1.AgentSession {
+	return &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      storeSession,
+			Namespace: storeNamespace,
+			UID:       types.UID(storeSessionID),
+		},
+		Status: appv1.AgentSessionStatus{SmokeTests: smokeTests},
+	}
+}
+
+func permissionRequestOf(uid, name string) *appv1.PermissionRequest {
+	return &appv1.PermissionRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: storeNamespace,
+			CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Minute)),
+		},
+		Spec: appv1.PermissionRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: storeNamespace, Name: storeSession, UID: uid},
+			TTL:        &metav1.Duration{Duration: time.Hour},
+		},
+	}
+}
+
+func TestStoreReadsAPermissionRequest(t *testing.T) {
+	store := storeClient(t, permissionRequestOf(storeSessionID, "pr-0001"), storeSessionObject())
+
+	receipt, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: storeSessionID, SessionName: storeSession,
+	}, "pr-0001")
+	if err != nil || !found {
+		t.Fatalf("Lookup = found:%v err:%v, want the request", found, err)
+	}
+	if receipt.Phase != PendingPhase {
+		t.Errorf("phase = %q, want %q", receipt.Phase, PendingPhase)
+	}
+	if receipt.ExpiresAt == nil {
+		t.Error("the request's TTL did not become an expiry")
+	}
+}
+
+// Another session's request is answered as not found, not as somebody else's: the
+// difference is what a caller would use to map other sessions' ids.
+func TestStoreDoesNotReadAnotherSessionsRequest(t *testing.T) {
+	store := storeClient(t, permissionRequestOf("uid-other", "pr-0001"))
+
+	_, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: storeSessionID, SessionName: storeSession,
+	}, "pr-0001")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	if found {
+		t.Error("another session's request was readable")
+	}
+}
+
+func TestStoreReadsAChangeRequest(t *testing.T) {
+	request := &appv1.ChangeRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "cr-0001", Namespace: storeNamespace},
+		Spec: appv1.ChangeRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: storeNamespace, Name: storeSession, UID: storeSessionID},
+		},
+		Status: appv1.ChangeRequestStatus{Phase: appv1.ChangeRequestPhaseAccepted},
+	}
+	store := storeClient(t, request)
+
+	receipt, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: storeSessionID, SessionName: storeSession,
+	}, "cr-0001")
+	if err != nil || !found {
+		t.Fatalf("Lookup = found:%v err:%v, want the request", found, err)
+	}
+	if receipt.Phase != "Accepted" || receipt.NextAction != "await" {
+		t.Errorf("receipt = %+v, want an accepted change still awaiting its landing", receipt)
+	}
+}
+
+// A smoke test is one entry in the asking session's status, so it is addressed
+// through the session rather than by a name of its own in the cluster.
+func TestStoreReadsASmokeTestRecord(t *testing.T) {
+	store := storeClient(t, storeSessionObject(appv1.SmokeTestRecord{Name: "st-0001", Phase: "Succeeded"}))
+
+	receipt, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: storeSessionID, SessionName: storeSession,
+	}, "st-0001")
+	if err != nil || !found {
+		t.Fatalf("Lookup = found:%v err:%v, want the smoke test", found, err)
+	}
+	if receipt.Phase != "Succeeded" || receipt.NextAction != "done" {
+		t.Errorf("receipt = %+v, want the finished smoke test", receipt)
+	}
+}
+
+func TestStoreDoesNotReadASmokeTestOfAnotherSession(t *testing.T) {
+	store := storeClient(t, storeSessionObject(appv1.SmokeTestRecord{Name: "st-0001"}))
+
+	_, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: "uid-other", SessionName: storeSession,
+	}, "st-0001")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	if found {
+		t.Error("another session's smoke test was readable")
+	}
+}
+
+func TestStoreDoesNotReadAnUnknownId(t *testing.T) {
+	store := storeClient(t)
+	for _, id := range []string{"", "not-a-request", "pr-missing"} {
+		if _, found, err := store.Lookup(context.Background(), Scope{Namespace: storeNamespace}, id); err != nil || found {
+			t.Errorf("Lookup(%q) = found:%v err:%v, want not found", id, found, err)
+		}
+	}
+}
+
+func TestStoreWithoutAClientFails(t *testing.T) {
+	store := NewClientStore(nil)
+	if _, _, err := store.Lookup(context.Background(), Scope{Namespace: storeNamespace}, "pr-0001"); err == nil {
+		t.Fatal("Lookup = nil, want a failure")
+	}
+}

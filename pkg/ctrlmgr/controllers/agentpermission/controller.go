@@ -44,6 +44,7 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 )
 
 const (
@@ -70,8 +71,18 @@ type Reconciler struct {
 	client.Client
 }
 
-// Reconcile keeps one derived baseline in step with its group and its sessions.
+// Reconcile keeps one derived baseline in step with its group and its sessions,
+// and keeps the absorption marks of the namespace's authorizations current.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// Absorption is a property of a set of authorizations rather than of one
+	// object, so every pass rebuilds it for the namespace: a grant appearing,
+	// changing or going away changes which narrower grants are reported as
+	// covered, and a per-object mark would go stale on the objects nobody
+	// reconciled.
+	if err := r.recomputeAbsorption(ctx, req.Namespace); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	groupName, derived := groupOfBaseline(req.Name)
 	if !derived {
 		// A hand-written authorization's life belongs to whoever wrote it and to
@@ -308,6 +319,147 @@ func (r *Reconciler) groupToBaseline(_ context.Context, obj client.Object) []rec
 	return []reconcile.Request{{
 		NamespacedName: types.NamespacedName{Namespace: group.Namespace, Name: BaselineName(group.Name)},
 	}}
+}
+
+// recomputeAbsorption rebuilds status.absorbedBy and status.absorbedCount for the
+// authorizations of one namespace.
+//
+// It is presentation and nothing else: the decision reads every authorization, so
+// a grant reported as covered is still enforced exactly as it was. What the marks
+// buy is a list a person can act on — thirty grants that reduce to four — and the
+// answer to "is this request already covered", which spares a reviewer a decision
+// nobody needed to make.
+//
+// The set is grouped by audience, because an authorization for one session does
+// not cover an authorization for another: the marks say what the console should
+// fold away inside one session's view.
+func (r *Reconciler) recomputeAbsorption(ctx context.Context, namespace string) error {
+	if namespace == "" {
+		return nil
+	}
+
+	list := &appv1.AgentPermissionList{}
+	if err := r.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+
+	sets := make(map[string]*absorptionSet)
+	for i := range list.Items {
+		authorization := &list.Items[i]
+		if !authorization.DeletionTimestamp.IsZero() {
+			continue
+		}
+		// Only an active authorization takes part: an expired or revoked one is
+		// not in force, so it neither absorbs nor is absorbed.
+		if authorization.Status.Phase != "" && authorization.Status.Phase != appv1.PermissionPhaseActive {
+			continue
+		}
+
+		audience, ok := audienceOf(authorization)
+		if !ok {
+			continue
+		}
+		scope, err := permission.ScopeOf(authorization.Spec)
+		if err != nil {
+			continue
+		}
+
+		set := sets[audience]
+		if set == nil {
+			set = &absorptionSet{objects: make(map[string]*appv1.AgentPermission)}
+			sets[audience] = set
+		}
+		set.objects[authorization.Name] = authorization
+		set.grants = append(set.grants, permission.Grant{
+			Name:     authorization.Name,
+			Effect:   authorization.Spec.Effect,
+			Scope:    scope,
+			Tools:    authorization.Spec.Tools,
+			Baseline: authorization.Spec.Source == appv1.PermissionSourceBaseline,
+			GroupUID: groupUIDOf(authorization),
+		})
+	}
+
+	for _, set := range sets {
+		if err := r.writeAbsorption(ctx, set); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// absorptionSet is one audience's authorizations, assembled for the absorption
+// relation.
+type absorptionSet struct {
+	grants  []permission.Grant
+	objects map[string]*appv1.AgentPermission
+}
+
+// writeAbsorption stores one set's marks, writing only the objects whose marks
+// changed so that a pass with nothing to say does not bump resource versions.
+func (r *Reconciler) writeAbsorption(ctx context.Context, set *absorptionSet) error {
+	_, absorbed := permission.Absorb(set.grants)
+
+	coveredBy := make(map[string]string, len(absorbed))
+	covering := make(map[string]int, len(absorbed))
+	for _, entry := range absorbed {
+		coveredBy[entry.Grant.Name] = entry.CoveredBy
+		covering[entry.CoveredBy]++
+	}
+
+	for name, authorization := range set.objects {
+		wantBy := coveredBy[name]
+		wantCount := covering[name]
+		if authorization.Status.AbsorbedBy == wantBy && authorization.Status.AbsorbedCount == wantCount {
+			continue
+		}
+
+		key := client.ObjectKeyFromObject(authorization)
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &appv1.AgentPermission{}
+			if err := r.Get(ctx, key, latest); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if latest.Status.AbsorbedBy == wantBy && latest.Status.AbsorbedCount == wantCount {
+				return nil
+			}
+			latest.Status.AbsorbedBy = wantBy
+			latest.Status.AbsorbedCount = wantCount
+			return r.Status().Update(ctx, latest)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// audienceOf names the set an authorization belongs to: the group a baseline
+// stands for, or the session every other authorization belongs to.
+func audienceOf(authorization *appv1.AgentPermission) (string, bool) {
+	switch authorization.Spec.Source {
+	case appv1.PermissionSourceBaseline:
+		if authorization.Spec.GroupRef == nil || authorization.Spec.GroupRef.UID == "" {
+			return "", false
+		}
+		return "group:" + authorization.Spec.GroupRef.UID, true
+	case appv1.PermissionSourceManual, appv1.PermissionSourceRequest, "":
+		if authorization.Spec.SessionRef == nil || authorization.Spec.SessionRef.UID == "" {
+			return "", false
+		}
+		return "session:" + authorization.Spec.SessionRef.UID, true
+	default:
+		return "", false
+	}
+}
+
+// groupUIDOf is the group a baseline names, for the grant the absorption relation
+// reads.
+func groupUIDOf(authorization *appv1.AgentPermission) string {
+	if authorization.Spec.GroupRef == nil {
+		return ""
+	}
+	return authorization.Spec.GroupRef.UID
 }
 
 // SetupWithManager sets up the controller with the Manager.

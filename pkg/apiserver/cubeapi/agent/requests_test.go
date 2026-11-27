@@ -1,0 +1,664 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clients"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+)
+
+// agentSessionWithTools is the test session with an allowlist the request tools
+// need. The catalogue's default list is not used: a test that asked for a tool
+// the session does not carry would be refused before it reached the handler.
+func agentSessionWithTools(tools ...appv1.ToolName) *appv1.AgentSession {
+	session := sessionObject("uid-1", appv1.SessionPhaseReady, "jti-1")
+	session.Spec.Tools = tools
+	return session
+}
+
+func permissionRequestObject(uid, name string, phase appv1.PermissionRequestPhase) *appv1.PermissionRequest {
+	return &appv1.PermissionRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, UID: types.UID("pr-uid-" + name)},
+		Spec: appv1.PermissionRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: testNamespace, Name: "sess-1", UID: uid},
+			Namespaces: []string{testNamespace},
+			Target:     appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}},
+			Tools:      []appv1.ToolName{appv1.ToolGetResource},
+			Reason:     "read the deployment",
+		},
+		Status: appv1.PermissionRequestStatus{Phase: phase},
+	}
+}
+
+func decodeAnswer(t *testing.T, body []byte, into interface{}) {
+	t.Helper()
+	if err := json.Unmarshal(body, into); err != nil {
+		t.Fatalf("decoding %q: %v", string(body), err)
+	}
+}
+
+// requestSubmissionBody is one well-formed request_permission body.
+func requestSubmissionBody(key string, tools []string, reason string) []byte {
+	body := map[string]interface{}{
+		"namespaces":     []string{testNamespace},
+		"target":         map[string]interface{}{"kinds": []string{"apps/v1/Deployment"}},
+		"tools":          tools,
+		"reason":         reason,
+		"ttl":            "1h",
+		"idempotencyKey": key,
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		panic(err)
+	}
+	return encoded
+}
+
+// newAgentRouter is the surface behind the same stand-in for the session
+// middleware the other surface tests use.
+func newAgentRouter(session *appv1.AgentSession) http.Handler {
+	return newSurfaceRouter(session, stubResolver{})
+}
+
+func readPermissionRequestObject(t *testing.T, namespace, name string) *appv1.PermissionRequest {
+	t.Helper()
+	stored := &appv1.PermissionRequest{}
+	if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().Get(
+		context.Background(), clientKey(namespace, name), stored); err != nil {
+		t.Fatalf("reading %s/%s: %v", namespace, name, err)
+	}
+	return stored
+}
+
+// The receipt is what a submit tool answers with, so a recorded request has to
+// answer with the id a caller polls, before any person has looked at it.
+func TestCreatePermissionRequestAnswersAReceipt(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolRequestPermission, appv1.ToolGetResource)
+	startPlatform(t, []client.Object{session}, nil)
+	router := newAgentRouter(session)
+
+	recorder := perform(router, http.MethodPost, agentapi.PermissionRequests(), "", requestSubmissionBody("perm-1", []string{"get_resource"}, "read the deployment"))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("POST permission request = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var answer agentapi.Receipt
+	decodeAnswer(t, recorder.Body.Bytes(), &answer)
+	if answer.RequestID == "" || !strings.HasPrefix(answer.RequestID, constants.RequestIDPrefixPermission+"-") {
+		t.Errorf("requestId = %q, want a deterministic permission request name", answer.RequestID)
+	}
+	if answer.Kind != agentapi.RequestKindPermission || answer.Phase != "Pending" {
+		t.Errorf("answer = %+v, want a pending permission request", answer)
+	}
+	if answer.NextAction != agentapi.ActionAwait {
+		t.Errorf("next action = %q, want await", answer.NextAction)
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, answer.RequestID)
+	if stored.Labels[constants.LabelSessionUID] != "uid-1" {
+		t.Errorf("the request's session label = %q, want the session UID", stored.Labels[constants.LabelSessionUID])
+	}
+	if stored.Spec.SessionRef.UID != "uid-1" || stored.Spec.SessionRef.Name != "sess-1" {
+		t.Errorf("the request's sessionRef = %+v, want the asking session", stored.Spec.SessionRef)
+	}
+	if stored.Spec.ArgsDigest == "" {
+		t.Error("the request recorded no arguments digest, so a retry could not be compared")
+	}
+}
+
+// A retry has to answer with the record the first attempt left behind, and a key
+// reused for other arguments is a conflict rather than a replay.
+func TestCreatePermissionRequestIsIdempotent(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolRequestPermission, appv1.ToolGetResource, appv1.ToolGetLogs)
+	startPlatform(t, []client.Object{session}, nil)
+	router := newAgentRouter(session)
+
+	first := perform(router, http.MethodPost, agentapi.PermissionRequests(), "", requestSubmissionBody("perm-1", []string{"get_resource"}, "read the deployment"))
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first POST = %d, want 202: %s", first.Code, first.Body.String())
+	}
+	var created agentapi.Receipt
+	decodeAnswer(t, first.Body.Bytes(), &created)
+
+	replay := perform(router, http.MethodPost, agentapi.PermissionRequests(), "", requestSubmissionBody("perm-1", []string{"get_resource"}, "read the deployment"))
+	if replay.Code != http.StatusOK {
+		t.Fatalf("replay = %d, want 200 with the recorded receipt: %s", replay.Code, replay.Body.String())
+	}
+	var replayed agentapi.Receipt
+	decodeAnswer(t, replay.Body.Bytes(), &replayed)
+	if replayed.RequestID != created.RequestID {
+		t.Errorf("the replay named %q, and the first submission named %q", replayed.RequestID, created.RequestID)
+	}
+
+	mismatch := perform(router, http.MethodPost, agentapi.PermissionRequests(), "", requestSubmissionBody("perm-1", []string{"get_resource", "get_logs"}, "read the deployment"))
+	if mismatch.Code != http.StatusConflict {
+		t.Fatalf("a key reused with other arguments = %d, want 409: %s", mismatch.Code, mismatch.Body.String())
+	}
+	if !strings.Contains(mismatch.Body.String(), "different arguments") {
+		t.Errorf("the conflict does not say the arguments differ: %s", mismatch.Body.String())
+	}
+}
+
+// This path widens what a session reads and never what it writes: a write tool in
+// a request is refused before anything is recorded.
+func TestCreatePermissionRequestRefusesAWriteTool(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolRequestPermission, appv1.ToolSandboxApply)
+	startPlatform(t, []client.Object{session}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.PermissionRequests(), "",
+		requestSubmissionBody("perm-bad", []string{"sandbox_apply"}, "install something"))
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("a write tool in a request = %d, want 400: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestCreatePermissionRequestRequiresAnIdempotencyKey(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolRequestPermission, appv1.ToolGetResource)
+	startPlatform(t, []client.Object{session}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.PermissionRequests(), "",
+		requestSubmissionBody("", []string{"get_resource"}, "read the deployment"))
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("a request without an idempotency key = %d, want 400: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// A session that was not issued request_permission may not ask for scope.
+func TestCreatePermissionRequestRequiresTheTool(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolGetResource)
+	startPlatform(t, []client.Object{session}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.PermissionRequests(), "",
+		requestSubmissionBody("perm-1", []string{"get_resource"}, "read the deployment"))
+
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("a session without the tool = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// Another session's request is not found, and neither is one that never existed:
+// the two answers are the same because telling them apart would map other
+// sessions' ids.
+func TestGetRequestDoesNotLeakAnotherSessionsRecord(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolGetRequest)
+	foreign := permissionRequestObject("uid-other", "pr-foreign", appv1.PermissionRequestPhasePending)
+	startPlatform(t, []client.Object{session, foreign}, nil)
+	router := newAgentRouter(session)
+
+	for _, id := range []string{"pr-foreign", "pr-missing"} {
+		recorder := perform(router, http.MethodGet, agentapi.Prefix+"/requests/"+id, "", nil)
+		if recorder.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404: %s", id, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestGetRequestAnswersTheReceipt(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolGetRequest)
+	request := permissionRequestObject("uid-1", "pr-own", appv1.PermissionRequestPhaseApproved)
+	request.Status.GrantRef = &appv1.ObjectRef{Namespace: testNamespace, Name: "grant-pr-own", UID: "grant-uid"}
+	startPlatform(t, []client.Object{session, request}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodGet, agentapi.Prefix+"/requests/pr-own", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET request = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var answer agentapi.Receipt
+	decodeAnswer(t, recorder.Body.Bytes(), &answer)
+	if answer.Phase != "Approved" || answer.NextAction != agentapi.ActionDone {
+		t.Errorf("answer = %+v, want the approved record", answer)
+	}
+	if answer.GrantRef == nil || answer.GrantRef.Name != "grant-pr-own" {
+		t.Errorf("grantRef = %+v, want the authorization the request produced", answer.GrantRef)
+	}
+}
+
+// A finished receipt stays readable: reading it is not an authorization question,
+// and a grant revoked afterwards does not rewrite what happened.
+func TestTerminalReceiptIsReadableAfterTheGrantIsRevoked(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolGetRequest)
+	request := permissionRequestObject("uid-1", "pr-own", appv1.PermissionRequestPhaseApproved)
+	request.Status.GrantRef = &appv1.ObjectRef{Namespace: testNamespace, Name: "grant-pr-own"}
+	revoked := &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{Name: "grant-pr-own", Namespace: testNamespace},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster: testCluster, Effect: appv1.PermissionEffectAllow, Source: appv1.PermissionSourceRequest,
+			SessionRef: &appv1.ObjectRef{Namespace: testNamespace, Name: "sess-1", UID: "uid-1"},
+		},
+		Status: appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseRevoked},
+	}
+	startPlatform(t, []client.Object{session, request, revoked}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodGet, agentapi.Prefix+"/requests/pr-own", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET a terminal receipt = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// The list is the session's own queue: other sessions' requests, and records of
+// another kind, do not appear.
+func TestListRequestsIsFilteredBySessionAndKind(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolListRequests)
+	own := permissionRequestObject("uid-1", "pr-own", appv1.PermissionRequestPhasePending)
+	foreign := permissionRequestObject("uid-other", "pr-foreign", appv1.PermissionRequestPhasePending)
+	change := &appv1.ChangeRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "cr-own", Namespace: testNamespace},
+		Spec: appv1.ChangeRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: testNamespace, Name: "sess-1", UID: "uid-1"},
+		},
+	}
+	startPlatform(t, []client.Object{session, own, foreign, change}, nil)
+	router := newAgentRouter(session)
+
+	recorder := perform(router, http.MethodGet, agentapi.Requests(), "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var all struct {
+		Total int                `json:"total"`
+		Items []agentapi.Receipt `json:"items"`
+	}
+	decodeAnswer(t, recorder.Body.Bytes(), &all)
+	if all.Total != 2 {
+		t.Errorf("total = %d, want the session's two records", all.Total)
+	}
+	for _, item := range all.Items {
+		if item.RequestID == "pr-foreign" {
+			t.Error("another session's request appeared in the list")
+		}
+	}
+
+	filtered := perform(router, http.MethodGet, agentapi.Requests()+"?kind=ChangeRequest", "", nil)
+	if filtered.Code != http.StatusOK {
+		t.Fatalf("GET requests with a kind filter = %d, want 200: %s", filtered.Code, filtered.Body.String())
+	}
+	var changes struct {
+		Total int                `json:"total"`
+		Items []agentapi.Receipt `json:"items"`
+	}
+	decodeAnswer(t, filtered.Body.Bytes(), &changes)
+	if changes.Total != 1 || changes.Items[0].RequestID != "cr-own" {
+		t.Errorf("kind filter answered %+v, want the one change request", changes)
+	}
+
+	badKind := perform(router, http.MethodGet, agentapi.Requests()+"?kind=Nonsense", "", nil)
+	if badKind.Code != http.StatusBadRequest {
+		t.Errorf("an unknown kind filter = %d, want 400: %s", badKind.Code, badKind.Body.String())
+	}
+}
+
+// A wait that outlives its timeout is a normal answer: the request is still
+// pending, and the receipt says to ask again.
+func TestAwaitTimesOutWithAPendingReceipt(t *testing.T) {
+	resetAwaitGuard(t)
+	session := agentSessionWithTools(appv1.ToolAwaitRequest)
+	request := permissionRequestObject("uid-1", "pr-await", appv1.PermissionRequestPhasePending)
+	startPlatform(t, []client.Object{session, request}, nil)
+
+	started := time.Now()
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.Prefix+"/requests/pr-await/await", "",
+		[]byte(`{"timeoutSeconds":1}`))
+	elapsed := time.Since(started)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("await = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer agentapi.Receipt
+	decodeAnswer(t, recorder.Body.Bytes(), &answer)
+	if answer.Phase != "Pending" {
+		t.Errorf("phase = %q, want Pending", answer.Phase)
+	}
+	if answer.RetryAfterSeconds == nil {
+		t.Error("a timed-out wait does not say when to ask again")
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Errorf("await returned after %v, before its 1s bound", elapsed)
+	}
+}
+
+// A wait ends when the record moves, and the answer is the state the record moved
+// to rather than the notification's claim.
+func TestAwaitWakesWhenTheRecordIsApproved(t *testing.T) {
+	resetAwaitGuard(t)
+	session := agentSessionWithTools(appv1.ToolAwaitRequest)
+	request := permissionRequestObject("uid-1", "pr-await", appv1.PermissionRequestPhasePending)
+	startPlatform(t, []client.Object{session, request}, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(50 * time.Millisecond)
+		stored := readPermissionRequestObject(t, testNamespace, "pr-await")
+		stored.Status.Phase = appv1.PermissionRequestPhaseApproved
+		if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().Status().Update(context.Background(), stored); err != nil {
+			return
+		}
+		requestregistry.Notify("pr-await")
+	}()
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.Prefix+"/requests/pr-await/await", "",
+		[]byte(`{"timeoutSeconds":10}`))
+	<-done
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("await = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer agentapi.Receipt
+	decodeAnswer(t, recorder.Body.Bytes(), &answer)
+	if answer.Phase != "Approved" || answer.NextAction != agentapi.ActionDone {
+		t.Errorf("answer = %+v, want the approved record", answer)
+	}
+}
+
+// One session waits on one request at a time: a model that is waiting on two has
+// lost track of what it asked for.
+func TestSecondConcurrentAwaitIsRefused(t *testing.T) {
+	resetAwaitGuard(t)
+	session := agentSessionWithTools(appv1.ToolAwaitRequest)
+	request := permissionRequestObject("uid-1", "pr-await", appv1.PermissionRequestPhasePending)
+	startPlatform(t, []client.Object{session, request}, nil)
+	router := newAgentRouter(session)
+
+	firstDone := make(chan int, 1)
+	go func() {
+		recorder := perform(router, http.MethodPost, agentapi.Prefix+"/requests/pr-await/await", "",
+			[]byte(`{"timeoutSeconds":1}`))
+		firstDone <- recorder.Code
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	second := perform(router, http.MethodPost, agentapi.Prefix+"/requests/pr-await/await", "",
+		[]byte(`{"timeoutSeconds":1}`))
+	if second.Code != http.StatusTooManyRequests {
+		t.Errorf("the second concurrent await = %d, want 429: %s", second.Code, second.Body.String())
+	}
+	if code := <-firstDone; code != http.StatusOK {
+		t.Errorf("the first await = %d, want 200", code)
+	}
+}
+
+// A wait is long enough for the session to end underneath it, so the answer is
+// only sent while the session that asked still stands.
+func TestAwaitRefusesWhenTheSessionEndsDuringTheWait(t *testing.T) {
+	resetAwaitGuard(t)
+	session := agentSessionWithTools(appv1.ToolAwaitRequest)
+	request := permissionRequestObject("uid-1", "pr-await", appv1.PermissionRequestPhasePending)
+	startPlatform(t, []client.Object{session, request}, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(50 * time.Millisecond)
+		client := clients.Interface().Kubernetes(constants.LocalCluster).Direct()
+
+		latestSession := &appv1.AgentSession{}
+		if err := client.Get(context.Background(), clientKey(testNamespace, "sess-1"), latestSession); err == nil {
+			latestSession.Status.Phase = appv1.SessionPhaseRevoked
+			_ = client.Status().Update(context.Background(), latestSession)
+		}
+		latestRequest := &appv1.PermissionRequest{}
+		if err := client.Get(context.Background(), clientKey(testNamespace, "pr-await"), latestRequest); err == nil {
+			latestRequest.Status.Phase = appv1.PermissionRequestPhaseApproved
+			_ = client.Status().Update(context.Background(), latestRequest)
+		}
+		requestregistry.Notify("pr-await")
+	}()
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.Prefix+"/requests/pr-await/await", "",
+		[]byte(`{"timeoutSeconds":10}`))
+	<-done
+
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("await after the session was revoked = %d, want 401: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// Only a pending request is withdrawn, and the record says so afterwards.
+func TestCancelPermissionRequest(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	request := permissionRequestObject("uid-1", "pr-cancel", appv1.PermissionRequestPhasePending)
+	startPlatform(t, []client.Object{session, request}, nil)
+	router := newAgentRouter(session)
+
+	recorder := perform(router, http.MethodPost, agentapi.Prefix+"/requests/pr-cancel/cancel", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("cancel = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer agentapi.Receipt
+	decodeAnswer(t, recorder.Body.Bytes(), &answer)
+	if answer.Phase != "Cancelled" || answer.NextAction != agentapi.ActionDone {
+		t.Errorf("answer = %+v, want the withdrawn record", answer)
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, "pr-cancel")
+	if stored.Status.Phase != appv1.PermissionRequestPhaseCancelled {
+		t.Errorf("the record's phase = %q, want Cancelled", stored.Status.Phase)
+	}
+
+	again := perform(router, http.MethodPost, agentapi.Prefix+"/requests/pr-cancel/cancel", "", nil)
+	if again.Code != http.StatusConflict {
+		t.Errorf("cancelling a finished request = %d, want 409: %s", again.Code, again.Body.String())
+	}
+}
+
+// A change request is withdrawn through the same state machine a person uses, so
+// the two halves cannot disagree about which transitions exist.
+func TestCancelChangeRequestUsesTheStateMachine(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	pending := &appv1.ChangeRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "cr-pending", Namespace: testNamespace},
+		Spec: appv1.ChangeRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: testNamespace, Name: "sess-1", UID: "uid-1"},
+		},
+		Status: appv1.ChangeRequestStatus{Phase: appv1.ChangeRequestPhasePending},
+	}
+	accepted := &appv1.ChangeRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "cr-accepted", Namespace: testNamespace},
+		Spec: appv1.ChangeRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: testNamespace, Name: "sess-1", UID: "uid-1"},
+		},
+		Status: appv1.ChangeRequestStatus{Phase: appv1.ChangeRequestPhaseAccepted},
+	}
+	startPlatform(t, []client.Object{session, pending, accepted}, nil)
+	router := newAgentRouter(session)
+
+	recorder := perform(router, http.MethodPost, agentapi.Prefix+"/requests/cr-pending/cancel", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("cancel a pending change = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	stored := &appv1.ChangeRequest{}
+	if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().
+		Get(context.Background(), clientKey(testNamespace, "cr-pending"), stored); err != nil {
+		t.Fatalf("reading the change request: %v", err)
+	}
+	if stored.Status.Phase != appv1.ChangeRequestPhaseCancelled {
+		t.Errorf("the change request's phase = %q, want Cancelled", stored.Status.Phase)
+	}
+
+	// Once somebody accepted the change, withdrawing it is another request.
+	recorder = perform(router, http.MethodPost, agentapi.Prefix+"/requests/cr-accepted/cancel", "", nil)
+	if recorder.Code != http.StatusConflict {
+		t.Errorf("cancel an accepted change = %d, want 409: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// A request the session may not see is not there to withdraw.
+func TestCancelUnknownRequestIs404(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	startPlatform(t, []client.Object{session}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.Prefix+"/requests/not-a-request/cancel", "", nil)
+	if recorder.Code != http.StatusNotFound {
+		t.Errorf("cancel an unknown id = %d, want 404: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// resetAwaitGuard clears the process-wide wait count between tests: a leaked wait
+// would make the next test's first await answer 429.
+func resetAwaitGuard(t *testing.T) {
+	t.Helper()
+	previous := sessionWaits
+	sessionWaits = newAwaitGuard()
+	t.Cleanup(func() { sessionWaits = previous })
+}
+
+// --- the human API ---
+
+func pendingRequestForReview(requester string) *appv1.PermissionRequest {
+	request := permissionRequestObject("uid-1", "pr-review", appv1.PermissionRequestPhasePending)
+	request.Status.Requester = requester
+	request.Status.RequiredApprovers = 2
+	return request
+}
+
+func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
+	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+
+	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Pending", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET permission requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var list struct {
+		Total int                       `json:"total"`
+		Items []appv1.PermissionRequest `json:"items"`
+	}
+	decodeAnswer(t, recorder.Body.Bytes(), &list)
+	if list.Total != 1 || list.Items[0].Status.RequiredApprovers != 2 {
+		t.Errorf("list = %+v, want the pending request with its required approvers", list)
+	}
+
+	other := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Approved", testUser, nil)
+	var filtered struct {
+		Total int `json:"total"`
+	}
+	decodeAnswer(t, other.Body.Bytes(), &filtered)
+	if filtered.Total != 0 {
+		t.Errorf("a phase filter answered %d records, want none", filtered.Total)
+	}
+}
+
+func TestPermissionRequestAPIWithoutTheRightIs403(t *testing.T) {
+	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	withAuthorize(t, func(context.Context, string, string, authorizer.Attributes) error {
+		return errors.New("the caller may not review permissions")
+	})
+	router := newManualRouter()
+
+	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace, testUser, nil)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("GET permission requests = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestApprovePermissionRequestRecordsTheLedger(t *testing.T) {
+	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	path := "/api/v1/cube/permissionrequests/" + testNamespace + "/pr-review/approve"
+
+	recorder := perform(router, http.MethodPost, path, "reviewer-a", []byte(`{}`))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("the first approval = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
+	if len(stored.Status.Approvals) != 1 || stored.Status.Approvals[0].User != "reviewer-a" {
+		t.Fatalf("approvals = %+v, want reviewer-a's one entry", stored.Status.Approvals)
+	}
+	if stored.Status.Phase != appv1.PermissionRequestPhasePending {
+		t.Errorf("the API advanced the phase to %q; that is the controller's decision", stored.Status.Phase)
+	}
+
+	again := perform(router, http.MethodPost, path, "reviewer-a", []byte(`{}`))
+	if again.Code != http.StatusConflict {
+		t.Errorf("the same person approving twice = %d, want 409: %s", again.Code, again.Body.String())
+	}
+
+	self := perform(router, http.MethodPost, path, testUser, []byte(`{}`))
+	if self.Code != http.StatusConflict {
+		t.Errorf("the requester approving their own request = %d, want 409: %s", self.Code, self.Body.String())
+	}
+}
+
+func TestRejectPermissionRequestEndsIt(t *testing.T) {
+	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/reject", "reviewer-b", []byte(`{}`))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("reject = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
+	if stored.Status.Phase != appv1.PermissionRequestPhaseRejected {
+		t.Errorf("phase = %q, want Rejected", stored.Status.Phase)
+	}
+	if !strings.Contains(stored.Status.Message, "reviewer-b") {
+		t.Errorf("the message %q does not say who rejected the request", stored.Status.Message)
+	}
+}
+
+func TestResolvePermissionRequestPreviewsTheScope(t *testing.T) {
+	session := sessionObject("uid-1", appv1.SessionPhaseReady, "jti-1")
+	request := pendingRequestForReview(testUser)
+	request.Spec.Namespaces = []string{testNamespace}
+	request.Spec.Target = appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}, MatchLabels: map[string]string{"app": "shop-web"}}
+
+	startPlatform(t, []client.Object{session, request}, nil)
+	withAuthorize(t, allowAll)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic(
+		unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "shop-web"}),
+		unstructuredObject("apps/v1", "Deployment", testNamespace, "other", map[string]string{"app": "other"}),
+	))
+
+	recorder := perform(newManualRouter(), http.MethodGet,
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/resolved", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET resolved = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var preview scopePreview
+	decodeAnswer(t, recorder.Body.Bytes(), &preview)
+	if preview.Objects != 1 {
+		t.Errorf("objects = %d, want the one deployment the labels match", preview.Objects)
+	}
+	if preview.Namespaces != 1 || len(preview.Sample) != 1 {
+		t.Errorf("preview = %+v, want one namespace and one sample", preview)
+	}
+}

@@ -1,0 +1,290 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package changerequest advances a ChangeRequest from what people have decided
+// about it to what its record says next.
+//
+// The platform never lands a change: "Applied" records that a person landed it
+// through the channel that owns the resources, and this controller only moves
+// the record. What it decides is whether the evidence a session gathered still
+// describes the change under review and whether enough distinct people have
+// approved it; everything else is the API's to write.
+package changerequest
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+)
+
+const (
+	// EvidenceBoundCondition says the evidence a reviewer reads is bound to the
+	// change set under review: the digest and sandbox UID in spec.evidence equal
+	// the ones in spec.changeSet. A change whose binding is broken is never
+	// accepted, because approving it would approve something nobody validated.
+	EvidenceBoundCondition = "EvidenceBound"
+
+	// ApprovalsSatisfiedCondition says enough distinct people, none of them the
+	// requester in an environment that separates duties, have approved it.
+	ApprovalsSatisfiedCondition = "ApprovalsSatisfied"
+
+	// GroupUnavailableCondition says the environment a change needs cannot be
+	// read, so its approval threshold cannot be derived.
+	GroupUnavailableCondition = "GroupUnavailable"
+
+	// LandedCondition records that a person landed the change.
+	LandedCondition = "Landed"
+)
+
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=changerequests,verbs=get;list;watch;update;patch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=changerequests/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=resourcegroups,verbs=get;list;watch
+
+// Reconciler advances one change request.
+type Reconciler struct {
+	client.Client
+}
+
+// Reconcile moves one change request to the phase its facts allow.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	change := &appv1.ChangeRequest{}
+	if err := r.Get(ctx, req.NamespacedName, change); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !change.DeletionTimestamp.IsZero() {
+		// A change request is a record; withdrawing one is a phase, not a
+		// delete, so nothing has to be cleaned up before it goes.
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{}, r.observe(ctx, change)
+}
+
+// observe decides whether the record may move, and writes the answer.
+func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) error {
+	if terminal(change.Status.Phase) {
+		return nil
+	}
+
+	status := change.Status
+	status.ObservedGeneration = change.Generation
+
+	bound := evidenceBound(change)
+	setBoolCondition(&status, change, EvidenceBoundCondition, bound,
+		"EvidenceMismatch", "the evidence is not bound to the change set under review",
+		"EvidenceBound", "the evidence names the change set it was gathered for")
+
+	if change.Status.Phase == appv1.ChangeRequestPhaseAccepted && change.Status.LandedBy != "" {
+		return r.writeStatus(ctx, client.ObjectKeyFromObject(change), r.land(&status, change))
+	}
+
+	environment, reason, err := r.environmentOf(ctx, change)
+	if err != nil {
+		return err
+	}
+	if environment == "" {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               GroupUnavailableCondition,
+			Status:             metav1.ConditionTrue,
+			Reason:             "GroupUnavailable",
+			Message:            reason,
+			ObservedGeneration: change.Generation,
+		})
+		meta.RemoveStatusCondition(&status.Conditions, ApprovalsSatisfiedCondition)
+		return r.writeStatus(ctx, client.ObjectKeyFromObject(change), status)
+	}
+	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
+
+	approval := resourcegroup.ApprovalFor(environment)
+
+	verdict := resourcegroup.Review(resourcegroup.Change{
+		Requester:   change.Status.Requester,
+		Environment: environment,
+		Approvers:   approversOf(change.Status.Approvals),
+		Evidence:    evidenceOf(change.Spec.Evidence),
+	})
+
+	setBoolCondition(&status, change, ApprovalsSatisfiedCondition, verdict.MayLand,
+		"ShortOfApprovals", verdict.Reason,
+		"ApprovalsSatisfied", verdict.Reason)
+
+	// A change is only accepted once its evidence is bound to it and enough
+	// people have taken responsibility for it. The evidence rule is asked first
+	// so a broken binding is what the message says rather than a head count.
+	if bound && verdict.MayLand {
+		next, err := resourcegroup.NextPhase(change.Status.Phase, resourcegroup.EventAccept)
+		if err != nil {
+			clog.Warn("changerequest: %s/%s cannot be accepted: %v", change.Namespace, change.Name, err)
+		} else {
+			status.Phase = next
+			status.Message = fmt.Sprintf("%d approval(s) recorded: %s (this environment asks for %d)",
+				len(approversOf(change.Status.Approvals)), verdict.Reason, approval.Approvers)
+		}
+	}
+
+	return r.writeStatus(ctx, client.ObjectKeyFromObject(change), status)
+}
+
+// land moves an accepted change to Applied once somebody recorded landing it.
+// The phase is written here as well as by the API so that a landedBy written by
+// any other client still moves the record.
+func (r *Reconciler) land(status *appv1.ChangeRequestStatus, change *appv1.ChangeRequest) appv1.ChangeRequestStatus {
+	next, err := resourcegroup.NextPhase(change.Status.Phase, resourcegroup.EventApply)
+	if err != nil {
+		clog.Warn("changerequest: %s/%s cannot be marked applied: %v", change.Namespace, change.Name, err)
+		return *status
+	}
+	status.Phase = next
+	status.Message = fmt.Sprintf("landed by %s", change.Status.LandedBy)
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               LandedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             "LandedByPerson",
+		Message:            fmt.Sprintf("%s recorded landing this change through the channel that owns the resources", change.Status.LandedBy),
+		ObservedGeneration: change.Generation,
+	})
+	return *status
+}
+
+// environmentOf reads where the change's group sits.
+func (r *Reconciler) environmentOf(ctx context.Context, change *appv1.ChangeRequest) (appv1.Environment, string, error) {
+	ref := change.Spec.GroupRef
+	if ref.Name == "" {
+		return "", "the change request names no group, so its approval threshold cannot be derived", nil
+	}
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = change.Namespace
+	}
+
+	group := &appv1.ResourceGroup{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, group)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Sprintf("the group %q does not exist in namespace %q", ref.Name, namespace), nil
+		}
+		return "", "", err
+	}
+	if ref.UID != "" && string(group.UID) != ref.UID {
+		return "", fmt.Sprintf("the group %q has UID %s, and the change request refers to %s", ref.Name, group.UID, ref.UID), nil
+	}
+	return group.Status.Environment, "", nil
+}
+
+// evidenceOf turns what the session recorded into the rules' own type.
+func evidenceOf(evidence appv1.Evidence) resourcegroup.Evidence {
+	return resourcegroup.Evidence{
+		DryRun:         evidence.DryRun,
+		Policy:         evidence.Policy,
+		SmokeTest:      evidence.SmokeTest,
+		QuotaEstimated: len(evidence.Quota.Delta) > 0 || len(evidence.Quota.Remaining) > 0,
+	}
+}
+
+// approversOf flattens the ledger. The rules count distinct people themselves:
+// a counter could not answer whether the same person approved twice.
+func approversOf(records []appv1.ApprovalRecord) []string {
+	out := make([]string, 0, len(records))
+	for _, record := range records {
+		out = append(out, record.User)
+	}
+	return out
+}
+
+// evidenceBound reports whether the evidence describes the change set it names.
+//
+// The digest and the sandbox UID are the two halves that matter: the digest
+// binds the checks to the manifests, and the sandbox UID binds them to the
+// disposable namespace they ran in, which is the one thing that lets a second
+// session with the same name reuse a change set number without inheriting its
+// evidence.
+func evidenceBound(change *appv1.ChangeRequest) bool {
+	if change.Spec.ChangeSet.Digest == "" || change.Spec.Evidence.Digest == "" {
+		return false
+	}
+	if change.Spec.ChangeSet.Digest != change.Spec.Evidence.Digest {
+		return false
+	}
+	if change.Spec.ChangeSet.SandboxUID == "" || change.Spec.Evidence.SandboxUID == "" {
+		return false
+	}
+	return change.Spec.ChangeSet.SandboxUID == change.Spec.Evidence.SandboxUID
+}
+
+// setBoolCondition writes a condition that is true or false, clearing it when it
+// is false and no reason is given.
+func setBoolCondition(status *appv1.ChangeRequestStatus, change *appv1.ChangeRequest, conditionType string, ok bool, falseReason, falseMessage, trueReason, trueMessage string) {
+	if ok {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               conditionType,
+			Status:             metav1.ConditionTrue,
+			Reason:             trueReason,
+			Message:            trueMessage,
+			ObservedGeneration: change.Generation,
+		})
+		return
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               conditionType,
+		Status:             metav1.ConditionFalse,
+		Reason:             falseReason,
+		Message:            falseMessage,
+		ObservedGeneration: change.Generation,
+	})
+}
+
+func terminal(phase appv1.ChangeRequestPhase) bool {
+	switch phase {
+	case appv1.ChangeRequestPhaseApplied, appv1.ChangeRequestPhaseRejected, appv1.ChangeRequestPhaseCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+// writeStatus records the status unless it is already what it would be.
+func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, status appv1.ChangeRequestStatus) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		change := &appv1.ChangeRequest{}
+		if err := r.Get(ctx, key, change); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if reflect.DeepEqual(change.Status, status) {
+			return nil
+		}
+		change.Status = status
+		return r.Status().Update(ctx, change)
+	})
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&appv1.ChangeRequest{}).
+		Complete(&Reconciler{Client: mgr.GetClient()})
+}

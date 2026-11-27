@@ -649,11 +649,20 @@ func TestDeclareMemberWritesTheGroupLabel(t *testing.T) {
 	}
 }
 
-func TestManualAPIPathsNotInThisReleaseAnswer501(t *testing.T) {
+// The request and change-request APIs are served now, and they run on the
+// console's authentication: a call that reached them without a logged-in person
+// is refused rather than answered as a stub.
+func TestRequestAPIsRequireALoggedInCaller(t *testing.T) {
 	startPlatform(t, nil, nil)
+	router := newManualRouter()
 
-	recorder := perform(newManualRouter(), http.MethodGet, "/api/v1/cube/permissionrequests", testUser, nil)
-	if recorder.Code != http.StatusNotImplemented {
-		t.Fatalf("GET permission requests = %d, want 501: %s", recorder.Code, recorder.Body.String())
+	for _, path := range []string{
+		"/api/v1/cube/permissionrequests",
+		"/api/v1/cube/changerequests",
+	} {
+		recorder := perform(router, http.MethodGet, path, "", nil)
+		if recorder.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s without a caller = %d, want 401: %s", path, recorder.Code, recorder.Body.String())
+		}
 	}
 }

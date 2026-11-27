@@ -29,6 +29,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/warden/localmgr/controllers/quota"
 	tenant "github.com/kubecube-io/kubecube/pkg/warden/localmgr/controllers/tenant"
 	user "github.com/kubecube-io/kubecube/pkg/warden/localmgr/controllers/user"
+	"github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/agentwrite"
 	hotplug2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/hotplug"
 	project2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/project"
 	quota2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/quota"
@@ -143,4 +144,7 @@ func setupWithWebhooks(m *LocalManager) {
 	hookServer.Register("/warden-validate-tenant-kubecube-io-v1-project", &webhook.Admission{Handler: project2.NewValidator(m.GetClient(), m.IsMemberCluster, decoder)})
 	hookServer.Register("/validate-core-kubernetes-v1-resource-quota", &webhook.Admission{Handler: quota2.NewValidator(m.PivotClient.Direct(), m.GetClient(), decoder)})
 	hookServer.Register("/warden-validate-hotplug-kubecube-io-v1-hotplug", admisson.ValidatingWebhookFor(m.GetScheme(), hotplug2.NewHotplugValidator(m.IsMemberCluster)))
+	// The member's last line for an agent session's writes: a request that does
+	// not carry the agent marker group is allowed straight through.
+	hookServer.Register("/warden-validate-app-kubecube-io-v1-agent-write", &webhook.Admission{Handler: agentwrite.NewValidator(m.GetClient())})
 }

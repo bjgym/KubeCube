@@ -1,0 +1,145 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package requestregistry answers "where does this request stand" for the three
+// things an agent can leave behind, and waits on one of them without holding a
+// connection forever.
+//
+// The three records are different objects with different status shapes: a
+// permission request and a change request each carry a phase on their own status,
+// and a smoke test is one entry in a session's status. A caller polls one id and
+// should not have to know which of the three it is holding, so the adapters here
+// turn all three into one receipt, and the registry here reads that receipt back
+// from the object rather than from a notification: a notification says "look
+// again", and what a look finds is the truth.
+package requestregistry
+
+import (
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+const (
+	// PendingPhase is what a record with no phase yet is reported as. The
+	// controller writes the phase, and a record that exists but has not been
+	// looked at yet is pending rather than unknown.
+	PendingPhase = "Pending"
+
+	// RetryAfterSeconds is how long a caller is told to wait before asking about a
+	// request that is still open. It is a floor rather than a promise: the record
+	// can move sooner, and a caller that waits on the request end learns that
+	// sooner.
+	RetryAfterSeconds = 5
+
+	// SmokeTestLimit bounds the smoke test history a session keeps. A receipt
+	// older than the bound is answered as not found rather than kept forever.
+	SmokeTestLimit = 8
+)
+
+// ReceiptOfPermissionRequest is one permission request as a caller reads it.
+func ReceiptOfPermissionRequest(request *appv1.PermissionRequest) agentapi.Receipt {
+	phase := string(request.Status.Phase)
+	if phase == "" {
+		phase = PendingPhase
+	}
+	receipt := receipt(agentapi.Receipt{
+		RequestID: request.Name,
+		Kind:      agentapi.RequestKindPermission,
+		Phase:     phase,
+		ExpiresAt: expiresAt(request.CreationTimestamp.Time, request.Spec.TTL),
+		Message:   request.Status.Message,
+	})
+	if grant := request.Status.GrantRef; grant != nil {
+		receipt.GrantRef = &agentapi.RequestGrant{
+			Namespace: grant.Namespace,
+			Name:      grant.Name,
+			UID:       grant.UID,
+		}
+	}
+	return receipt
+}
+
+// ReceiptOfChangeRequest is one change request as a caller reads it.
+func ReceiptOfChangeRequest(request *appv1.ChangeRequest) agentapi.Receipt {
+	phase := string(request.Status.Phase)
+	if phase == "" {
+		phase = PendingPhase
+	}
+	return receipt(agentapi.Receipt{
+		RequestID: request.Name,
+		Kind:      agentapi.RequestKindChange,
+		Phase:     phase,
+		ExpiresAt: expiresAt(request.CreationTimestamp.Time, nil),
+		Message:   request.Status.Message,
+	})
+}
+
+// ReceiptOfSmokeTest is one recorded smoke test as a caller reads it.
+//
+// The record is the receipt: the session's status is where a smoke test's
+// result lives, and the name the caller polls with is the record's name, so the
+// two cannot disagree about which run is being asked about.
+func ReceiptOfSmokeTest(record appv1.SmokeTestRecord) agentapi.Receipt {
+	phase := record.Phase
+	if phase == "" {
+		phase = PendingPhase
+	}
+	var expiresAt *time.Time
+	if record.FinishedAt != nil {
+		finished := record.FinishedAt.Time
+		expiresAt = &finished
+	}
+	return receipt(agentapi.Receipt{
+		RequestID: record.Name,
+		Kind:      agentapi.RequestKindSmoke,
+		Phase:     phase,
+		ExpiresAt: expiresAt,
+	})
+}
+
+// receipt fills in the fields every kind derives the same way from its kind and
+// phase: who it is waiting for, what the caller should do next, and how long to
+// wait before asking again.
+func receipt(base agentapi.Receipt) agentapi.Receipt {
+	base.WaitingOn = agentapi.WaitingOnFor(base.Kind, base.Phase)
+	base.NextAction = agentapi.NextActionFor(base.Kind, base.Phase)
+
+	// A retry interval is only meaningful while there is something to wait for.
+	// A terminal receipt that carried one would suggest the answer can still move.
+	if base.NextAction == agentapi.ActionAwait {
+		retry := RetryAfterSeconds
+		base.RetryAfterSeconds = &retry
+	}
+	return base
+}
+
+// expiresAt is when a record stops being answerable, from the moment it was
+// written and the TTL it asked for.
+//
+// The expiry is derived rather than stored so that editing the record cannot
+// extend its own life, and it is absent when the record asked for no TTL: a
+// record with no expiry is one a person decides, not one the clock decides.
+func expiresAt(created time.Time, ttl *metav1.Duration) *time.Time {
+	if ttl == nil || ttl.Duration <= 0 {
+		return nil
+	}
+	at := created.Add(ttl.Duration)
+	return &at
+}

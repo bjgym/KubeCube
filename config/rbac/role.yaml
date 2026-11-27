@@ -67,6 +67,42 @@ rules:
 - apiGroups:
   - app.kubecube.io
   resources:
+  - changerequests
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - changerequests/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - permissionrequests
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - permissionrequests/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
   - resourcegroups
   verbs:
   - get
