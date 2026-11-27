@@ -1,3 +1,19 @@
+# v1.9.3
+
+## Feature
+- an AI session can read and propose through a dedicated surface, with its own
+  credential: sessions are records the platform issues a token for once they are
+  Ready, and every call is decided by the group's live membership plus the
+  session's authorizations. A sandbox session gets a namespace, a limit range, a
+  quota and a deny-by-default network policy in the member, and can write only
+  there; production is reached only when a person lands a change request.
+- approvals are decided by a ledger: two distinct approvers in prod, the requester
+  never counting, and a request the session already holds is approved without
+  asking anybody.
+- asynchronous tools answer a receipt and a bounded long poll instead of holding
+  the connection, and retries are answered rather than repeated.
+- each tool call is recorded in the audit log with the session, the group, the
+  tool, the decision and the duration.
 # v1.9.2
 
 ## Feature

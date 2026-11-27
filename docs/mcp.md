@@ -1,0 +1,125 @@
+# The agent surface
+
+KubeCube exposes a read-and-propose surface for AI sessions, and an MCP endpoint
+in front of it. This document says what a session can do, how a decision is made,
+and which parts of the surface are deliberately absent.
+
+## What exists
+
+Five custom resources in the `app.kubecube.io/v1` group:
+
+| Resource | What it is |
+|---|---|
+| `ResourceGroup` | A named set of workloads in one member cluster. It is the unit a person manages; it stores no authorization of its own. |
+| `AgentSession` | One AI session: an owner, a group, a mode, the tools it may use, and (for a sandbox session) the namespace it writes in. |
+| `AgentPermission` | An authorization: namespaces, kinds, labels, annotations, objects and tools, with an effect and an optional TTL. |
+| `PermissionRequest` | A session asking for scope it does not hold. Approval produces an `AgentPermission`. |
+| `ChangeRequest` | A validated change handed to a person to land. The platform applies nothing itself. |
+
+Nineteen MCP tools sit on top. They fall into four authorization classes and the
+class decides how a call is allowed:
+
+| Class | Tools | How it is decided |
+|---|---|---|
+| Session control (8) | `list_group_resources`, `list_permissions`, `describe_group`, `request_permission`, `get_request`, `list_requests`, `await_request`, `cancel_request` | The session's own state. No object grant is consulted, which is why a session can ask for scope it does not hold. |
+| Resource access (6) | `get_resource`, `get_events`, `get_logs`, `render_member`, `validate_change`, `list_chart_versions` | The group's live membership and the session's authorizations, AND-ed over namespace, kind, labels, annotations and objects. This is the only class an approval may widen. |
+| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, and the write lands in the session's own sandbox namespace. No production write exists on this surface. |
+| Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
+
+## How a decision is made
+
+For a resource-access call, all of these have to hold:
+
+1. The session's owner still has RBAC for the object in the member cluster.
+2. No `Deny` authorization matches the target.
+3. Some `Allow` authorization matches it, where a match means the namespace is in
+   the authorization's list, the kind is in its kind list (empty means every
+   namespaced kind), its labels and annotations are a subset of the object's, and
+   the object is in its object list (empty means every object).
+
+A `Secret` is never readable on this surface, whether or not an authorization
+reaches it. A refusal answers 403 with `data.hint.request_permission: true` so
+the session can ask for the scope instead of guessing.
+
+An approval only ever widens what a session *reads*. A `PermissionRequest` naming
+a write tool is refused; a sandbox write exists only because the session's mode is
+`sandbox`.
+
+## Authorizations and approval
+
+An authorization that a wider one covers is still enforced; the console shows it
+as absorbed, and a request for scope the session already holds is approved
+without asking anybody (the approval points at the authorization that covers it).
+Removing the wider authorization makes the narrower one matter again, because the
+relation is computed from whatever is in force.
+
+Approval thresholds come from the group's environment: `dev` needs nobody,
+`staging` one approver, `prod` two. The requester never counts, and one person
+approving twice is still one approval. An approval writes the ledger and answers
+202; the controller advances the phase, so a caller polls rather than waiting for
+the HTTP call to settle.
+
+## Asynchronous results
+
+An agent action can outlive one HTTP call, so the answer is a receipt:
+
+```json
+{"requestId":"pr-3d91c4a0b7f18e22","kind":"PermissionRequest","phase":"Pending",
+ "waitingOn":["reviewer"],"nextAction":"await","retryAfterSeconds":5}
+```
+
+`nextAction` is `await` or `done`; an accepted change is `await` until somebody
+lands it, because a change nobody landed is not applied. `await_request` is a
+bounded long poll (at most 25 seconds) that answers the phase it found; a session
+holds at most one wait at a time, and a second one is refused rather than queued.
+A request that has settled stays readable after the authorization that produced it
+expires.
+
+Retries are safe: the object name is derived from the session, the tool and the
+caller's key, so the same key with the same arguments answers the receipt already
+recorded, and the same key with different arguments is refused instead of
+silently replayed.
+
+## Sandbox
+
+A `sandbox` session gets a namespace in the member cluster, a limit range, a
+resource quota (the intersection of the platform default, the group's cap and the
+session's cap, key by key) and a network policy that denies by default. The
+session turns `Ready` only after a `SubjectAccessReview` proves the owner can
+write in that namespace: a session that promised a write it cannot make would
+fail later and be harder to explain.
+
+Every write takes one lock object (`kubecube-sandbox-lock`), so two applies cannot
+interleave; a change set records `Applying` before anything is written and
+`Applied` or `Failed` after, with per-object results. Writes are made as the
+owner, not as the platform: the platform's own member credential does not write
+workloads.
+
+A member-side admission webhook refuses an agent write outside the session's own
+sandbox. It is `failurePolicy: Ignore` with a three-second timeout, so an
+unreachable warden cannot stop a cluster.
+
+## What is deliberately absent
+
+- No production write. The sandbox write class never reaches a group; a change
+  reaches production only when a person lands a `ChangeRequest` through their own
+  tooling.
+- No `Secret` read, and no authorization that names one.
+- No MCP-side approval. Approval is a person acting in the console; the agent
+  surface has no tool that decides its own request.
+- `render_member` and `list_chart_versions` answer "not implemented in this
+  release" (501). The contract keeps them because they are read tools a session
+  may request; the implementation follows.
+
+## Operating it
+
+- The MCP endpoint refuses to start without `-platform-ca`; a session token is
+  signed by the platform key (`MCP_TOKEN_SECRET`) and verified locally.
+- A malformed or missing credential answers HTTP 401; a tool refusal answers HTTP
+  200 with `result.isError`, so a client can tell "you are not who you say" from
+  "that was not allowed".
+- `MCP_AWAIT_TIMEOUT_SECONDS`, `MCP_RATE_LIMIT_RPS`/`BURST` and the permission
+  caps come from the chart's `mcp` values.
+- The audit log records each tool call with the session, the group, the tool, the
+  decision and the duration; the audit service searches by `sessionUID`,
+  `groupUID`, `requestId` and `tool`.

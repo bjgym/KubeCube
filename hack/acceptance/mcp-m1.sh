@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+#
+# Copyright 2021 KubeCube Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Plan §7.3-7.6: a person makes a group, gives it a member, opens a readonly
+# session, and the session reads what the group's live membership says it may.
+
+say "M1: group, membership, session, token"
+
+login_token "$LOGIN_USER" "$LOGIN_PASS"
+ADMIN_TOKEN="$LOGIN_TOKEN"
+
+call POST "/api/v1/cube/resourcegroups" "$ADMIN_TOKEN" \
+  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg c "$MEMBER_CLUSTER" \
+    '{metadata:{name:"rg-acceptance",namespace:$ns},spec:{displayName:"acceptance",cluster:$c,scope:{deniedKinds:["v1/Secret"]},agent:{defaultMode:"readonly",maxSessionTTL:"2h"}}}')"
+if [ "$CODE" = "409" ]; then
+  call GET "/api/v1/cube/resourcegroups/$KUBECUBE_NAMESPACE/rg-acceptance" "$ADMIN_TOKEN"
+fi
+assert_eq "200" "$CODE" "the group exists"
+assert_has "rg-acceptance" "$BODY" "the group answers with its name"
+
+call POST "/api/v1/cube/resourcegroups/$KUBECUBE_NAMESPACE/rg-acceptance/members" "$ADMIN_TOKEN" \
+  "$(jq -nc --arg ns "$SPACE" '{namespace:$ns,objects:[{apiVersion:"apps/v1",kind:"Deployment",name:"web"}]}')"
+assert_eq "200" "$CODE" "a member can be declared"
+
+# The group's status is what the read surface consults; a member that never
+# appears there means the controller has not observed it yet.
+for _ in $(seq 1 30); do
+  call GET "/api/v1/cube/resourcegroups/$KUBECUBE_NAMESPACE/rg-acceptance" "$ADMIN_TOKEN"
+  phase=$(jget '.status.phase' "$BODY")
+  [ "$phase" = "Ready" ] && break
+  sleep 2
+done
+assert_eq "Ready" "$phase" "the group is Ready after its members are observed"
+
+call POST "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE" "$ADMIN_TOKEN" \
+  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg g "rg-acceptance" --arg user "$OWNER_USER" \
+    '{metadata:{name:"sess-readonly-acceptance",namespace:$ns},spec:{groupRef:{name:$g},owner:{user:$user},mode:"readonly",tools:["list_group_resources","get_resource","get_events","get_logs","render_member","validate_change","list_chart_versions"]}}')"
+assert_eq "202" "$CODE" "creating a session answers 202"
+assert_eq "" "$(jget '.session.status.tokenJTI' "$BODY")" "the creating answer carries no token"
+
+for _ in $(seq 1 60); do
+  call GET "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-readonly-acceptance" "$ADMIN_TOKEN"
+  phase=$(jget '.status.phase' "$BODY")
+  [ "$phase" = "Ready" ] && break
+  sleep 2
+done
+assert_eq "Ready" "$phase" "the readonly session becomes Ready without a sandbox"
+
+call POST "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-readonly-acceptance/token" "$ADMIN_TOKEN" '{}'
+assert_eq "200" "$CODE" "a Ready session issues a token"
+SESSION_TOKEN=$(jget '.token' "$BODY")
+assert_has "mcp_" "$SESSION_TOKEN" "the token is an MCP token"
+
+call GET "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-readonly-acceptance" "$ADMIN_TOKEN"
+assert_has "tokenJTI" "$BODY" "the session records the token's jti"
+case "$BODY" in
+*"$SESSION_TOKEN"*) fail "the session object carries the token itself" ;;
+*) pass "the session object does not carry the token" ;;
+esac
+
+# The read surface: a declared member is inside the baseline, an object outside
+# it is refused with an actionable hint, and a Secret is refused outright.
+call GET "/api/v1/cube/agent/group" "$SESSION_TOKEN"
+assert_eq "200" "$CODE" "the session lists its group"
+assert_has "web" "$BODY" "the group's declared member is listed"
+
+call GET "/api/v1/cube/agent/resources/$SPACE/deployments/web?apiVersion=apps/v1" "$SESSION_TOKEN"
+assert_eq "200" "$CODE" "a member inside the baseline is readable"
+assert_has "Deployment" "$BODY" "the read returns the object with its kind"
+
+call GET "/api/v1/cube/agent/resources/$SPACE/deployments/other?apiVersion=apps/v1" "$SESSION_TOKEN"
+assert_eq "403" "$CODE" "an object outside the baseline is refused"
+assert_eq "true" "$(jget '.data.hint.request_permission' "$BODY")" "the refusal tells the session it may ask"
+
+call GET "/api/v1/cube/agent/resources/$SPACE/secrets/anything?apiVersion=v1" "$SESSION_TOKEN"
+assert_eq "403" "$CODE" "a Secret is refused even inside the baseline"
+
+call GET "/api/v1/cube/agent/resources/$SPACE/deployments/web/events?apiVersion=apps/v1" "$SESSION_TOKEN"
+assert_eq "200" "$CODE" "events of an allowed object are readable"
+
+call GET "/api/v1/cube/agent/resources/$SPACE/pods/web/logs?apiVersion=v1&tailLines=10" "$SESSION_TOKEN"
+case "$CODE" in
+200 | 404) pass "logs are reachable for an allowed object ($CODE)" ;;
+*) fail "logs answered $CODE for an allowed object" ;;
+esac
+
+save_state m1_session "sess-readonly-acceptance"
+save_state m1_token "$SESSION_TOKEN"
