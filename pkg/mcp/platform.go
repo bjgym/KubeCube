@@ -68,10 +68,30 @@ func TokenFrom(ctx context.Context) (string, error) {
 type PlatformRefusal struct {
 	Status int
 	Reason string
+
+	// Data is the structured half of the platform's answer, when it has one: a
+	// scope refusal carries the hint that says what to ask for. It is passed
+	// through rather than flattened, because the field names are the caller's
+	// contract.
+	Data map[string]interface{}
 }
 
 func (e *PlatformRefusal) Error() string {
 	return fmt.Sprintf("the platform refused this call (%d): %s", e.Status, e.Reason)
+}
+
+// PlatformAuthError is the platform refusing the session's token: it is no
+// longer the session's current one, or the platform no longer knows it.
+//
+// It is separate from a refusal because the transport answers it with HTTP 401
+// (D2): a tool result would tell the model to try again, and no retry with the
+// same token can succeed.
+type PlatformAuthError struct {
+	Reason string
+}
+
+func (e *PlatformAuthError) Error() string {
+	return fmt.Sprintf("the platform did not accept this session's token: %s", e.Reason)
 }
 
 // PlatformFailure is the platform not answering, or answering that it broke.
@@ -116,7 +136,19 @@ type Platform struct {
 	// rather than guessed at: an endpoint this surface invented would look like
 	// a working one.
 	Routes map[string]Route
+
+	// AwaitTimeout bounds one bounded wait. The caller may ask for less; it may
+	// not ask for more, because a longer wait outlives the proxy chain in front
+	// of the platform. A zero value leaves the request's own timeout in place.
+	AwaitTimeout time.Duration
 }
+
+// awaitTool is the one tool whose call is a bounded wait.
+const awaitTool = "await_request"
+
+// maxAwaitSeconds is the ceiling the design puts on one wait, in seconds. A
+// deployment configures something shorter, never longer.
+const maxAwaitSeconds = 25
 
 // Call serves one tool call, which is what makes Platform a Handler.
 func (p Platform) Call(ctx context.Context, session Session, tool Tool, arguments json.RawMessage) (interface{}, error) {
@@ -131,10 +163,53 @@ func (p Platform) Call(ctx context.Context, session Session, tool Tool, argument
 	}
 
 	var out interface{}
-	if err := p.Do(ctx, route.Method, path, arguments, &out); err != nil {
+	if err := p.Do(ctx, route.Method, path, p.bodyFor(tool, route, arguments), &out); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// bodyFor says what one call carries in its body.
+//
+// A read carries nothing: its identifiers are in the path and its filters in
+// the query, and a GET with a body is answered by proxies that never read it.
+// A bounded wait is the one call whose timeout the surface owns, so it is
+// clamped here rather than trusted from the caller.
+func (p Platform) bodyFor(tool Tool, route Route, arguments json.RawMessage) interface{} {
+	switch route.Method {
+	case http.MethodGet, http.MethodDelete:
+		return nil
+	}
+	if tool.Name == awaitTool && p.AwaitTimeout > 0 {
+		return awaitArguments(arguments, p.AwaitTimeout)
+	}
+	return arguments
+}
+
+// awaitArguments fills in the wait a caller may state but not enlarge.
+func awaitArguments(arguments json.RawMessage, maximum time.Duration) json.RawMessage {
+	body := map[string]interface{}{}
+	if len(arguments) > 0 {
+		_ = json.Unmarshal(arguments, &body)
+	}
+
+	seconds := int(maximum.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	if seconds > maxAwaitSeconds {
+		seconds = maxAwaitSeconds
+	}
+	if requested, ok := body["timeoutSeconds"].(float64); ok && requested >= 1 && int(requested) < seconds {
+		seconds = int(requested)
+	}
+	body["timeoutSeconds"] = seconds
+
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return arguments
+	}
+	return encoded
 }
 
 // Do performs one call to the platform and decodes the answer into out.
@@ -205,24 +280,30 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 //
 // The split is the one the model needs: a refusal is a decision about this
 // session, and a failure is the platform not deciding at all. The platform's
-// own message is carried through, because it is written for a person and this
-// surface has nothing better to add.
+// own message and structured data are carried through, because they are written
+// for a person and this surface has nothing better to add.
 func platformError(status int, body []byte) error {
 	reason := ""
-	info := &errcode.ErrorInfo{}
+	var data map[string]interface{}
+	info := &errcode.ErrorInfoData{}
 	if err := json.Unmarshal(body, info); err == nil {
-		reason = info.Message
+		// A body that carries data but no error info is possible: the embedded
+		// pointer stays nil when the answer has neither code nor message.
+		if info.ErrorInfo != nil {
+			reason = info.Message
+		}
+		data = info.Data
 	}
 
 	switch {
 	case status == http.StatusUnauthorized:
-		return &PlatformRefusal{Status: status, Reason: "the platform did not accept this session's token"}
+		return &PlatformAuthError{Reason: orDefault(reason, "the platform did not accept this session's token")}
 
 	case status == http.StatusForbidden,
 		status == http.StatusNotFound,
 		status == http.StatusConflict,
 		status == http.StatusUnprocessableEntity:
-		return &PlatformRefusal{Status: status, Reason: orDefault(reason, "the platform declined the call")}
+		return &PlatformRefusal{Status: status, Reason: orDefault(reason, "the platform declined the call"), Data: data}
 
 	case status == http.StatusTooManyRequests:
 		return &PlatformFailure{Status: status, Err: errors.New("the platform is rate limiting this surface")}

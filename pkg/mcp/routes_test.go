@@ -49,6 +49,10 @@ func TestEveryToolHasARoute(t *testing.T) {
 	}
 }
 
+// TestRoutesBuildPaths drives every route with real arguments. It is the test
+// that keeps the surface's calls and the platform's registered routes one
+// contract: a renamed query parameter or a missing namespace segment fails here
+// instead of arriving at the platform as a 404 that reads like a scope denial.
 func TestRoutesBuildPaths(t *testing.T) {
 	routes := RoutesFor()
 	session := readySession()
@@ -65,23 +69,63 @@ func TestRoutesBuildPaths(t *testing.T) {
 			path: agentapi.Prefix + "/group",
 		},
 		{
+			tool: appv1.ToolListPermissions, method: http.MethodGet,
+			path: agentapi.Prefix + "/permissions",
+		},
+		{
 			tool: appv1.ToolDescribeGroup, method: http.MethodGet,
 			path: agentapi.Prefix + "/group/description",
 		},
 		{
-			tool: appv1.ToolGetResource, arguments: `{"kind":"Deployment","name":"web"}`,
-			method: http.MethodGet, path: agentapi.Prefix + "/resources/Deployment/web",
+			tool: appv1.ToolRequestPermission, arguments: `{"namespaces":["demo"],"reason":"read one more object","idempotencyKey":"perm-1"}`,
+			method: http.MethodPost, path: agentapi.Prefix + "/permission-requests",
 		},
 		{
-			tool: appv1.ToolGetEvents, arguments: `{"kind":"Pod","name":"web-6d4f-x2k"}`,
-			method: http.MethodGet, path: agentapi.Prefix + "/resources/Pod/web-6d4f-x2k/events",
+			tool: appv1.ToolGetRequest, arguments: `{"id":"pr-3d91c4a0"}`,
+			method: http.MethodGet, path: agentapi.Prefix + "/requests/pr-3d91c4a0",
 		},
 		{
-			tool: appv1.ToolGetLogs, arguments: `{"kind":"Pod","name":"web-6d4f-x2k"}`,
-			method: http.MethodGet, path: agentapi.Prefix + "/resources/Pod/web-6d4f-x2k/logs",
+			tool: appv1.ToolListRequests, method: http.MethodGet,
+			path: agentapi.Prefix + "/requests",
 		},
 		{
-			tool: appv1.ToolRenderMember, arguments: `{"kind":"Deployment","name":"web"}`,
+			tool: appv1.ToolListRequests, arguments: `{"phase":"Pending","kind":"PermissionRequest"}`,
+			method: http.MethodGet, path: agentapi.Prefix + "/requests?kind=PermissionRequest&phase=Pending",
+		},
+		{
+			tool: appv1.ToolAwaitRequest, arguments: `{"id":"pr-3d91c4a0","timeoutSeconds":5}`,
+			method: http.MethodPost, path: agentapi.Prefix + "/requests/pr-3d91c4a0/await",
+		},
+		{
+			tool: appv1.ToolCancelRequest, arguments: `{"id":"pr-3d91c4a0"}`,
+			method: http.MethodPost, path: agentapi.Prefix + "/requests/pr-3d91c4a0/cancel",
+		},
+		{
+			tool:      appv1.ToolGetResource,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"web"}`,
+			method:    http.MethodGet,
+			path:      agentapi.Prefix + "/resources/kubecube-project-demo-space1/Deployment/web?apiVersion=apps%2Fv1",
+		},
+		{
+			tool:      appv1.ToolGetEvents,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"Pod","name":"web-6d4f-x2k"}`,
+			method:    http.MethodGet,
+			path:      agentapi.Prefix + "/resources/kubecube-project-demo-space1/Pod/web-6d4f-x2k/events?apiVersion=v1",
+		},
+		{
+			tool:      appv1.ToolGetLogs,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","pod":"web-6d4f-x2k","container":"app","tailLines":100}`,
+			method:    http.MethodGet,
+			path:      agentapi.Prefix + "/resources/kubecube-project-demo-space1/pods/web-6d4f-x2k/logs?apiVersion=v1&container=app&tailLines=100",
+		},
+		{
+			tool:      appv1.ToolGetLogs,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","pod":"web-6d4f-x2k"}`,
+			method:    http.MethodGet,
+			path:      agentapi.Prefix + "/resources/kubecube-project-demo-space1/pods/web-6d4f-x2k/logs?apiVersion=v1",
+		},
+		{
+			tool: appv1.ToolRenderMember, arguments: `{"member":"web","values":{"replicas":2}}`,
 			method: http.MethodPost, path: agentapi.Prefix + "/group/render",
 		},
 		{
@@ -97,11 +141,11 @@ func TestRoutesBuildPaths(t *testing.T) {
 			method: http.MethodPost, path: agentapi.Prefix + "/sandbox/changesets",
 		},
 		{
-			tool: appv1.ToolSandboxRollback, arguments: `{"name":"change-0001"}`,
-			method: http.MethodPost, path: agentapi.Prefix + "/sandbox/changesets/change-0001/rollback",
+			tool: appv1.ToolSandboxRollback, arguments: `{"changeSet":"cs-0001"}`,
+			method: http.MethodPost, path: agentapi.Prefix + "/sandbox/changesets/cs-0001/rollback",
 		},
 		{
-			tool: appv1.ToolRunSmokeTest, arguments: `{"image":"busybox"}`,
+			tool: appv1.ToolRunSmokeTest, arguments: `{"image":"busybox","command":["true"],"idempotencyKey":"smoke-1"}`,
 			method: http.MethodPost, path: agentapi.Prefix + "/sandbox/smoke-tests",
 		},
 		{
@@ -109,22 +153,43 @@ func TestRoutesBuildPaths(t *testing.T) {
 			path: agentapi.Prefix + "/sandbox",
 		},
 		{
-			tool: appv1.ToolProposeChange, arguments: `{"summary":"raise the replicas"}`,
+			tool: appv1.ToolProposeChange, arguments: `{"summary":"raise the replicas","changeSet":"cs-0001","idempotencyKey":"cr-1"}`,
 			method: http.MethodPost, path: agentapi.Prefix + "/change-requests",
 		},
 		{
-			tool: appv1.ToolGetResource, arguments: `{"kind":"Deployment","name":"a/b"}`,
-			method: http.MethodGet, path: agentapi.Prefix + "/resources/Deployment/a%2Fb",
+			tool:      appv1.ToolGetResource,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"ConfigMap","name":"a/b"}`,
+			method:    http.MethodGet,
+			path:      agentapi.Prefix + "/resources/kubecube-project-demo-space1/ConfigMap/a%2Fb?apiVersion=v1",
 		},
 		{
-			tool: appv1.ToolGetResource, arguments: `{"kind":"Deployment","name":""}`,
-			refused: true,
+			// A kind alone does not identify a type, so the version is required.
+			tool:      appv1.ToolGetResource,
+			arguments: `{"namespace":"kubecube-project-demo-space1","kind":"Deployment","name":"web"}`,
+			refused:   true,
+		},
+		{
+			tool:      appv1.ToolGetResource,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":""}`,
+			refused:   true,
 		},
 		{
 			tool: appv1.ToolGetResource, refused: true,
 		},
 		{
+			tool: appv1.ToolGetLogs, arguments: `{"apiVersion":"v1","pod":"web"}`,
+			refused: true,
+		},
+		{
+			tool: appv1.ToolGetRequest, arguments: `{}`,
+			refused: true,
+		},
+		{
 			tool: appv1.ToolSandboxRollback, arguments: `{}`,
+			refused: true,
+		},
+		{
+			tool: appv1.ToolSandboxRollback, arguments: `{"changeSet":""}`,
 			refused: true,
 		},
 	}
@@ -140,6 +205,9 @@ func TestRoutesBuildPaths(t *testing.T) {
 			if tt.refused {
 				if err == nil {
 					t.Fatalf("path = %q, want a refusal", path)
+				}
+				if _, ok := err.(*ArgumentError); !ok {
+					t.Fatalf("error = %T, want an ArgumentError so the transport answers 400", err)
 				}
 				return
 			}
@@ -157,12 +225,18 @@ func TestRoutesBuildPaths(t *testing.T) {
 	}
 }
 
-// Nothing may address a cluster, a namespace or a group: the session's token
-// says which group a call is about, and a path that carried one could be
-// pointed at somebody else's.
+// A route may not name a cluster or a group: the session's token says which
+// group a call is about, and a call that could name one could be pointed at
+// somebody else's. The namespace of an object is the caller's because the
+// platform checks it against the group's membership; the API version is the
+// caller's because a kind alone does not identify a type.
 func TestRoutesStayInsideTheSessionScopedPrefix(t *testing.T) {
+	arguments := json.RawMessage(
+		`{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"Pod","name":"web",` +
+			`"chart":"shop","changeSet":"cs-1","pod":"web","id":"pr-1","member":"web","manifests":["a"]}`)
+
 	for name, route := range RoutesFor() {
-		path, err := route.Path(readySession(), json.RawMessage(`{"kind":"Deployment","name":"web","chart":"shop","name":"change-0001"}`))
+		path, err := route.Path(readySession(), arguments)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -170,18 +244,23 @@ func TestRoutesStayInsideTheSessionScopedPrefix(t *testing.T) {
 		if !strings.HasPrefix(path, agentapi.Prefix+"/") {
 			t.Errorf("%s: path %q leaves the prefix %q", name, path, agentapi.Prefix)
 		}
-		for _, forbidden := range []string{"namespace", "cluster", "/groups/", "kubecube-project"} {
+		for _, forbidden := range []string{"cluster=", "/groups/", "/namespaces/"} {
 			if strings.Contains(path, forbidden) {
-				t.Errorf("%s: path %q names %q, which the token is supposed to say", name, path, forbidden)
+				t.Errorf("%s: path %q carries %q, which the token is supposed to say", name, path, forbidden)
 			}
 		}
 	}
 }
 
-// A tool that only reads must not be reachable by a method that writes.
+// A tool that only reads must not be reachable by a method that writes. The
+// bounded wait is the one exception: it is a read of a receipt, but it is asked
+// as a POST because it holds the connection while it waits.
 func TestReadToolsOnlyRead(t *testing.T) {
 	for _, tool := range Catalogue() {
 		if tool.Tier != TierRead {
+			continue
+		}
+		if tool.Name == string(appv1.ToolAwaitRequest) {
 			continue
 		}
 		if route := RoutesFor()[tool.Name]; route.Method != http.MethodGet {

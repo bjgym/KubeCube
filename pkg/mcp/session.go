@@ -49,6 +49,16 @@ type Session struct {
 	// established, which is a refusal rather than an anonymous session.
 	UID string
 
+	// Owner is the platform user the session was issued for, taken from the
+	// token's subject and compared with the session object before use.
+	Owner string
+
+	// SessionNamespace and SessionName locate the session object the platform
+	// recorded. The token carries them so a request can find the record without
+	// the caller naming it.
+	SessionNamespace string
+	SessionName      string
+
 	// TokenJTI is the id of the token this session was established from. The
 	// platform compares it with the id recorded on the session, which is what
 	// makes a token revocable before it expires.
@@ -108,7 +118,7 @@ func (s Session) Authorize(tool Tool) error {
 	case !s.modeAllows(tool.Tier):
 		return &Refusal{
 			Tool:   tool.Name,
-			Reason: fmt.Sprintf("a %s session may not call a %s tool", s.Mode, tool.Tier),
+			Reason: fmt.Sprintf("a %s session may not call a tool in the %s tier", s.Mode, tool.Tier),
 		}
 	}
 
@@ -126,10 +136,15 @@ func (s Session) grants(name string) bool {
 
 // modeAllows keeps the tiers a mode may reach. An unknown mode allows nothing,
 // so a mode this server does not know cannot become a way in.
+//
+// A readonly session may reach the submit tier: asking for scope and handing a
+// change to a person produce no write, and refusing them would force a write
+// session to be opened for the whole approval wait. It may not reach the
+// sandbox-write tier, which is what readonly means here.
 func (s Session) modeAllows(tier Tier) bool {
 	switch s.Mode {
 	case ModeReadOnly:
-		return tier == TierRead || tier == TierPropose
+		return tier == TierRead || tier == TierPropose || tier == TierSubmit
 	case ModeSandbox:
 		return tier == TierRead || tier == TierPropose || tier == TierSandboxWrite || tier == TierSubmit
 	default:

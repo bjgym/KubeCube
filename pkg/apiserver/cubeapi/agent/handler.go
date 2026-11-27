@@ -1,0 +1,262 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package agent serves the two halves of the agent feature that are not
+// controllers: the human-facing API a console uses to create groups, declare
+// members, open sessions and issue tokens, and the read-only surface an agent
+// session calls through the platform.
+//
+// The two halves sit in one package because they answer about the same objects
+// and must agree about them. They are not the same boundary, though, and the
+// difference is deliberate: the human API runs after the console's own
+// authentication and authorizes every call against the caller's RBAC before it
+// touches anything, while the agent surface runs on a session token that carries
+// no cluster credential at all, and reaches a member cluster only by
+// impersonating the session's owner.
+package agent
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	userinfo "k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clients"
+	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/utils/access"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
+	"github.com/kubecube-io/kubecube/pkg/utils/response"
+)
+
+// appGroupVersion is where the agent's five types live. It is spelled once
+// because every human-API authorization question is about a resource in it, and
+// a question asked about the wrong group version resolves to nothing and is
+// refused for the wrong reason.
+var appGroupVersion = schema.GroupVersion{Group: "app.kubecube.io", Version: "v1"}
+
+// Handler serves the human-facing API. It carries no state: everything it reads
+// and writes lives in a cluster, and the cluster is named by the object rather
+// than held here.
+type Handler struct{}
+
+// NewHandler returns the human-facing API handler.
+func NewHandler() *Handler { return &Handler{} }
+
+// AddApisTo registers the human-facing API under the platform's API root.
+//
+// It must be called after SetUpMiddlewares so that every route runs on the
+// console's authentication: a session's token is not a person's token, and a
+// route that accepted one where a person is expected would let an agent open
+// sessions on its own behalf.
+func (h *Handler) AddApisTo(root *gin.Engine) {
+	r := root.Group(constants.ApiPathRoot)
+
+	// Groups and their declared members.
+	r.GET("/resourcegroups", h.listResourceGroups)
+	r.POST("/resourcegroups", h.createResourceGroup)
+	r.GET("/resourcegroups/:namespace/:name", h.getResourceGroup)
+	r.PATCH("/resourcegroups/:namespace/:name", h.patchResourceGroup)
+	r.DELETE("/resourcegroups/:namespace/:name", h.deleteResourceGroup)
+	r.POST("/resourcegroups/:namespace/:name/members", h.declareMember)
+	r.DELETE("/resourcegroups/:namespace/:name/members/:kind/:member", h.releaseMember)
+
+	// Sessions and the one token a session may carry.
+	r.GET("/resourcegroups/:namespace/:name/sessions", h.listSessions)
+	r.POST("/resourcegroups/:namespace/:name/sessions", h.createSession)
+	r.GET("/agentsessions/:namespace/:name", h.getSession)
+	r.DELETE("/agentsessions/:namespace/:name", h.revokeSession)
+	r.POST("/agentsessions/:namespace/:name/token", h.issueToken)
+
+	// Authorizations. Reading is enough to run a read-only session; creating,
+	// revoking and previewing one belong to the release that compiles and
+	// evaluates them, so they answer 501 rather than pretending to succeed.
+	r.GET("/agentpermissions", h.listAgentPermissions)
+	r.GET("/agentpermissions/:namespace/:name", h.getAgentPermission)
+	r.POST("/agentpermissions", notImplemented("creating an authorization"))
+	r.DELETE("/agentpermissions/:namespace/:name", notImplemented("deleting an authorization"))
+	r.POST("/agentpermissions/:namespace/:name/revoke", notImplemented("revoking an authorization"))
+	r.GET("/agentpermissions/:namespace/:name/resolved", notImplemented("previewing an authorization's scope"))
+
+	// Requests and change requests are what a session submits and a person
+	// decides; that lifecycle is not part of this release.
+	r.GET("/permissionrequests", notImplemented("listing permission requests"))
+	r.GET("/permissionrequests/:namespace/:name", notImplemented("reading a permission request"))
+	r.POST("/permissionrequests/:namespace/:name/approve", notImplemented("approving a permission request"))
+	r.POST("/permissionrequests/:namespace/:name/reject", notImplemented("rejecting a permission request"))
+	r.GET("/changerequests", notImplemented("listing change requests"))
+	r.GET("/changerequests/:namespace/:name", notImplemented("reading a change request"))
+	r.POST("/changerequests/:namespace/:name/approve", notImplemented("approving a change request"))
+	r.POST("/changerequests/:namespace/:name/reject", notImplemented("rejecting a change request"))
+	r.POST("/changerequests/:namespace/:name/land", notImplemented("landing a change request"))
+	r.POST("/changerequests/:namespace/:name/cancel", notImplemented("cancelling a change request"))
+}
+
+// notImplemented answers a route whose feature is not in this release. It is a
+// refusal rather than a stub that writes something plausible, because a route
+// that silently succeeds would tell a caller it had done something it had not.
+func notImplemented(what string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		fail(c, http.StatusNotImplemented, "%s is not implemented in this release", what)
+	}
+}
+
+// checkAuthorize is the human API's authorization boundary.
+//
+// It is a variable so that a test can answer the question without a cluster and
+// a REST mapper, which a fake cluster cannot supply. Production reads
+// access.CheckAuthorize, whose refusals are the ones the API relies on.
+var checkAuthorize = access.CheckAuthorize
+
+// callerOf reads the logged-in user the console's authentication established.
+func callerOf(c *gin.Context) (string, bool) {
+	user := c.GetString(constants.UserName)
+	return user, user != ""
+}
+
+// requireCaller refuses a request that reached a handler without an
+// authenticated user. Every handler calls it first: the middleware chain is
+// supposed to have run, and a handler that assumed it did would answer an
+// unauthenticated request with whatever it reads next.
+func requireCaller(c *gin.Context) (string, bool) {
+	user, ok := callerOf(c)
+	if !ok {
+		response.FailReturn(c, errcode.AuthenticateError)
+		return "", false
+	}
+	return user, true
+}
+
+// pivot returns the platform's own cluster client. The group, session and
+// authorization objects live there, beside the RBAC that decides who may touch
+// them; only a group's members live in the member cluster it names.
+func pivot() (mgrclient.Client, error) {
+	cli := clients.Interface().Kubernetes(constants.LocalCluster)
+	if cli == nil {
+		return nil, fmt.Errorf("the platform's own cluster client is not available")
+	}
+	return cli, nil
+}
+
+// authorizeNow asks whether the caller may perform one operation and answers
+// the request itself when it may not.
+//
+// The verb, namespace and subresource are the ones RBAC names, so the built-in
+// roles are what grant the operation: an item in the console's catalogue is a
+// checkbox that writes those rules, and a check that asked a different question
+// would be one the catalogue could not grant.
+func authorizeNow(c *gin.Context, cluster, user, verb, namespace, resource, subresource string) bool {
+	attrs := &authorizer.AttributesRecord{
+		User:            &userinfo.DefaultInfo{Name: user},
+		Verb:            verb,
+		Namespace:       namespace,
+		APIGroup:        appGroupVersion.Group,
+		APIVersion:      appGroupVersion.Version,
+		Resource:        resource,
+		Subresource:     subresource,
+		ResourceRequest: true,
+	}
+
+	if err := checkAuthorize(c.Request.Context(), cluster, user, attrs); err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return false
+	}
+	return true
+}
+
+// getGroup reads one group and answers the request when it is not there.
+func getGroup(ctx context.Context, c *gin.Context, namespace, name string) (*appv1.ResourceGroup, bool) {
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return nil, false
+	}
+
+	group := &appv1.ResourceGroup{}
+	if err := cli.Direct().Get(ctx, clientKey(namespace, name), group); err != nil {
+		failNotFound(c, "resource group", err)
+		return nil, false
+	}
+	return group, true
+}
+
+// getSession reads one session and answers the request when it is not there.
+func getSessionObject(ctx context.Context, c *gin.Context, namespace, name string) (*appv1.AgentSession, bool) {
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return nil, false
+	}
+
+	session := &appv1.AgentSession{}
+	if err := cli.Direct().Get(ctx, clientKey(namespace, name), session); err != nil {
+		failNotFound(c, "agent session", err)
+		return nil, false
+	}
+	return session, true
+}
+
+// sessionCluster is the cluster a session's object names, which is the cluster
+// its RBAC lives in. An empty one is a refusal rather than a default: deciding
+// about the pivot instead would answer a question nobody asked.
+func sessionCluster(session *appv1.AgentSession) (string, error) {
+	if session.Spec.GroupRef.Cluster == "" {
+		return "", fmt.Errorf("the session %s/%s names no cluster, so its RBAC cannot be found", session.Namespace, session.Name)
+	}
+	return session.Spec.GroupRef.Cluster, nil
+}
+
+// clientKey names one object the way the client does.
+func clientKey(namespace, name string) types.NamespacedName {
+	return types.NamespacedName{Namespace: namespace, Name: name}
+}
+
+// failNotFound answers an object read that failed, distinguishing "there is no
+// such object" from "the platform could not tell".
+func failNotFound(c *gin.Context, what string, err error) {
+	if errors.IsNotFound(err) {
+		fail(c, http.StatusNotFound, "the %s was not found", what)
+		return
+	}
+	fail(c, http.StatusInternalServerError, "reading the %s: %s", what, err.Error())
+}
+
+// succeed answers a successful call with its object.
+func succeed(c *gin.Context, obj interface{}) {
+	c.JSON(http.StatusOK, obj)
+	c.Abort()
+}
+
+// succeedAccepted answers a call that created something asynchronously, which is
+// what a session creation is: the object exists, and its phase is the
+// controller's.
+func succeedAccepted(c *gin.Context, body interface{}) {
+	c.JSON(http.StatusAccepted, body)
+	c.Abort()
+}
+
+// fail answers a call with one error, in the platform's error shape.
+func fail(c *gin.Context, code int, format string, params ...interface{}) {
+	c.JSON(code, errcode.CustomReturn(code, format, params...))
+	c.Abort()
+}

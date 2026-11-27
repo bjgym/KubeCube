@@ -1,0 +1,230 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/kinds"
+	"github.com/kubecube-io/kubecube/pkg/utils/response"
+)
+
+// memberRequest is what a declaration names. It is a declaration and not a
+// manifest: the object has to exist already, because a group records membership
+// and never creates what belongs to it.
+type memberRequest struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+}
+
+// declareMember labels one existing object as a member of a group.
+//
+// The label is written on the member cluster, as the logged-in user: the
+// platform's own credentials are not used to write into a tenant's namespace on
+// behalf of somebody who could not write there themselves. What is added is the
+// one label that records the declaration.
+func (h *Handler) declareMember(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, groupName := c.Param("namespace"), c.Param("name")
+
+	group, found := getGroup(c.Request.Context(), c, namespace, groupName)
+	if !found {
+		return
+	}
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, namespace, "resourcegroups", "members") {
+		return
+	}
+
+	declaration := &memberRequest{}
+	if err := decodeBody(c, declaration); err != nil {
+		fail(c, http.StatusBadRequest, "the declaration could not be read: %s", err.Error())
+		return
+	}
+	if declaration.APIVersion == "" || declaration.Kind == "" || declaration.Name == "" {
+		fail(c, http.StatusBadRequest, "a declaration names an apiVersion, a kind and a name")
+		return
+	}
+
+	groupUID := string(group.UID)
+	if groupUID == "" {
+		fail(c, http.StatusConflict, "the group %s/%s has no UID yet, so nothing can be labelled with it", namespace, group.Name)
+		return
+	}
+
+	access, err := memberAccessFor(group.Spec.Cluster, user, "")
+	if err != nil {
+		fail(c, http.StatusConflict, "%s", err.Error())
+		return
+	}
+
+	gvk, gvr, err := access.resolve(declaration.APIVersion, declaration.Kind)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "the declared kind cannot be resolved: %s", err.Error())
+		return
+	}
+	if err := checkNamespaced(access, gvk.GroupKind(), gvk.Version); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	member, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Get(c.Request.Context(), declaration.Name, metav1.GetOptions{})
+	if err != nil {
+		failMemberRead(c, "the declared object", err)
+		return
+	}
+
+	if uid := member.GetLabels()[resourcegroup.Label]; uid != "" && uid != groupUID {
+		fail(c, http.StatusConflict,
+			"the object %s is already a member of group %s, and an object belongs to at most one group", declaration.Name, uid)
+		return
+	}
+
+	setGroupLabel(member, groupUID, true)
+	if _, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Update(c.Request.Context(), member, metav1.UpdateOptions{}); err != nil {
+		fail(c, http.StatusInternalServerError, "declaring the member: %s", err.Error())
+		return
+	}
+
+	succeed(c, gin.H{
+		"group": group.Name,
+		"member": gin.H{
+			"apiVersion": gvk.GroupVersion().String(),
+			"kind":       gvk.Kind,
+			"namespace":  group.Namespace,
+			"name":       declaration.Name,
+		},
+	})
+}
+
+// releaseMember removes the membership label from one object.
+//
+// Releasing a member is not deleting it: the object belongs to whoever applied
+// it, and all the group ever contributed was a label.
+func (h *Handler) releaseMember(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, groupName := c.Param("namespace"), c.Param("name")
+	kind, memberName := c.Param("kind"), c.Param("member")
+
+	group, found := getGroup(c.Request.Context(), c, namespace, groupName)
+	if !found {
+		return
+	}
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, namespace, "resourcegroups", "members") {
+		return
+	}
+
+	groupUID := string(group.UID)
+	if groupUID == "" {
+		fail(c, http.StatusConflict, "the group %s/%s has no UID yet", namespace, group.Name)
+		return
+	}
+
+	access, err := memberAccessFor(group.Spec.Cluster, user, "")
+	if err != nil {
+		fail(c, http.StatusConflict, "%s", err.Error())
+		return
+	}
+
+	gvk, gvr, err := access.resolve(c.Query("apiVersion"), kind)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "the kind cannot be resolved: %s", err.Error())
+		return
+	}
+	if err := checkNamespaced(access, gvk.GroupKind(), gvk.Version); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	member, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Get(c.Request.Context(), memberName, metav1.GetOptions{})
+	if err != nil {
+		failMemberRead(c, "the member", err)
+		return
+	}
+	if uid := member.GetLabels()[resourcegroup.Label]; uid != groupUID {
+		fail(c, http.StatusConflict, "the object %s is not a member of group %s", memberName, group.Name)
+		return
+	}
+
+	setGroupLabel(member, groupUID, false)
+	if _, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Update(c.Request.Context(), member, metav1.UpdateOptions{}); err != nil {
+		fail(c, http.StatusInternalServerError, "releasing the member: %s", err.Error())
+		return
+	}
+
+	response.SuccessReturn(c, nil)
+}
+
+// setGroupLabel sets or removes the membership label, leaving every other label
+// alone. A label map that is nil becomes an empty one when writing, because
+// assigning into nil would panic on an object a cluster returned without labels.
+func setGroupLabel(member *unstructured.Unstructured, groupUID string, declare bool) {
+	labels := member.GetLabels()
+	if labels == nil && declare {
+		labels = make(map[string]string, 1)
+	}
+	if declare {
+		labels[resourcegroup.Label] = groupUID
+	} else {
+		delete(labels, resourcegroup.Label)
+	}
+	member.SetLabels(labels)
+}
+
+// checkNamespaced refuses a cluster-scoped kind: a group holds namespaced
+// objects, and a cluster-scoped one has no namespace to be a member of.
+func checkNamespaced(access *memberAccess, groupKind schema.GroupKind, version string) error {
+	if kinds.IsClusterScoped(groupKind) {
+		return errString("the kind " + kinds.String(groupKind) + " is cluster-scoped, and a group holds namespaced objects only")
+	}
+
+	mapping, err := access.mapper.RESTMapping(groupKind, version)
+	if err != nil {
+		return errString("resolving " + kinds.String(groupKind) + ": " + err.Error())
+	}
+	if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+		return errString("the kind " + kinds.String(groupKind) + " is cluster-scoped, and a group holds namespaced objects only")
+	}
+	return nil
+}
+
+// failMemberRead answers a member-cluster read that failed.
+func failMemberRead(c *gin.Context, what string, err error) {
+	switch {
+	case apierrors.IsNotFound(err):
+		fail(c, http.StatusNotFound, "%s was not found in the group's namespace", what)
+	case apierrors.IsForbidden(err):
+		fail(c, http.StatusForbidden, "the owner cannot read %s, so the platform cannot vouch for it", what)
+	default:
+		fail(c, http.StatusInternalServerError, "reading %s: %s", what, err.Error())
+	}
+}

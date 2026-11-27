@@ -1,0 +1,609 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
+	"github.com/kubecube-io/kubecube/pkg/utils/response"
+)
+
+// maxLogLines bounds how much of a container's log one call may ask for.
+const maxLogLines int64 = 2000
+
+// maxGroupObjects bounds how many objects one group listing reads, so a group
+// declared in a namespace with a very large number of objects still answers.
+const maxGroupObjects = 2000
+
+// AddAgentApisTo registers the read surface an agent session calls.
+//
+// The group is expected to have run the session's authentication already: every
+// handler here requires the session it establishes, and answers 401 when there
+// is none. Paths come from pkg/agentapi where they are constants, and are
+// written out for the routes that carry parameters, because that package builds
+// paths from arguments rather than describing a router.
+func AddAgentApisTo(group *gin.RouterGroup) {
+	group.GET(relative(agentapi.Group()), listGroupResources)
+	group.GET(relative(agentapi.GroupDescription()), describeGroup)
+	group.GET(relative(agentapi.Permissions()), listPermissions)
+
+	group.GET("/resources/:namespace/:kind/:name", getResource)
+	group.GET("/resources/:namespace/:kind/:name/events", getEvents)
+	group.GET("/resources/:namespace/:kind/:name/logs", getLogs)
+
+	// The tools this release does not answer. They are registered rather than
+	// left out so that a caller gets "not implemented" instead of the router's
+	// "not found", which reads like a wrong path.
+	group.POST(relative(agentapi.RenderMember()), toolNotImplemented(appv1.ToolRenderMember))
+	group.POST(relative(agentapi.ValidateChange()), toolNotImplemented(appv1.ToolValidateChange))
+	group.GET("/charts/:chart/versions", toolNotImplemented(appv1.ToolListChartVersions))
+	group.POST(relative(agentapi.ChangeSets()), toolNotImplemented(appv1.ToolSandboxApply))
+	group.POST("/sandbox/changesets/:changeset/rollback", toolNotImplemented(appv1.ToolSandboxRollback))
+	group.POST(relative(agentapi.SmokeTests()), toolNotImplemented(appv1.ToolRunSmokeTest))
+	group.DELETE(relative(agentapi.Sandbox()), toolNotImplemented(appv1.ToolDestroySandbox))
+	group.POST(relative(agentapi.ChangeRequests()), toolNotImplemented(appv1.ToolProposeChange))
+	group.POST(relative(agentapi.PermissionRequests()), toolNotImplemented(appv1.ToolRequestPermission))
+	group.GET(relative(agentapi.Requests()), toolNotImplemented(appv1.ToolListRequests))
+	group.GET("/requests/:id", toolNotImplemented(appv1.ToolGetRequest))
+	group.POST("/requests/:id/await", toolNotImplemented(appv1.ToolAwaitRequest))
+	group.POST("/requests/:id/cancel", toolNotImplemented(appv1.ToolCancelRequest))
+}
+
+// relative turns a path from the contract package into one a group can register,
+// so a route and the path the surface calls are the same string.
+func relative(path string) string {
+	return strings.TrimPrefix(path, agentapi.Prefix)
+}
+
+// toolNotImplemented answers one tool this release does not serve.
+func toolNotImplemented(tool appv1.ToolName) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		fail(c, http.StatusNotImplemented, "the tool %s is not implemented in this release", tool)
+	}
+}
+
+// agentSessionOf reads the session the surface's authentication established.
+func agentSessionOf(c *gin.Context) (appv1.AgentSession, bool) {
+	value, exists := c.Get(agentmw.ContextAgentSession)
+	if !exists {
+		return appv1.AgentSession{}, false
+	}
+	session, ok := value.(appv1.AgentSession)
+	if !ok || session.Name == "" {
+		return appv1.AgentSession{}, false
+	}
+	return session, true
+}
+
+// requireAgentSession refuses a request that reached a handler without a
+// session. It is the surface's own 401: the middleware is supposed to have
+// answered first, and a handler that assumed it did would answer an
+// unauthenticated caller with whatever it reads next.
+func requireAgentSession(c *gin.Context) (appv1.AgentSession, bool) {
+	session, ok := agentSessionOf(c)
+	if !ok {
+		response.FailReturn(c, errcode.AuthenticateError)
+		return appv1.AgentSession{}, false
+	}
+	return session, true
+}
+
+// agentAccess builds the member-cluster access one session's reads run on.
+func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, bool) {
+	cluster := session.Spec.GroupRef.Cluster
+	if cluster == "" {
+		fail(c, http.StatusConflict, "the session names no cluster, so there is nothing to read")
+		return nil, false
+	}
+
+	access, err := memberAccessFor(cluster, session.Spec.Owner.User, string(session.UID))
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return nil, false
+	}
+	return access, true
+}
+
+// listGroupResources answers the objects this session's group holds.
+//
+// The list is the group's membership as the platform computes it: the objects a
+// person labelled, and the objects reached through their owner chains. It is not
+// an authorization: what the session may read is decided per object, and this
+// answer only says what exists.
+func listGroupResources(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+
+	if session.Spec.GroupRef.UID == "" {
+		fail(c, http.StatusConflict, "the session is not bound to a group, so there is no list to answer")
+		return
+	}
+
+	objects, err := groupObjectsOf(c.Request.Context(), session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "reading the group's members: %s", err.Error())
+		return
+	}
+
+	inventory := resourcegroup.TakeInventory(objects, session.Spec.GroupRef.UID)
+
+	succeed(c, gin.H{
+		"group":     session.Spec.GroupRef.Name,
+		"groupUID":  session.Spec.GroupRef.UID,
+		"declared":  memberViews(inventory.Declared, "declared"),
+		"derived":   memberViews(inventory.Derived, "derived"),
+		"conflicts": inventory.Conflicts,
+	})
+}
+
+// memberView is one object as a listing reports it. It carries the kind rather
+// than a plural resource because a member is named by kind throughout the
+// feature, and a list that answered in another vocabulary would have to be
+// translated before it could be compared with a declaration.
+type memberView struct {
+	Class      string `json:"class"`
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Namespace  string `json:"namespace,omitempty"`
+	Name       string `json:"name"`
+}
+
+func memberViews(refs []resourcegroup.Ref, class string) []memberView {
+	out := make([]memberView, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, memberView{
+			Class:      class,
+			APIVersion: ref.APIVersion,
+			Kind:       ref.Kind,
+			Namespace:  ref.Namespace,
+			Name:       ref.Name,
+		})
+	}
+	return out
+}
+
+// groupObjectsOf lists the objects of one session's group from the cluster its
+// members live in. It is a variable so a test can supply the objects without a
+// cluster to enumerate.
+var groupObjectsOf = listGroupObjects
+
+// listGroupObjects reads every listable namespaced object of the group's
+// namespace and lets the membership rules pick the members out of them.
+//
+// Every kind is read rather than only the declared ones because a derived member
+// carries no label of its own: it is reached through its owner's chain, and the
+// objects that make up that chain are exactly the unlabelled ones. A kind the
+// owner cannot list is left out rather than failing the answer: the platform
+// cannot vouch for an object it could not see, and a partial list that says so
+// is more useful than a refusal.
+func listGroupObjects(ctx context.Context, session appv1.AgentSession) ([]*unstructured.Unstructured, error) {
+	access, err := memberAccessFor(session.Spec.GroupRef.Cluster, session.Spec.Owner.User, string(session.UID))
+	if err != nil {
+		return nil, err
+	}
+	if access.discovery == nil {
+		return nil, fmt.Errorf("the cluster %q cannot be enumerated", session.Spec.GroupRef.Cluster)
+	}
+
+	resourceLists, err := access.discovery.ServerPreferredNamespacedResources()
+	if err != nil && len(resourceLists) == 0 {
+		return nil, fmt.Errorf("reading what the cluster serves: %w", err)
+	}
+
+	namespace := session.Spec.GroupRef.Namespace
+	objects := make([]*unstructured.Unstructured, 0, 64)
+	seen := make(map[schema.GroupVersionResource]bool, len(resourceLists))
+
+	for _, resourceList := range resourceLists {
+		group, version, err := splitAPIVersion(resourceList.GroupVersion)
+		if err != nil {
+			continue
+		}
+		for _, resource := range resourceList.APIResources {
+			if strings.Contains(resource.Name, "/") || !lists(resource.Verbs) {
+				continue
+			}
+			// A Secret's contents are not part of what an agent may see, and an
+			// Event is a record about an object rather than a member of a group.
+			if resource.Kind == "Secret" || resource.Kind == "Event" {
+				continue
+			}
+
+			gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: resource.Name}
+			if seen[gvr] {
+				continue
+			}
+			seen[gvr] = true
+
+			list, err := access.dynamic.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				continue
+			}
+			for i := range list.Items {
+				objects = append(objects, &list.Items[i])
+			}
+			if len(objects) >= maxGroupObjects {
+				return objects[:maxGroupObjects], nil
+			}
+		}
+	}
+
+	return objects, nil
+}
+
+// lists reports whether a kind can be listed.
+func lists(verbs []string) bool {
+	for _, verb := range verbs {
+		if verb == "list" {
+			return true
+		}
+	}
+	return false
+}
+
+// describeGroup answers what the session's group is and what the session may do
+// with it.
+func describeGroup(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	group := &appv1.ResourceGroup{}
+	key := clientKey(session.Spec.GroupRef.Namespace, session.Spec.GroupRef.Name)
+	if err := cli.Direct().Get(c.Request.Context(), key, group); err != nil {
+		if apierrors.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "the session's group was not found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "reading the session's group: %s", err.Error())
+		return
+	}
+
+	succeed(c, gin.H{
+		"group":       group.Name,
+		"displayName": group.Spec.DisplayName,
+		"description": group.Spec.Description,
+		"cluster":     group.Spec.Cluster,
+		"phase":       group.Status.Phase,
+		"environment": group.Status.Environment,
+		"members":     group.Status.Members,
+		"session": gin.H{
+			"uid":       string(session.UID),
+			"phase":     session.Status.Phase,
+			"mode":      session.Spec.Mode,
+			"tools":     session.Spec.Tools,
+			"expiresAt": session.Status.ExpiresAt,
+		},
+	})
+}
+
+// listPermissions answers the authorizations in force for the calling session,
+// in the two columns a reader needs: the ones that apply on their own, and the
+// ones a wider authorization covers.
+//
+// Absorption is presentation only. The decision is taken from every active
+// authorization, so an absorbed one still appears here and still allows what it
+// names; the second column is what lets a person see that a narrower grant is
+// redundant rather than gone.
+func listPermissions(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+
+	list := &appv1.AgentPermissionList{}
+	if err := cli.Direct().List(c.Request.Context(), list, client.InNamespace(session.Namespace)); err != nil {
+		fail(c, http.StatusInternalServerError, "listing the session's authorizations: %s", err.Error())
+		return
+	}
+
+	active := make([]appv1.AgentPermission, 0, len(list.Items))
+	absorbed := make([]appv1.AgentPermission, 0, len(list.Items))
+	for i := range list.Items {
+		grant := &list.Items[i]
+		if !appliesToSession(grant, session) {
+			continue
+		}
+		if grant.Status.Phase != "" && grant.Status.Phase != appv1.PermissionPhaseActive {
+			continue
+		}
+		if grant.Status.AbsorbedBy != "" {
+			absorbed = append(absorbed, *grant)
+			continue
+		}
+		active = append(active, *grant)
+	}
+
+	succeed(c, gin.H{"active": active, "absorbed": absorbed})
+}
+
+// appliesToSession reports whether an authorization is in force for one session.
+func appliesToSession(grant *appv1.AgentPermission, session appv1.AgentSession) bool {
+	if grant.Spec.Source == appv1.PermissionSourceBaseline {
+		return grant.Spec.GroupRef != nil && grant.Spec.GroupRef.UID == session.Spec.GroupRef.UID
+	}
+	return grant.Spec.SessionRef != nil && grant.Spec.SessionRef.UID == string(session.UID)
+}
+
+// getResource answers one object the session may read.
+func getResource(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	access, ok := agentAccess(c, session)
+	if !ok {
+		return
+	}
+
+	object, target, _, _, ok := readTarget(c, access, c.Param("namespace"), c.Param("kind"), c.Param("name"))
+	if !ok {
+		return
+	}
+	if !decide(c, appv1.ToolGetResource, target) {
+		return
+	}
+
+	succeed(c, object.Object)
+}
+
+// getEvents answers the events recorded about one object.
+func getEvents(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	access, ok := agentAccess(c, session)
+	if !ok {
+		return
+	}
+
+	_, target, _, gvk, ok := readTarget(c, access, c.Param("namespace"), c.Param("kind"), c.Param("name"))
+	if !ok {
+		return
+	}
+	if !decide(c, appv1.ToolGetEvents, target) {
+		return
+	}
+
+	selector := "involvedObject.name=" + target.Name + ",involvedObject.kind=" + gvk.Kind
+	events, err := access.dynamic.Resource(coreEvents()).Namespace(target.Namespace).List(c.Request.Context(), metav1.ListOptions{
+		FieldSelector: selector,
+	})
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "reading the object's events: %s", err.Error())
+		return
+	}
+
+	succeed(c, gin.H{
+		"namespace": target.Namespace,
+		"kind":      gvk.Kind,
+		"name":      target.Name,
+		"events":    events.Items,
+	})
+}
+
+// getLogs answers the log of one pod.
+func getLogs(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	access, ok := agentAccess(c, session)
+	if !ok {
+		return
+	}
+
+	tailLines, ok := tailLinesOf(c)
+	if !ok {
+		return
+	}
+
+	_, target, _, gvk, ok := readTarget(c, access, c.Param("namespace"), c.Param("kind"), c.Param("name"))
+	if !ok {
+		return
+	}
+	if gvk.Kind != "Pod" {
+		fail(c, http.StatusBadRequest, "logs are readable for a Pod, and this route names a %s", gvk.Kind)
+		return
+	}
+	if !decide(c, appv1.ToolGetLogs, target) {
+		return
+	}
+
+	container := c.Query("container")
+	request := access.clientset.CoreV1().Pods(target.Namespace).GetLogs(target.Name, &corev1.PodLogOptions{
+		Container: container,
+		TailLines: &tailLines,
+	})
+	stream, err := request.Stream(c.Request.Context())
+	if err != nil {
+		fail(c, http.StatusBadGateway, "reading the pod's log: %s", err.Error())
+		return
+	}
+	defer stream.Close()
+
+	logs, err := io.ReadAll(stream)
+	if err != nil {
+		fail(c, http.StatusBadGateway, "reading the pod's log: %s", err.Error())
+		return
+	}
+
+	succeed(c, gin.H{
+		"namespace": target.Namespace,
+		"pod":       target.Name,
+		"container": container,
+		"tailLines": tailLines,
+		"logs":      string(logs),
+	})
+}
+
+// coreEvents is the events resource, which is always the core group's.
+func coreEvents() schema.GroupVersionResource {
+	return schema.GroupVersionResource{Group: "", Version: "v1", Resource: "events"}
+}
+
+// tailLinesOf reads the bounded log length one call asks for.
+func tailLinesOf(c *gin.Context) (int64, bool) {
+	raw := c.Query("tailLines")
+	if raw == "" {
+		return 200, true
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value <= 0 {
+		fail(c, http.StatusBadRequest, "tailLines has to be a positive number")
+		return 0, false
+	}
+	if value > maxLogLines {
+		fail(c, http.StatusBadRequest, "tailLines may be at most %d", maxLogLines)
+		return 0, false
+	}
+	return value, true
+}
+
+// readTarget resolves and reads the one object a resource route names.
+//
+// The object is read before the decision, because the decision can be narrowed by
+// the object's own labels and annotations and the read is what has them. The read
+// runs as the session's owner, so a read the owner may not make is refused by the
+// member cluster before any scope rule is consulted.
+func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name string) (*unstructured.Unstructured, permission.Target, schema.GroupVersionResource, schema.GroupVersionKind, bool) {
+	apiVersion := c.Query("apiVersion")
+	if apiVersion == "" {
+		// A kind alone does not identify a type: two API groups can carry the
+		// same kind, and a decision taken about the wrong one would be about a
+		// different object.
+		fail(c, http.StatusBadRequest, "apiVersion is required: a kind alone does not identify a type")
+		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
+	}
+
+	gvk, gvr, err := access.resolve(apiVersion, segment)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "the object's type cannot be resolved: %s", err.Error())
+		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
+	}
+
+	// A Secret is refused before it is read, not after: the rule is about its
+	// contents, and reading them to decide would already have read them.
+	if gvk.Kind == "Secret" {
+		fail(c, http.StatusForbidden, "a Secret's contents are never readable by an agent session, in a sandbox or out of one")
+		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
+	}
+
+	object, err := access.dynamic.Resource(gvr).Namespace(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		switch {
+		case apierrors.IsNotFound(err):
+			fail(c, http.StatusNotFound, "the %s %q was not found in namespace %q of cluster %q", gvk.Kind, name, namespace, access.cluster)
+		case apierrors.IsForbidden(err):
+			fail(c, http.StatusForbidden, "the session's owner cannot read the %s %q, so the platform cannot read it either", gvk.Kind, name)
+		default:
+			fail(c, http.StatusInternalServerError, "reading the %s %q: %s", gvk.Kind, name, err.Error())
+		}
+		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
+	}
+
+	target := permission.Target{
+		Namespace:   namespace,
+		GVK:         gvk,
+		Name:        name,
+		Labels:      object.GetLabels(),
+		Annotations: object.GetAnnotations(),
+	}
+
+	return object, target, gvr, gvk, true
+}
+
+// decide asks the session's authorizations about one target and answers the
+// request when they refuse.
+func decide(c *gin.Context, tool appv1.ToolName, target permission.Target) bool {
+	resolver := permission.ResolverFrom(c.Request.Context())
+	decision := resolver.Decide(c.Request.Context(), tool, target)
+	if decision.Allowed {
+		return true
+	}
+	refuseScope(c, tool, decision, target)
+	return false
+}
+
+// refuseScope answers a refusal the caller can act on by asking for the scope it
+// was missing.
+//
+// A refusal that says only "forbidden" leaves the model guessing at what to ask
+// for, and the guess is the expensive part. The hint is the target it named and
+// the tool it tried, which is exactly the shape of an authorization request.
+func refuseScope(c *gin.Context, tool appv1.ToolName, decision permission.Decision, target permission.Target) {
+	message := decision.Reason
+	if message == "" {
+		message = "the object is outside what this session may reach"
+	}
+
+	info := &errcode.ErrorInfoData{
+		ErrorInfo: errcode.CustomReturn(http.StatusForbidden, "%s", message),
+	}
+	if decision.Hint {
+		info.Data = map[string]interface{}{
+			"hint": map[string]interface{}{
+				"request_permission": true,
+				"suggested_target": map[string]interface{}{
+					"namespace":  target.Namespace,
+					"apiVersion": target.GVK.GroupVersion().String(),
+					"kind":       target.GVK.Kind,
+					"name":       target.Name,
+				},
+			},
+			"tool": string(tool),
+		}
+	}
+
+	c.JSON(http.StatusForbidden, info)
+	c.Abort()
+}

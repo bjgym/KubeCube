@@ -1,0 +1,258 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+func duration(value time.Duration) *metav1.Duration {
+	return &metav1.Duration{Duration: value}
+}
+
+func validPermission() *appv1.AgentPermission {
+	return &appv1.AgentPermission{
+		Spec: appv1.AgentPermissionSpec{
+			Cluster:    "member-a",
+			SessionRef: &appv1.ObjectRef{Namespace: "space", Name: "sess", UID: "sess-uid"},
+			Namespaces: []string{"space"},
+			Target:     appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}},
+			Tools:      []appv1.ToolName{appv1.ToolGetResource},
+			Effect:     appv1.PermissionEffectAllow,
+			Source:     appv1.PermissionSourceManual,
+			TTL:        duration(time.Hour),
+		},
+	}
+}
+
+func TestValidateResourceGroup(t *testing.T) {
+	valid := &appv1.ResourceGroup{Spec: appv1.ResourceGroupSpec{Cluster: "member-a", Agent: appv1.AgentPolicy{DefaultMode: appv1.SessionModeReadOnly}}}
+	if err := ValidateResourceGroup(valid); err != nil {
+		t.Fatalf("ValidateResourceGroup: %v", err)
+	}
+
+	noCluster := &appv1.ResourceGroup{}
+	if err := ValidateResourceGroup(noCluster); err == nil {
+		t.Error("a group with no cluster was accepted")
+	}
+
+	badMode := &appv1.ResourceGroup{Spec: appv1.ResourceGroupSpec{Cluster: "member-a", Agent: appv1.AgentPolicy{DefaultMode: "write"}}}
+	if err := ValidateResourceGroup(badMode); err == nil {
+		t.Error("a group with an unknown default mode was accepted")
+	}
+
+	moved := &appv1.ResourceGroup{Spec: appv1.ResourceGroupSpec{Cluster: "member-b"}}
+	if err := ValidateResourceGroupUpdate(valid, moved); err == nil {
+		t.Error("a group's cluster was allowed to move, which would leave its members behind")
+	}
+}
+
+func TestValidateAgentSession(t *testing.T) {
+	valid := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+		Owner:    appv1.SessionOwner{User: "alice"},
+		GroupRef: appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
+		Mode:     appv1.SessionModeReadOnly,
+		Tools:    []appv1.ToolName{appv1.ToolGetResource},
+	}}
+	if err := ValidateAgentSession(context.Background(), nil, valid); err != nil {
+		t.Fatalf("ValidateAgentSession: %v", err)
+	}
+
+	noOwner := *valid
+	noOwner.Spec.Owner = appv1.SessionOwner{}
+	if err := ValidateAgentSession(context.Background(), nil, &noOwner); err == nil {
+		t.Error("a session with no owner was accepted")
+	}
+
+	badTool := *valid
+	badTool.Spec.Tools = []appv1.ToolName{"drop_tables"}
+	if err := ValidateAgentSession(context.Background(), nil, &badTool); err == nil {
+		t.Error("a session naming a tool the platform does not offer was accepted")
+	}
+
+	changedOwner := *valid
+	changedOwner.Spec.Owner = appv1.SessionOwner{User: "bob"}
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, valid, &changedOwner); err == nil {
+		t.Error("a session's owner was allowed to change")
+	}
+}
+
+func TestValidateAgentPermission(t *testing.T) {
+	if err := ValidateAgentPermission(validPermission()); err != nil {
+		t.Fatalf("ValidateAgentPermission: %v", err)
+	}
+
+	both := validPermission()
+	both.Spec.GroupRef = &appv1.GroupRef{Name: "g", UID: "group-uid"}
+	if err := ValidateAgentPermission(both); err == nil {
+		t.Error("an authorization naming both a group and a session was accepted")
+	}
+
+	neither := validPermission()
+	neither.Spec.SessionRef = nil
+	if err := ValidateAgentPermission(neither); err == nil {
+		t.Error("an authorization naming neither a group nor a session was accepted")
+	}
+
+	writeTool := validPermission()
+	writeTool.Spec.Tools = []appv1.ToolName{appv1.ToolSandboxApply}
+	if err := ValidateAgentPermission(writeTool); err == nil {
+		t.Error("an authorization naming a sandbox-write tool was accepted")
+	}
+
+	noNamespace := validPermission()
+	noNamespace.Spec.Namespaces = nil
+	if err := ValidateAgentPermission(noNamespace); err == nil {
+		t.Error("an authorization reaching no namespace was accepted, and it would reach every one")
+	}
+
+	badKind := validPermission()
+	badKind.Spec.Target.Kinds = []string{"Deployment"}
+	if err := ValidateAgentPermission(badKind); err == nil {
+		t.Error("a kind without a version was accepted, and it is ambiguous between API groups")
+	}
+}
+
+func TestValidateBaseline(t *testing.T) {
+	baseline := &appv1.AgentPermission{Spec: appv1.AgentPermissionSpec{
+		Cluster:  "member-a",
+		GroupRef: &appv1.GroupRef{Name: "g", UID: "group-uid"},
+		Effect:   appv1.PermissionEffectAllow,
+		Source:   appv1.PermissionSourceBaseline,
+	}}
+	if err := ValidateAgentPermission(baseline); err != nil {
+		t.Fatalf("ValidateAgentPermission(baseline): %v", err)
+	}
+
+	withScope := *baseline
+	withScope.Spec = baseline.Spec
+	withScope.Spec.Namespaces = []string{"space"}
+	if err := ValidateAgentPermission(&withScope); err == nil {
+		t.Error("a baseline that stored a scope was accepted, and a baseline is read from live members")
+	}
+
+	deny := *baseline
+	deny.Spec = baseline.Spec
+	deny.Spec.Effect = appv1.PermissionEffectDeny
+	if err := ValidateAgentPermission(&deny); err == nil {
+		t.Error("a baseline deny was accepted, and a denial is written by a person")
+	}
+}
+
+func TestValidatePermissionRequest(t *testing.T) {
+	valid := &appv1.PermissionRequest{Spec: appv1.PermissionRequestSpec{
+		SessionRef:     appv1.ObjectRef{Namespace: "space", Name: "sess", UID: "sess-uid"},
+		Namespaces:     []string{"space"},
+		Target:         appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}},
+		Tools:          []appv1.ToolName{appv1.ToolGetResource},
+		Reason:         "locate the logs",
+		IdempotencyKey: "perm-1",
+		ArgsDigest:     "sha256:abc",
+		TTL:            duration(time.Hour),
+	}}
+	if err := ValidatePermissionRequest(valid); err != nil {
+		t.Fatalf("ValidatePermissionRequest: %v", err)
+	}
+
+	noReason := *valid
+	noReason.Spec = valid.Spec
+	noReason.Spec.Reason = ""
+	if err := ValidatePermissionRequest(&noReason); err == nil {
+		t.Error("a request with no reason was accepted")
+	}
+
+	writeTool := *valid
+	writeTool.Spec = valid.Spec
+	writeTool.Spec.Tools = []appv1.ToolName{appv1.ToolSandboxApply}
+	if err := ValidatePermissionRequest(&writeTool); err == nil {
+		t.Error("a request for a write tool was accepted, and approval may only widen what is read")
+	}
+
+	noKey := *valid
+	noKey.Spec = valid.Spec
+	noKey.Spec.IdempotencyKey = ""
+	if err := ValidatePermissionRequest(&noKey); err == nil {
+		t.Error("a request with no idempotency key was accepted, so a retry could duplicate it")
+	}
+}
+
+func validChangeRequest() *appv1.ChangeRequest {
+	return &appv1.ChangeRequest{
+		Spec: appv1.ChangeRequestSpec{
+			GroupRef:   appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
+			SessionRef: appv1.ObjectRef{Namespace: "space", Name: "sess", UID: "sess-uid"},
+			Summary:    "upgrade the image",
+			ChangeSet:  appv1.ChangeSet{Namespace: "sandbox", ConfigMapRef: "change-0001", Digest: "sha256:abc", SandboxUID: "sandbox-uid"},
+			Evidence:   appv1.Evidence{Digest: "sha256:abc", SandboxUID: "sandbox-uid", DryRun: appv1.EvidencePassed, Policy: appv1.EvidencePassed, SmokeTest: appv1.EvidencePassed},
+		},
+	}
+}
+
+func TestValidateChangeRequest(t *testing.T) {
+	if err := ValidateChangeRequest(validChangeRequest()); err != nil {
+		t.Fatalf("ValidateChangeRequest: %v", err)
+	}
+
+	mismatched := validChangeRequest()
+	mismatched.Spec.Evidence.Digest = "sha256:other"
+	if err := ValidateChangeRequest(mismatched); err == nil {
+		t.Error("a change request whose evidence is about another change set was accepted")
+	}
+
+	duplicate := validChangeRequest()
+	duplicate.Status.Approvals = []appv1.ApprovalRecord{
+		{User: "alice", At: metav1.Now()},
+		{User: "alice", At: metav1.Now()},
+	}
+	if err := ValidateChangeRequest(duplicate); err == nil {
+		t.Error("a change request with one person approving twice was accepted")
+	}
+}
+
+func TestValidateChangeRequestUpdate(t *testing.T) {
+	old := validChangeRequest()
+	old.Status.Phase = appv1.ChangeRequestPhasePending
+
+	accepted := validChangeRequest()
+	accepted.Status.Phase = appv1.ChangeRequestPhaseAccepted
+	accepted.Status.Requester = "alice"
+	accepted.Status.RequiredApprovers = 2
+	if err := ValidateChangeRequestUpdate(old, accepted); err == nil {
+		t.Error("an accepted change with no approvals was accepted")
+	}
+
+	accepted.Status.Approvals = []appv1.ApprovalRecord{
+		{User: "alice", At: metav1.Now()},
+		{User: "reviewer-a", At: metav1.Now()},
+		{User: "reviewer-b", At: metav1.Now()},
+	}
+	if err := ValidateChangeRequestUpdate(old, accepted); err != nil {
+		t.Fatalf("ValidateChangeRequestUpdate: %v", err)
+	}
+
+	applied := validChangeRequest()
+	applied.Status.Phase = appv1.ChangeRequestPhaseApplied
+	if err := ValidateChangeRequestUpdate(old, applied); err == nil {
+		t.Error("an applied change was accepted straight from pending, before anyone accepted it")
+	}
+}

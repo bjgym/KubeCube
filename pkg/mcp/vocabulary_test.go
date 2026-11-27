@@ -28,26 +28,18 @@ import (
 // never matching a session's allowlist, which is a mismatch nobody would see
 // until a tool call was refused for no visible reason.
 //
-// The session modes needed no such test: this surface uses the API's own type
-// for them rather than a copy of its values, so there is nothing to disagree.
+// The list it compares against is the API's own ToolNames, so adding a tool in
+// one place and not the other is a red test rather than a session that can be
+// granted a name no tool answers.
 func TestCatalogueMatchesTheAPIToolNames(t *testing.T) {
-	api := map[string]bool{
-		string(appv1.ToolListGroupResources): true,
-		string(appv1.ToolGetResource):        true,
-		string(appv1.ToolGetEvents):          true,
-		string(appv1.ToolGetLogs):            true,
-		string(appv1.ToolDescribeGroup):      true,
-		string(appv1.ToolRenderMember):       true,
-		string(appv1.ToolValidateChange):     true,
-		string(appv1.ToolListChartVersions):  true,
-		string(appv1.ToolSandboxApply):       true,
-		string(appv1.ToolSandboxRollback):    true,
-		string(appv1.ToolRunSmokeTest):       true,
-		string(appv1.ToolDestroySandbox):     true,
-		string(appv1.ToolProposeChange):      true,
+	api := make(map[string]bool)
+	for _, name := range appv1.ToolNames() {
+		api[string(name)] = true
 	}
 
+	advertised := make(map[string]bool)
 	for _, tool := range Catalogue() {
+		advertised[tool.Name] = true
 		if !api[tool.Name] {
 			t.Errorf("this surface advertises %q, which the API does not name", tool.Name)
 			continue
@@ -57,5 +49,24 @@ func TestCatalogueMatchesTheAPIToolNames(t *testing.T) {
 
 	for name := range api {
 		t.Errorf("the API names %q, which this surface does not advertise", name)
+	}
+	if len(advertised) != len(appv1.ToolNames()) {
+		t.Errorf("the catalogue has %d tools, and the API names %d", len(advertised), len(appv1.ToolNames()))
+	}
+}
+
+// Every tool is granted by a session through its API enum, so the catalogue has
+// to advertise exactly the enum's order: a client that reads tools/list and a
+// controller that writes the allowlist must agree on what "all the tools" is.
+func TestCatalogueOrderFollowsTheAPIEnum(t *testing.T) {
+	catalogue := Catalogue()
+	names := appv1.ToolNames()
+	if len(catalogue) != len(names) {
+		t.Fatalf("catalogue has %d tools, want %d", len(catalogue), len(names))
+	}
+	for i, name := range names {
+		if catalogue[i].Name != string(name) {
+			t.Errorf("tool %d = %s, want %s", i, catalogue[i].Name, name)
+		}
 	}
 }

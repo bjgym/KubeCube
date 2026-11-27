@@ -233,6 +233,7 @@ type AgentSessionStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
+// +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-agentsession,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=agentsessions,verbs=create;update,versions=v1,name=vagentsession.kubecube.io,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 

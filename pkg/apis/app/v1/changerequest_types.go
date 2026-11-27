@@ -182,6 +182,7 @@ type ChangeRequestStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
+// +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-changerequest,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=changerequests,verbs=create;update,versions=v1,name=vchangerequest.kubecube.io,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 

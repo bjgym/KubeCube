@@ -1,0 +1,478 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package agent validates the objects the agent surface writes.
+//
+// The rules here are the half a CRD schema cannot state: that exactly one of a
+// group and a session is named, that an authorization may only list tools that
+// can be authorized, that a change request's evidence is about the change set it
+// names. They run before the object exists, because an object that is wrong in
+// these ways is one every later reader has to defend against.
+package agent
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	admissionv1 "k8s.io/api/admission/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+)
+
+// Kind is which object a validator guards.
+type Kind string
+
+const (
+	KindResourceGroup     Kind = "resourcegroup"
+	KindAgentSession      Kind = "agentsession"
+	KindAgentPermission   Kind = "agentpermission"
+	KindPermissionRequest Kind = "permissionrequest"
+	KindChangeRequest     Kind = "changerequest"
+)
+
+// Paths are the endpoints the validators are registered on. They are written
+// once here and once in the chart's webhook configuration, and the boundary test
+// compares the two, so a path renamed in one place fails a test rather than a
+// deployment.
+func Paths() map[Kind]string {
+	return map[Kind]string{
+		KindResourceGroup:     "/validate-app-kubecube-io-v1-resourcegroup",
+		KindAgentSession:      "/validate-app-kubecube-io-v1-agentsession",
+		KindAgentPermission:   "/validate-app-kubecube-io-v1-agentpermission",
+		KindPermissionRequest: "/validate-app-kubecube-io-v1-permissionrequest",
+		KindChangeRequest:     "/validate-app-kubecube-io-v1-changerequest",
+	}
+}
+
+// Validator serves one kind's admission requests.
+type Validator struct {
+	Client  client.Client
+	Kind    Kind
+	decoder *admission.Decoder
+}
+
+// New builds the validator for one kind.
+func New(kind Kind, client client.Client, decoder *admission.Decoder) *Validator {
+	return &Validator{Client: client, Kind: kind, decoder: decoder}
+}
+
+// Handler is what the webhook server registers.
+func (v *Validator) Handler() *webhook.Admission {
+	return &webhook.Admission{Handler: v}
+}
+
+func (v *Validator) Handle(ctx context.Context, req admission.Request) admission.Response {
+	switch v.Kind {
+	case KindResourceGroup:
+		return decodeAndValidate(req, v.decoder, func() *appv1.ResourceGroup { return &appv1.ResourceGroup{} }, func(object *appv1.ResourceGroup) error {
+			return ValidateResourceGroup(object)
+		}, func(old, current *appv1.ResourceGroup) error {
+			return ValidateResourceGroupUpdate(old, current)
+		})
+
+	case KindAgentSession:
+		return decodeAndValidate(req, v.decoder, func() *appv1.AgentSession { return &appv1.AgentSession{} }, func(object *appv1.AgentSession) error {
+			return ValidateAgentSession(ctx, v.Client, object)
+		}, func(old, current *appv1.AgentSession) error {
+			return ValidateAgentSessionUpdate(ctx, v.Client, old, current)
+		})
+
+	case KindAgentPermission:
+		return decodeAndValidate(req, v.decoder, func() *appv1.AgentPermission { return &appv1.AgentPermission{} }, func(object *appv1.AgentPermission) error {
+			return ValidateAgentPermission(object)
+		}, func(old, current *appv1.AgentPermission) error {
+			return ValidateAgentPermissionUpdate(old, current)
+		})
+
+	case KindPermissionRequest:
+		return decodeAndValidate(req, v.decoder, func() *appv1.PermissionRequest { return &appv1.PermissionRequest{} }, func(object *appv1.PermissionRequest) error {
+			return ValidatePermissionRequest(object)
+		}, func(old, current *appv1.PermissionRequest) error {
+			return ValidatePermissionRequestUpdate(old, current)
+		})
+
+	case KindChangeRequest:
+		return decodeAndValidate(req, v.decoder, func() *appv1.ChangeRequest { return &appv1.ChangeRequest{} }, func(object *appv1.ChangeRequest) error {
+			return ValidateChangeRequest(object)
+		}, func(old, current *appv1.ChangeRequest) error {
+			return ValidateChangeRequestUpdate(old, current)
+		})
+
+	default:
+		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("this webhook guards the unknown kind %q", v.Kind))
+	}
+}
+
+// decodeAndValidate is the shape every kind shares: a create validates the object
+// alone, an update validates the pair, and a delete is allowed because the rules
+// below are about what may be written rather than about what may go.
+func decodeAndValidate[T runtime.Object](req admission.Request, decoder *admission.Decoder,
+	factory func() T, validate func(T) error, validateUpdate func(T, T) error) admission.Response {
+	current := factory()
+	switch req.Operation {
+	case admissionv1.Create:
+		if err := decoder.Decode(req, current); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		if err := validate(current); err != nil {
+			return admission.Denied(err.Error())
+		}
+		return admission.Allowed("")
+
+	case admissionv1.Update:
+		if err := decoder.Decode(req, current); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		previous := factory()
+		if err := decoder.DecodeRaw(req.OldObject, previous); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		if err := validate(current); err != nil {
+			return admission.Denied(err.Error())
+		}
+		if err := validateUpdate(previous, current); err != nil {
+			return admission.Denied(err.Error())
+		}
+		return admission.Allowed("")
+
+	case admissionv1.Delete:
+		return admission.Allowed("")
+
+	default:
+		return admission.Allowed("")
+	}
+}
+
+// ValidateResourceGroup checks a group.
+func ValidateResourceGroup(group *appv1.ResourceGroup) error {
+	if group.Spec.Cluster == "" {
+		return fmt.Errorf("a resource group has to say which cluster its members live in")
+	}
+	if group.Spec.Agent.DefaultMode != "" &&
+		group.Spec.Agent.DefaultMode != appv1.SessionModeReadOnly &&
+		group.Spec.Agent.DefaultMode != appv1.SessionModeSandbox {
+		return fmt.Errorf("the default mode %q is neither readonly nor sandbox", group.Spec.Agent.DefaultMode)
+	}
+	if group.Spec.Agent.MaxSessionTTL != nil && group.Spec.Agent.MaxSessionTTL.Duration <= 0 {
+		return fmt.Errorf("a maximum session TTL of %s would make every session expire at birth", group.Spec.Agent.MaxSessionTTL.Duration)
+	}
+	return nil
+}
+
+// ValidateResourceGroupUpdate checks what may change on a group.
+//
+// The cluster is fixed once members exist: moving a group to another cluster
+// would leave its membership pointing at objects in the old one, and nothing
+// would say so.
+func ValidateResourceGroupUpdate(old, current *appv1.ResourceGroup) error {
+	if old.Spec.Cluster != current.Spec.Cluster {
+		return fmt.Errorf("a group's cluster cannot change: its members live there, and moving the group would leave them behind")
+	}
+	return nil
+}
+
+// ValidateAgentSession checks a session without reading the group.
+func ValidateAgentSession(ctx context.Context, client client.Client, session *appv1.AgentSession) error {
+	if session.Spec.Owner.User == "" {
+		return fmt.Errorf("a session needs an owner: every action it takes is attributed to one")
+	}
+	if session.Spec.GroupRef.UID == "" || session.Spec.GroupRef.Namespace == "" || session.Spec.GroupRef.Cluster == "" {
+		return fmt.Errorf("a session has to name its group by UID, namespace and cluster")
+	}
+	if session.Spec.Mode != appv1.SessionModeReadOnly && session.Spec.Mode != appv1.SessionModeSandbox {
+		return fmt.Errorf("the mode %q is neither readonly nor sandbox", session.Spec.Mode)
+	}
+	if err := checkTools(session.Spec.Tools); err != nil {
+		return err
+	}
+	return checkSessionTTL(ctx, client, session)
+}
+
+// ValidateAgentSessionUpdate keeps the two facts that must not move.
+func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, current *appv1.AgentSession) error {
+	if old.Spec.Owner.User != current.Spec.Owner.User {
+		return fmt.Errorf("a session's owner cannot change: it is the identity every action is attributed to")
+	}
+	if old.Spec.GroupRef.UID != current.Spec.GroupRef.UID {
+		return fmt.Errorf("a session is scoped to one group for its life")
+	}
+	if old.Spec.Mode != current.Spec.Mode {
+		return fmt.Errorf("a session's mode cannot change: the token it was issued carries one")
+	}
+	return nil
+}
+
+func checkTools(tools []appv1.ToolName) error {
+	known := make(map[appv1.ToolName]bool)
+	for _, name := range appv1.ToolNames() {
+		known[name] = true
+	}
+	for _, tool := range tools {
+		if !known[tool] {
+			return fmt.Errorf("%q is not a tool this platform offers", tool)
+		}
+	}
+	return nil
+}
+
+func checkSessionTTL(ctx context.Context, client client.Client, session *appv1.AgentSession) error {
+	if client == nil || session.Spec.Sandbox.TTL == nil {
+		return nil
+	}
+	group := &appv1.ResourceGroup{}
+	key := types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.GroupRef.Name}
+	if err := client.Get(ctx, key, group); err != nil {
+		// The group is checked by the controller as well; a webhook that denied
+		// creation because a cache had not synced would refuse valid work.
+		return nil
+	}
+	max := group.Spec.Agent.MaxSessionTTL
+	if max != nil && session.Spec.Sandbox.TTL.Duration > max.Duration {
+		return fmt.Errorf("the sandbox TTL %s is longer than the group allows (%s)", session.Spec.Sandbox.TTL.Duration, max.Duration)
+	}
+	return nil
+}
+
+// ValidateAgentPermission checks an authorization.
+func ValidateAgentPermission(permissionObject *appv1.AgentPermission) error {
+	spec := permissionObject.Spec
+
+	if spec.Cluster == "" {
+		return fmt.Errorf("an authorization has to say which cluster its objects live in")
+	}
+	if (spec.GroupRef == nil) == (spec.SessionRef == nil) {
+		return fmt.Errorf("an authorization names exactly one of a group and a session")
+	}
+	if spec.GroupRef != nil && spec.GroupRef.UID == "" {
+		return fmt.Errorf("a group authorization has to name the group by UID")
+	}
+	if spec.SessionRef != nil && spec.SessionRef.UID == "" {
+		return fmt.Errorf("a session authorization has to name the session by UID")
+	}
+	if spec.Effect != appv1.PermissionEffectAllow && spec.Effect != appv1.PermissionEffectDeny {
+		return fmt.Errorf("the effect %q is neither Allow nor Deny", spec.Effect)
+	}
+
+	switch spec.Source {
+	case appv1.PermissionSourceBaseline:
+		return validateBaseline(spec)
+	case appv1.PermissionSourceManual, appv1.PermissionSourceRequest:
+		return validateScoped(spec)
+	default:
+		return fmt.Errorf("the source %q is not one this platform records", spec.Source)
+	}
+}
+
+func validateBaseline(spec appv1.AgentPermissionSpec) error {
+	if spec.GroupRef == nil {
+		return fmt.Errorf("a baseline authorization is scoped to a group")
+	}
+	if spec.Effect != appv1.PermissionEffectAllow {
+		return fmt.Errorf("a baseline authorization allows; a denial is written by a person")
+	}
+	if len(spec.Namespaces) != 0 || len(spec.Target.Kinds) != 0 || len(spec.Target.Objects) != 0 || len(spec.Tools) != 0 {
+		return fmt.Errorf("a baseline is evaluated against the group's live members, so it stores no scope of its own")
+	}
+	return nil
+}
+
+func validateScoped(spec appv1.AgentPermissionSpec) error {
+	if len(spec.Namespaces) == 0 {
+		return fmt.Errorf("an authorization that names no namespace would reach every namespace, which is not a decision somebody made")
+	}
+	for _, tool := range spec.Tools {
+		if !permission.IsAuthorizable(tool) {
+			return fmt.Errorf("%q cannot be authorized: it is decided by the session or the sandbox, not by an authorization", tool)
+		}
+	}
+	if _, err := permission.ParseKinds(spec.Target.Kinds); err != nil {
+		return err
+	}
+	if spec.TTL != nil && spec.TTL.Duration <= 0 {
+		return fmt.Errorf("an authorization with a TTL of %s expires before it is read", spec.TTL.Duration)
+	}
+	return nil
+}
+
+// ValidateAgentPermissionUpdate keeps the scope of an authorization fixed. A
+// widened authorization is a new decision, and it has to be made as one.
+func ValidateAgentPermissionUpdate(old, current *appv1.AgentPermission) error {
+	if old.Spec.Effect != current.Spec.Effect || old.Spec.Source != current.Spec.Source {
+		return fmt.Errorf("an authorization's effect and source cannot change; create another authorization instead")
+	}
+	if old.Spec.SessionRef != nil && (current.Spec.SessionRef == nil || current.Spec.SessionRef.UID != old.Spec.SessionRef.UID) {
+		return fmt.Errorf("an authorization's session cannot change")
+	}
+	return nil
+}
+
+// ValidatePermissionRequest checks a request for scope.
+func ValidatePermissionRequest(request *appv1.PermissionRequest) error {
+	if request.Spec.SessionRef.UID == "" {
+		return fmt.Errorf("a permission request has to name the session asking")
+	}
+	if request.Spec.Reason == "" {
+		return fmt.Errorf("a permission request has to say why the scope is needed")
+	}
+	if len(request.Spec.Namespaces) == 0 {
+		return fmt.Errorf("a permission request that names no namespace asks for everything")
+	}
+	for _, tool := range request.Spec.Tools {
+		if !permission.IsAuthorizable(tool) {
+			return fmt.Errorf("%q cannot be requested: an approval widens what a session reads, never what it may change", tool)
+		}
+	}
+	if _, err := permission.ParseKinds(request.Spec.Target.Kinds); err != nil {
+		return err
+	}
+	if request.Spec.IdempotencyKey == "" || request.Spec.ArgsDigest == "" {
+		return fmt.Errorf("a permission request records its idempotency key and argument digest, so a retry is answered rather than repeated")
+	}
+	return nil
+}
+
+// ValidatePermissionRequestUpdate allows only the controller's own progress.
+func ValidatePermissionRequestUpdate(old, current *appv1.PermissionRequest) error {
+	if old.Spec.SessionRef.UID != current.Spec.SessionRef.UID {
+		return fmt.Errorf("a permission request's session cannot change")
+	}
+	return nil
+}
+
+// ValidateChangeRequest checks a change request.
+func ValidateChangeRequest(request *appv1.ChangeRequest) error {
+	if request.Spec.GroupRef.UID == "" || request.Spec.SessionRef.UID == "" {
+		return fmt.Errorf("a change request has to name its group and the session that proposed it, both by UID")
+	}
+	if request.Spec.ChangeSet.Namespace == "" || request.Spec.ChangeSet.ConfigMapRef == "" || request.Spec.ChangeSet.Digest == "" {
+		return fmt.Errorf("a change request has to name the change set it is about, in full")
+	}
+	if request.Spec.Summary == "" {
+		return fmt.Errorf("a change request needs a summary: the reviewer reads it first")
+	}
+	if err := checkEvidence(request.Spec); err != nil {
+		return err
+	}
+	if err := checkApprovals(request.Status); err != nil {
+		return err
+	}
+	if err := checkTransition("", string(request.Status.Phase)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkEvidence keeps the checks and the content they were run against together.
+func checkEvidence(spec appv1.ChangeRequestSpec) error {
+	if spec.Evidence.Digest == "" && spec.Evidence.SandboxUID == "" {
+		return nil
+	}
+	if spec.Evidence.Digest != spec.ChangeSet.Digest {
+		return fmt.Errorf("the evidence is about the change set %q, and this request names %q",
+			spec.Evidence.Digest, spec.ChangeSet.Digest)
+	}
+	if spec.Evidence.SandboxUID != "" && spec.ChangeSet.SandboxUID != "" && spec.Evidence.SandboxUID != spec.ChangeSet.SandboxUID {
+		return fmt.Errorf("the evidence comes from another sandbox than the change set")
+	}
+	return nil
+}
+
+func checkApprovals(status appv1.ChangeRequestStatus) error {
+	seen := make(map[string]bool, len(status.Approvals))
+	for _, approval := range status.Approvals {
+		if approval.User == "" {
+			return fmt.Errorf("an approval has to name who gave it")
+		}
+		if seen[approval.User] {
+			return fmt.Errorf("%s approved twice, and a second approval by the same person is not a second approval", approval.User)
+		}
+		seen[approval.User] = true
+	}
+	return nil
+}
+
+// ValidateChangeRequestUpdate allows only the transitions the state machine
+// knows, and only an accepted change that carries enough approvals.
+func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
+	if old.Spec.ChangeSet.Digest != current.Spec.ChangeSet.Digest ||
+		old.Spec.SessionRef.UID != current.Spec.SessionRef.UID {
+		return fmt.Errorf("what a change request is about cannot change; propose another one")
+	}
+	if err := checkApprovals(current.Status); err != nil {
+		return err
+	}
+
+	if old.Status.Phase == current.Status.Phase {
+		return nil
+	}
+
+	switch {
+	case old.Status.Phase == appv1.ChangeRequestPhasePending && current.Status.Phase == appv1.ChangeRequestPhaseAccepted:
+		distinct := make(map[string]bool)
+		for _, approval := range current.Status.Approvals {
+			if approval.User != current.Status.Requester {
+				distinct[approval.User] = true
+			}
+		}
+		if len(distinct) < current.Status.RequiredApprovers {
+			return fmt.Errorf("the change has %d approval(s) that count and needs %d", len(distinct), current.Status.RequiredApprovers)
+		}
+		return nil
+
+	case old.Status.Phase == appv1.ChangeRequestPhasePending && current.Status.Phase == appv1.ChangeRequestPhaseRejected:
+		return nil
+
+	case old.Status.Phase == appv1.ChangeRequestPhasePending && current.Status.Phase == appv1.ChangeRequestPhaseCancelled:
+		return nil
+
+	case old.Status.Phase == appv1.ChangeRequestPhaseAccepted && current.Status.Phase == appv1.ChangeRequestPhaseApplied:
+		if current.Status.LandedBy == "" {
+			return fmt.Errorf("a landed change records who landed it")
+		}
+		return nil
+	}
+
+	return fmt.Errorf("the change request cannot move from %s to %s", old.Status.Phase, current.Status.Phase)
+}
+
+// checkTransition refuses a phase a fresh request may not be in.
+func checkTransition(from, to string) error {
+	if from != "" {
+		return nil
+	}
+	if to == "" || to == string(appv1.ChangeRequestPhasePending) {
+		return nil
+	}
+	return fmt.Errorf("a change request starts Pending, and this one starts %s", to)
+}
+
+// Compile-time assertions that the validator is what the webhook server expects.
+var _ admission.Handler = &Validator{}
+
+// Register is what a setup function calls to install every path.
+func Register(server webhook.Server, client client.Client, decoder *admission.Decoder) error {
+	for kind, path := range Paths() {
+		server.Register(path, New(kind, client, decoder).Handler())
+	}
+	return nil
+}

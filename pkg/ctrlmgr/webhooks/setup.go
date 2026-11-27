@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	clusterWebhook "github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/cluster"
+	agentWebhook "github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/agent"
 	hotplugWebhook "github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/hotplug"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/project"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/quota"
@@ -41,4 +42,9 @@ func SetupWithWebhooks(mgr manager.Manager) {
 	hookServer.Register("/validate-quota-kubecube-io-v1-cube-resource-quota", &webhook.Admission{Handler: quota.NewCubeResourceQuotaValidator(client, decoder)})
 	hookServer.Register("/validate-tenant-kubecube-io-v1-tenant", &webhook.Admission{Handler: tenant.NewValidator(decoder)})
 	hookServer.Register("/validate-tenant-kubecube-io-v1-project", &webhook.Admission{Handler: project.NewValidator(client, decoder)})
+
+	// The agent objects the surface writes are validated here: their rules are the
+	// half a CRD schema cannot state, such as "exactly one of a group and a
+	// session" and "an authorization may only name a tool that can be authorized".
+	agentWebhook.Register(hookServer, client, decoder)
 }

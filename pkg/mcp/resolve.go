@@ -60,6 +60,13 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 		recorded.Status.SandboxNamespaceUID != established.SandboxNamespaceUID {
 		return Session{}, fmt.Errorf("the session's sandbox is no longer the one the token was issued for")
 	}
+	// The owner is compared rather than trusted: the token's subject is what the
+	// platform will impersonate, and a token whose subject is not the session's
+	// owner would act as somebody the session was never issued to.
+	if established.Owner != "" && recorded.Spec.Owner.User != established.Owner {
+		return Session{}, fmt.Errorf("the token names %q as its owner, and the session belongs to %q",
+			established.Owner, recorded.Spec.Owner.User)
+	}
 
 	tools := make([]string, 0, len(recorded.Spec.Tools))
 	for _, tool := range recorded.Spec.Tools {
@@ -68,6 +75,9 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 
 	return Session{
 		UID:                 string(recorded.UID),
+		Owner:               recorded.Spec.Owner.User,
+		SessionNamespace:    recorded.Namespace,
+		SessionName:         recorded.Name,
 		TokenJTI:            recorded.Status.TokenJTI,
 		GroupUID:            recorded.Spec.GroupRef.UID,
 		SandboxNamespaceUID: recorded.Status.SandboxNamespaceUID,

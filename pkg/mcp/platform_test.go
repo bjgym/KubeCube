@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func platformFor(t *testing.T, handler http.HandlerFunc) Platform {
@@ -122,11 +124,6 @@ func TestDoSeparatesARefusalFromAFailure(t *testing.T) {
 		refusal  bool
 		contains string
 	}{
-		{
-			name: "a token the platform does not accept", status: http.StatusUnauthorized,
-			body: `{"code":401,"message":"Unauthorized"}`, refusal: true,
-			contains: "did not accept this session's token",
-		},
 		{
 			name: "a call outside the session's scope", status: http.StatusForbidden,
 			body: `{"code":403,"message":"the object is not a member of this group"}`, refusal: true,
@@ -306,5 +303,168 @@ func TestCallReportsAPathItCannotBuild(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no group was named") {
 		t.Errorf("error = %q, want it to carry the reason", err.Error())
+	}
+}
+
+// A platform 401 is its own type: the transport turns it into HTTP 401, so it
+// must not be mistaken for a refusal the model could retry.
+func TestDoReportsAnAuthenticationFailure(t *testing.T) {
+	platform := platformFor(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":401,"message":"the token was revoked"}`))
+	})
+
+	ctx := WithToken(context.Background(), "session-token")
+	err := platform.Do(ctx, http.MethodGet, "/anything", nil, nil)
+
+	var auth *PlatformAuthError
+	if !errors.As(err, &auth) {
+		t.Fatalf("Do = %T, want a PlatformAuthError", err)
+	}
+	if !strings.Contains(err.Error(), "revoked") {
+		t.Errorf("error = %q, want the platform's reason", err.Error())
+	}
+	var refusal *PlatformRefusal
+	var failure *PlatformFailure
+	if errors.As(err, &refusal) || errors.As(err, &failure) {
+		t.Error("an authentication failure was also reported as a refusal or a failure")
+	}
+}
+
+// The platform's scope refusals carry a hint, and §4.4 passes it through to the
+// caller: a refusal that cannot say what to ask for is a wall rather than an
+// answer.
+func TestDoCarriesThePlatformsStructuredData(t *testing.T) {
+	platform := platformFor(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"code":403,"message":"the object is outside this session's scope",` +
+			`"data":{"hint":{"request_permission":true,"suggested_target":{"namespace":"demo"}}}}`))
+	})
+
+	ctx := WithToken(context.Background(), "session-token")
+	err := platform.Do(ctx, http.MethodGet, "/anything", nil, nil)
+
+	var refusal *PlatformRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("Do = %T, want a refusal", err)
+	}
+	if refusal.Status != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", refusal.Status)
+	}
+	hint, ok := refusal.Data["hint"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("data = %v, want the hint passed through", refusal.Data)
+	}
+	if hint["request_permission"] != true {
+		t.Errorf("hint = %v, want request_permission", hint)
+	}
+}
+
+// A read carries no body: its identifiers are in the path and its filters in
+// the query, and a GET with a body is answered by proxies that never read it.
+func TestCallSendsNoBodyOnARead(t *testing.T) {
+	var (
+		method   string
+		body     []byte
+		apiVer   string
+		rawQuery string
+	)
+	platform := platformFor(t, func(w http.ResponseWriter, r *http.Request) {
+		method = r.Method
+		rawQuery = r.URL.RawQuery
+		apiVer = r.URL.Query().Get("apiVersion")
+		body, _ = io.ReadAll(r.Body)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	platform.Routes = RoutesFor()
+
+	ctx := WithToken(context.Background(), "session-token")
+	session := sessionWithTools("get_resource")
+	arguments := json.RawMessage(
+		`{"namespace":"demo","apiVersion":"apps/v1","kind":"Deployment","name":"web"}`)
+
+	if _, err := platform.Call(ctx, session, mustTool(t, "get_resource"), arguments); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if method != http.MethodGet {
+		t.Errorf("method = %q, want GET", method)
+	}
+	if len(body) != 0 {
+		t.Errorf("body = %q, want none on a read", body)
+	}
+	if apiVer != "apps/v1" {
+		t.Errorf("apiVersion = %q, want the caller's version", apiVer)
+	}
+	if !strings.Contains(rawQuery, "apiVersion=") {
+		t.Errorf("query = %q, want the version as a query parameter", rawQuery)
+	}
+}
+
+// A submission carries its arguments as the body, with the content type the
+// platform decodes.
+func TestCallSendsABodyOnAPost(t *testing.T) {
+	var (
+		body        map[string]interface{}
+		contentType string
+	)
+	platform := platformFor(t, func(w http.ResponseWriter, r *http.Request) {
+		contentType = r.Header.Get("Content-Type")
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	platform.Routes = RoutesFor()
+
+	ctx := WithToken(context.Background(), "session-token")
+	session := sessionWithTools("sandbox_apply")
+	arguments := json.RawMessage(`{"manifests":["apiVersion: v1\nkind: ConfigMap\n"]}`)
+
+	if _, err := platform.Call(ctx, session, mustTool(t, "sandbox_apply"), arguments); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if contentType != "application/json" {
+		t.Errorf("content type = %q, want application/json", contentType)
+	}
+	if body["manifests"] == nil {
+		t.Errorf("body = %v, want the arguments sent", body)
+	}
+}
+
+// A bounded wait is the surface's own timeout: a caller may ask for less, and
+// may not ask for more than the design allows.
+func TestCallClampsTheAwaitTimeout(t *testing.T) {
+	tests := []struct {
+		name     string
+		awake    time.Duration
+		argument string
+		want     float64
+	}{
+		{name: "a caller asking for more than the maximum", awake: 30 * time.Second,
+			argument: `{"id":"pr-1","timeoutSeconds":60}`, want: 25},
+		{name: "a caller asking for less", awake: 25 * time.Second,
+			argument: `{"id":"pr-1","timeoutSeconds":5}`, want: 5},
+		{name: "a caller naming no timeout", awake: 10 * time.Second,
+			argument: `{"id":"pr-1"}`, want: 10},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]interface{}
+			platform := platformFor(t, func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, _ = w.Write([]byte(`{"phase":"Pending"}`))
+			})
+			platform.Routes = RoutesFor()
+			platform.AwaitTimeout = tt.awake
+
+			ctx := WithToken(context.Background(), "session-token")
+			session := sessionWithTools("await_request")
+
+			if _, err := platform.Call(ctx, session, mustTool(t, "await_request"), json.RawMessage(tt.argument)); err != nil {
+				t.Fatalf("Call: %v", err)
+			}
+			if got := body["timeoutSeconds"]; got != tt.want {
+				t.Errorf("timeoutSeconds = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

@@ -19,6 +19,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,6 +32,12 @@ const ProtocolVersion = "2025-06-18"
 // maxMessageBytes bounds one request, so a client cannot make the server hold
 // an unbounded body.
 const maxMessageBytes = 1 << 20
+
+// codeSessionUnauthorized is the server-side JSON-RPC error code for "the
+// platform no longer accepts this session". It is in the implementation-defined
+// range, because the transport's own status carries the meaning and the body
+// only has to be parseable.
+const codeSessionUnauthorized = -32001
 
 // Handler serves one tool call. The platform API implements it, and the server
 // holds no cluster credential of its own.
@@ -52,6 +59,11 @@ type Server struct {
 
 	// Handler serves the tools.
 	Handler Handler
+
+	// Limiter bounds how hard one session may drive the platform. A nil one
+	// applies no limit, which is what a unit test wants and a deployment must
+	// not leave unset.
+	Limiter *RateLimiter
 
 	// Name and Version are what the server reports when a client initializes.
 	Name    string
@@ -86,6 +98,17 @@ const (
 	codeInternalError  = -32603
 )
 
+// outcome is what one message answered: the reply to write, and whether the
+// transport should answer 401 instead.
+//
+// The second is separate from a tool result because a platform refusing the
+// session is not something the model can retry: the token it holds will not
+// start working, so the transport has to say 401 (D2).
+type outcome struct {
+	reply        []byte
+	unauthorized bool
+}
+
 // Handle answers one message and returns the reply, or nil for a notification,
 // which by definition has none.
 //
@@ -94,45 +117,45 @@ const (
 // and try something else. A malformed request is a protocol error, because
 // there is nothing to answer.
 func (s *Server) Handle(ctx context.Context, message []byte) []byte {
-	return s.handle(ctx, s.Session, message)
+	return s.handle(ctx, s.Session, message).reply
 }
 
-func (s *Server) handle(ctx context.Context, session Session, message []byte) []byte {
+func (s *Server) handle(ctx context.Context, session Session, message []byte) outcome {
 	var req request
 	if err := json.Unmarshal(message, &req); err != nil {
-		return marshal(response{JSONRPC: "2.0", Error: &rpcError{Code: codeParseError, Message: "the message is not JSON"}})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", Error: &rpcError{Code: codeParseError, Message: "the message is not JSON"}})}
 	}
 	if req.Method == "" {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeInvalidRequest, Message: "the message has no method"}})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeInvalidRequest, Message: "the message has no method"}})}
 	}
 
 	// A notification carries no id and gets no reply.
 	if len(req.ID) == 0 {
-		return nil
+		return outcome{}
 	}
 
 	switch req.Method {
 	case "initialize":
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{
 			"protocolVersion": ProtocolVersion,
 			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
 			"serverInfo":      map[string]interface{}{"name": s.Name, "version": s.Version},
-		}})
+		}})}
 
 	case "ping":
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised()}})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised()}})}
 
 	case "tools/call":
 		return s.call(ctx, session, req)
 
 	default:
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
 			Code:    codeMethodNotFound,
 			Message: fmt.Sprintf("this server does not serve %s", req.Method),
-		}})
+		}})}
 	}
 }
 
@@ -141,42 +164,112 @@ type callParams struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 
-func (s *Server) call(ctx context.Context, session Session, req request) []byte {
+func (s *Server) call(ctx context.Context, session Session, req request) outcome {
 	var params callParams
 	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
 			Code:    codeInvalidParams,
 			Message: "tools/call needs a tool name",
-		}})
+		}})}
 	}
 
 	tool, ok := Lookup(params.Name)
 	if !ok {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
 			Code:    codeInvalidParams,
 			Message: fmt.Sprintf("this server does not serve the tool %s", params.Name),
-		}})
+		}})}
 	}
 
 	if err := session.Authorize(tool); err != nil {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult(err.Error(), true)})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+	}
+
+	// The limit applies after the scope gate: a refused call costs nothing and
+	// must not spend a token the caller still needs for an allowed one.
+	if s.Limiter != nil {
+		if tool.Name == awaitTool {
+			if err := s.Limiter.AcquireWait(session.UID); err != nil {
+				return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+			}
+			defer s.Limiter.ReleaseWait(session.UID)
+		} else if err := s.Limiter.Allow(session.UID); err != nil {
+			return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+		}
 	}
 
 	if s.Handler == nil {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult("this server has no platform to call yet", true)})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult("this server has no platform to call yet", true)})}
 	}
 
 	result, err := s.Handler.Call(ctx, session, tool, params.Arguments)
 	if err != nil {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult(err.Error(), true)})
+		var unauthorized *PlatformAuthError
+		if errors.As(err, &unauthorized) {
+			return outcome{
+				reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
+					Code:    codeSessionUnauthorized,
+					Message: unauthorized.Error(),
+				}}),
+				unauthorized: true,
+			}
+		}
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
 	text, err := json.Marshal(result)
 	if err != nil {
-		return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult("the result could not be encoded", true)})
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
-	return marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult(string(text), false)})
+	return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult(string(text), false)})}
+}
+
+// errorResult turns a failed call into the tool result §4.4 describes: a JSON
+// document carrying the code, the platform's message and, when the platform
+// sent one, the structured data a caller can act on.
+//
+// The text is always parseable JSON because the model is meant to read the code
+// and the hint rather than match a sentence; a bare sentence would be a
+// contract that changes with every wording fix.
+func errorResult(err error) map[string]interface{} {
+	code := http.StatusInternalServerError
+	message := err.Error()
+	var data map[string]interface{}
+
+	var platformRefusal *PlatformRefusal
+	var platformFailure *PlatformFailure
+	var rateLimited *RateLimitError
+	var refused *Refusal
+	var argument *ArgumentError
+
+	switch {
+	case errors.As(err, &platformRefusal):
+		code, message, data = platformRefusal.Status, platformRefusal.Reason, platformRefusal.Data
+	case errors.As(err, &rateLimited):
+		code = http.StatusTooManyRequests
+		data = map[string]interface{}{"retryAfterSeconds": rateLimited.RetryAfterSeconds}
+	case errors.As(err, &refused):
+		code = http.StatusForbidden
+	case errors.As(err, &argument):
+		code = http.StatusBadRequest
+	case errors.As(err, &platformFailure):
+		if platformFailure.Status != 0 {
+			code = platformFailure.Status
+		} else {
+			code = http.StatusServiceUnavailable
+		}
+	}
+
+	payload := map[string]interface{}{"code": code, "message": message}
+	if data != nil {
+		payload["data"] = data
+	}
+	encoded, encodeErr := json.Marshal(payload)
+	if encodeErr != nil {
+		return toolResult(message, true)
+	}
+	return toolResult(string(encoded), true)
 }
 
 func (s *Server) advertised() []map[string]interface{} {
@@ -248,8 +341,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx = WithToken(ctx, token)
 	}
 
-	reply := s.handle(ctx, session, body)
-	if reply == nil {
+	answered := s.handle(ctx, session, body)
+	if answered.unauthorized {
+		// The platform no longer accepts the session's token. This is the
+		// transport's own 401 rather than a tool result, because no retry with
+		// the same token can succeed. The body is still parseable JSON-RPC, so
+		// a client that reads it gets a reason.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(answered.reply)
+		return
+	}
+	if answered.reply == nil {
 		// A notification is answered with nothing at all.
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -257,5 +360,5 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(reply)
+	_, _ = w.Write(answered.reply)
 }

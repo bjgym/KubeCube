@@ -63,6 +63,12 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 	if session.Status.ExpiresAt == nil || session.Status.ExpiresAt.IsZero() {
 		return SessionClaims{}, fmt.Errorf("the session has no expiry, and a session without one is not trusted")
 	}
+	if session.Namespace == "" || session.Name == "" {
+		return SessionClaims{}, fmt.Errorf("the session has no namespace or name, so the token could not point back at it")
+	}
+	if session.Spec.Owner.User == "" {
+		return SessionClaims{}, fmt.Errorf("the session records no owner, so nothing it did could be attributed")
+	}
 
 	// A sandbox session writes somewhere, so it has to say where. A read-only
 	// session has no sandbox and is not asked for one.
@@ -77,6 +83,8 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 
 	return SessionClaims{
 		SessionUID:          string(session.UID),
+		SessionNamespace:    session.Namespace,
+		SessionName:         session.Name,
 		GroupUID:            session.Spec.GroupRef.UID,
 		SandboxNamespaceUID: session.Status.SandboxNamespaceUID,
 		Mode:                Mode(session.Spec.Mode),

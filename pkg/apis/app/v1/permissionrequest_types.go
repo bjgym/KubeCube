@@ -106,6 +106,7 @@ type PermissionRequestStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
+// +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-permissionrequest,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=permissionrequests,verbs=create;update,versions=v1,name=vpermissionrequest.kubecube.io,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 

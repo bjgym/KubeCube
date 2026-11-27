@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/multicluster/client/config"
@@ -187,4 +188,59 @@ func GetClusterClientConfig() config.Config {
 		ClusterCacheSyncEnable:   clusterCacheSyncEnableBool,
 		ClusterCacheSyncInterval: clusterCacheSyncIntervalInt,
 	}
+}
+
+// The agent surface's own settings. They are read from the environment because
+// that is where the chart puts them, and they are separate from the console's
+// values because a token issued for a person must not be spendable by an agent
+// and a signing key that leaks through one must not open the other.
+
+// MCPTokenSecret is the key the agent surface signs and verifies session tokens
+// with.
+func MCPTokenSecret() string {
+	return os.Getenv("MCP_TOKEN_SECRET")
+}
+
+// MCPDefaultSessionTTL bounds a session's life when the group does not ask for
+// less. It is read in seconds.
+func MCPDefaultSessionTTL() time.Duration {
+	seconds, err := strconv.Atoi(os.Getenv("MCP_DEFAULT_SESSION_TTL_SECONDS"))
+	if err != nil || seconds <= 0 {
+		seconds = 2 * 60 * 60
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// MCPAwaitTimeout is how long one bounded wait may hold a request open. It is
+// clamped to the 25 seconds the design allows, because a longer wait outlives
+// the proxy chain in front of the platform.
+func MCPAwaitTimeout() time.Duration {
+	seconds, err := strconv.Atoi(os.Getenv("MCP_AWAIT_TIMEOUT_SECONDS"))
+	if err != nil || seconds <= 0 || seconds > 25 {
+		seconds = 25
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// MCPRateLimit reads the per-session call rate and burst.
+func MCPRateLimit() (float64, int) {
+	rps, err := strconv.ParseFloat(os.Getenv("MCP_RATE_LIMIT_RPS"), 64)
+	if err != nil || rps <= 0 {
+		rps = 5
+	}
+	burst, err := strconv.Atoi(os.Getenv("MCP_RATE_LIMIT_BURST"))
+	if err != nil || burst <= 0 {
+		burst = 10
+	}
+	return rps, burst
+}
+
+// MCPPermissionMax reads one of the per-session authorization caps by name, for
+// example MCP_PERMISSION_MAX_GRANTS.
+func MCPPermissionMax(name string, fallback int) int {
+	value, err := strconv.Atoi(os.Getenv(name))
+	if err != nil || value <= 0 {
+		return fallback
+	}
+	return value
 }

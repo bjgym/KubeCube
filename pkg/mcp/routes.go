@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
@@ -33,6 +35,11 @@ import (
 // comes from pkg/agentapi, which is the contract the platform's handlers are
 // written against: neither half spells a path of its own.
 //
+// The object routes carry their namespace in the path and their API version in
+// the query, because a kind alone does not identify a type and a name alone
+// does not say where to look. pkg/agentapi builds both halves, so the platform
+// and this surface cannot disagree about them.
+//
 // A deployment must not enable these before the platform serves them. Until it
 // does, a call would come back as a missing object rather than as an endpoint
 // nobody wrote, and the first of those reads like a scope decision.
@@ -42,13 +49,50 @@ func RoutesFor() map[string]Route {
 			Method: http.MethodGet,
 			Path:   constantPath(agentapi.Group),
 		},
+		string(appv1.ToolListPermissions): {
+			Method: http.MethodGet,
+			Path:   constantPath(agentapi.Permissions),
+		},
 		string(appv1.ToolDescribeGroup): {
 			Method: http.MethodGet,
 			Path:   constantPath(agentapi.GroupDescription),
 		},
-		string(appv1.ToolGetResource): objectRoute(http.MethodGet, agentapi.Resource),
-		string(appv1.ToolGetEvents):   objectRoute(http.MethodGet, agentapi.ResourceEvents),
-		string(appv1.ToolGetLogs):     objectRoute(http.MethodGet, agentapi.ResourceLogs),
+		string(appv1.ToolRequestPermission): {
+			Method: http.MethodPost,
+			Path:   constantPath(agentapi.PermissionRequests),
+		},
+		string(appv1.ToolGetRequest):    requestRoute(http.MethodGet, agentapi.Request),
+		string(appv1.ToolAwaitRequest):  requestRoute(http.MethodPost, agentapi.RequestAwait),
+		string(appv1.ToolCancelRequest): requestRoute(http.MethodPost, agentapi.RequestCancel),
+		string(appv1.ToolListRequests): {
+			Method: http.MethodGet,
+			Path: func(_ Session, arguments json.RawMessage) (string, error) {
+				named := struct {
+					Phase string `json:"phase"`
+					Kind  string `json:"kind"`
+				}{}
+				if len(arguments) > 0 {
+					if err := decodeArguments(arguments, &named); err != nil {
+						return "", err
+					}
+				}
+
+				query := url.Values{}
+				if named.Phase != "" {
+					query.Set("phase", named.Phase)
+				}
+				if named.Kind != "" {
+					query.Set("kind", named.Kind)
+				}
+				return withQuery(agentapi.Requests(), query), nil
+			},
+		},
+		string(appv1.ToolGetResource): objectRoute(http.MethodGet, agentapi.Object),
+		string(appv1.ToolGetEvents):   objectRoute(http.MethodGet, agentapi.ObjectEvents),
+		string(appv1.ToolGetLogs): {
+			Method: http.MethodGet,
+			Path:   logsPath,
+		},
 		// Rendering names the member in the call's arguments rather than in its
 		// path: it is a question about an object, not a read of one.
 		string(appv1.ToolRenderMember): {
@@ -68,7 +112,11 @@ func RoutesFor() map[string]Route {
 				if err := decodeArguments(arguments, &named); err != nil {
 					return "", err
 				}
-				return agentapi.ChartVersions(named.Chart)
+				path, err := agentapi.ChartVersions(named.Chart)
+				if err != nil {
+					return "", argumentError(err)
+				}
+				return path, nil
 			},
 		},
 		string(appv1.ToolSandboxApply): {
@@ -79,12 +127,16 @@ func RoutesFor() map[string]Route {
 			Method: http.MethodPost,
 			Path: func(_ Session, arguments json.RawMessage) (string, error) {
 				named := struct {
-					Name string `json:"name"`
+					ChangeSet string `json:"changeSet"`
 				}{}
 				if err := decodeArguments(arguments, &named); err != nil {
 					return "", err
 				}
-				return agentapi.ChangeSetRollback(named.Name)
+				path, err := agentapi.ChangeSetRollback(named.ChangeSet)
+				if err != nil {
+					return "", argumentError(err)
+				}
+				return path, nil
 			},
 		},
 		string(appv1.ToolRunSmokeTest): {
@@ -107,29 +159,136 @@ func constantPath(build func() string) func(Session, json.RawMessage) (string, e
 	return func(Session, json.RawMessage) (string, error) { return build(), nil }
 }
 
-// objectRoute is a route that names one object inside the group's namespace.
-func objectRoute(method string, build func(kind, name string) (string, error)) Route {
+// objectArguments is what an object route reads out of a call.
+type objectArguments struct {
+	Namespace  string `json:"namespace"`
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+}
+
+// objectRoute is a route that names one object inside a namespace.
+//
+// The namespace is the caller's because the platform decides whether the object
+// is a member of the session's group; the surface only carries it. The API
+// version is a query parameter because a kind alone does not identify a type.
+func objectRoute(method string, build func(namespace, kind, name string) (string, error)) Route {
 	return Route{
 		Method: method,
 		Path: func(_ Session, arguments json.RawMessage) (string, error) {
-			ref := agentapi.ObjectRef{}
+			ref := objectArguments{}
 			if err := decodeArguments(arguments, &ref); err != nil {
 				return "", err
 			}
-			return build(ref.Kind, ref.Name)
+
+			path, err := build(ref.Namespace, ref.Kind, ref.Name)
+			if err != nil {
+				return "", argumentError(err)
+			}
+			versioned, err := agentapi.WithAPIVersion(path, ref.APIVersion)
+			if err != nil {
+				return "", argumentError(err)
+			}
+			return versioned, nil
 		},
 	}
 }
+
+// logsPath is the one object read whose kind is not a caller's choice: a log is
+// a pod's. The API version is still the caller's, because the contract package
+// refuses to default a type.
+func logsPath(_ Session, arguments json.RawMessage) (string, error) {
+	named := struct {
+		Namespace  string `json:"namespace"`
+		APIVersion string `json:"apiVersion"`
+		Pod        string `json:"pod"`
+		Container  string `json:"container"`
+		TailLines  int64  `json:"tailLines"`
+	}{}
+	if err := decodeArguments(arguments, &named); err != nil {
+		return "", err
+	}
+
+	path, err := agentapi.PodLogs(named.Namespace, named.Pod)
+	if err != nil {
+		return "", argumentError(err)
+	}
+	path, err = agentapi.WithAPIVersion(path, named.APIVersion)
+	if err != nil {
+		return "", argumentError(err)
+	}
+
+	query := url.Values{}
+	if named.Container != "" {
+		query.Set("container", named.Container)
+	}
+	if named.TailLines > 0 {
+		query.Set("tailLines", strconv.FormatInt(named.TailLines, 10))
+	}
+	if len(query) > 0 {
+		path += "&" + query.Encode()
+	}
+
+	return path, nil
+}
+
+// requestRoute is a route that names one receipt by the id the caller holds.
+func requestRoute(method string, build func(id string) (string, error)) Route {
+	return Route{
+		Method: method,
+		Path: func(_ Session, arguments json.RawMessage) (string, error) {
+			named := struct {
+				ID string `json:"id"`
+			}{}
+			if err := decodeArguments(arguments, &named); err != nil {
+				return "", err
+			}
+			path, err := build(named.ID)
+			if err != nil {
+				return "", argumentError(err)
+			}
+			return path, nil
+		},
+	}
+}
+
+// withQuery appends an encoded query to a path, and leaves the path alone when
+// there is nothing to ask.
+func withQuery(path string, query url.Values) string {
+	if len(query) == 0 {
+		return path
+	}
+	return path + "?" + query.Encode()
+}
+
+// argumentError marks a path the caller's arguments could not build, which is
+// §4.4's isError code 400 rather than the 403 a refusal carries.
+func argumentError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ArgumentError{Reason: err.Error()}
+}
+
+// ArgumentError is a call whose arguments cannot be turned into one: a missing
+// or unreadable argument, or an empty segment. It is a distinct type because
+// §4.4 answers it with isError code 400 rather than with the 403 a refusal
+// carries.
+type ArgumentError struct {
+	Reason string
+}
+
+func (e *ArgumentError) Error() string { return e.Reason }
 
 // decodeArguments reads a call's arguments into the shape one route expects. An
 // absent argument is an error rather than an empty value, because a path built
 // from an empty value addresses something other than what the caller meant.
 func decodeArguments(arguments json.RawMessage, into interface{}) error {
 	if len(arguments) == 0 {
-		return fmt.Errorf("the call carries no arguments")
+		return &ArgumentError{Reason: "the call carries no arguments"}
 	}
 	if err := json.Unmarshal(arguments, into); err != nil {
-		return fmt.Errorf("the call's arguments could not be read: %w", err)
+		return &ArgumentError{Reason: fmt.Sprintf("the call's arguments could not be read: %s", err)}
 	}
 	return nil
 }

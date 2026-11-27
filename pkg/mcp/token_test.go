@@ -52,12 +52,15 @@ func signRaw(t *testing.T, secret string, claims SessionClaims) string {
 func validClaims() SessionClaims {
 	return SessionClaims{
 		SessionUID:          "sess-7f3a",
+		SessionNamespace:    "kubecube-project-demo-space1",
+		SessionName:         "sess-7f3a-object",
 		GroupUID:            "8f2c-4d91",
 		SandboxNamespaceUID: "3d91-77aa",
 		Mode:                ModeSandbox,
 		Tools:               []string{"describe_group"},
 		StandardClaims: jwt.StandardClaims{
 			Audience:  Audience,
+			Subject:   "alice",
 			Id:        "jti-1",
 			ExpiresAt: time.Now().Add(time.Hour).Unix(),
 		},

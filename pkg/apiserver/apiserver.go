@@ -23,7 +23,9 @@ import (
 	"time"
 
 	_ "github.com/kubecube-io/kubecube/docs"
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	_ "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
+	cubeagent "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/agent"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/authorization"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/cluster"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/healthz"
@@ -34,6 +36,9 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/user"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/yamldeploy"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares"
+	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
+	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/precheck"
+	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/recovery"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	_ "github.com/kubecube-io/kubecube/pkg/utils/errcode"
@@ -64,6 +69,11 @@ func registerCubeAPI(cfg *Config) http.Handler {
 
 	// set middlewares for apis below
 	middlewares.SetUpMiddlewares(router, cfg.Gi18nManagers)
+
+	// agent human apis: groups, sessions, permissions, requests and change
+	// requests. They are registered here, after the middlewares, because they are
+	// the console's calls and carry a person's token.
+	cubeagent.NewHandler().AddApisTo(router)
 
 	// clusters apis handler
 	cluster.NewHandler().AddApisTo(router)
@@ -159,6 +169,13 @@ func withSimpleServer(s *APIServer) *APIServer {
 }
 
 func apisOutsideMiddlewares(root *gin.Engine) {
+	// The agent surface answers with its own credential: a session token rather
+	// than a person's, verified against the agent signing key. It is registered
+	// before the middlewares because the console's auth would otherwise read that
+	// token and refuse every request.
+	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(), recovery.Recovery())
+	cubeagent.AddAgentApisTo(agentGroup)
+
 	scout.AddApisTo(root)
 
 	root.GET(constants.ApiPathRoot+"/extend/configmap/:configmap", resourcemanage.GetConfigMap)

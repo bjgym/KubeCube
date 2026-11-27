@@ -47,9 +47,37 @@ const (
 	TierSubmit Tier = "submit"
 )
 
+// Class is which of the four decision rules a tool falls under.
+//
+// The tier says what a tool does; the class says what has to be checked before
+// it may be called, and the two are deliberately not the same table. Session
+// control spans two tiers (a read and two submissions), and the resource class
+// spans two as well, so a check that read the tier alone would either miss a
+// submission or refuse a render.
+type Class string
+
+const (
+	// ClassSession is session control: the call acts on the session and its own
+	// requests, and is never checked against an object-level authorization.
+	ClassSession Class = "S"
+
+	// ClassResource is a resource access: the call is checked against the
+	// group's membership for the target it names.
+	ClassResource Class = "R"
+
+	// ClassSandbox is a sandbox write: the mode is the gate, and there is no
+	// authorization object that could grant it.
+	ClassSandbox Class = "W"
+
+	// ClassSubmit is a submission: it produces a record a person decides, and
+	// writes nothing to the members itself.
+	ClassSubmit Class = "T"
+)
+
 // Tool is one tool the server advertises.
 type Tool struct {
 	Name        string
+	Class       Class
 	Tier        Tier
 	Description string
 	InputSchema map[string]interface{}
@@ -57,63 +85,130 @@ type Tool struct {
 
 // Catalogue is every tool, in the order a client sees them.
 //
-// The names and tiers are the design's; the input schemas are the initial
-// shape of the contract. Every schema closes itself with
+// The order is the API's own tool list (pkg/apis/app/v1's ToolNames), so the
+// catalogue a client reads and the allowlist a session records cannot disagree
+// about which tools exist.
+//
+// The names, classes and tiers are the design's; the input schemas are the
+// initial shape of the contract. Every schema closes itself with
 // additionalProperties: false, because an argument the server silently ignores
 // is an argument the caller believed had an effect.
 func Catalogue() []Tool {
 	return []Tool{
 		{
 			Name:        "list_group_resources",
+			Class:       ClassSession,
 			Tier:        TierRead,
 			Description: "List the objects in this session's group, declared and derived.",
 			InputSchema: schema(nil, nil),
 		},
 		{
-			Name:        "get_resource",
+			Name:        "list_permissions",
+			Class:       ClassSession,
 			Tier:        TierRead,
-			Description: "Read one object in the group.",
-			InputSchema: schema(map[string]interface{}{
-				"kind":       stringProp("Kubernetes kind, for example Deployment."),
-				"name":       stringProp("Name of the object."),
-				"apiVersion": stringProp("API version of the object, for example apps/v1."),
-			}, []string{"kind", "name"}),
-		},
-		{
-			Name:        "get_events",
-			Tier:        TierRead,
-			Description: "Read the events recorded for one object in the group.",
-			InputSchema: schema(map[string]interface{}{
-				"kind": stringProp("Kubernetes kind of the object."),
-				"name": stringProp("Name of the object."),
-			}, []string{"kind", "name"}),
-		},
-		{
-			Name:        "get_logs",
-			Tier:        TierRead,
-			Description: "Read the logs of one container in the group.",
-			InputSchema: schema(map[string]interface{}{
-				"pod":       stringProp("Name of the pod."),
-				"container": stringProp("Container name. The pod's only container is used when it is omitted."),
-				"tailLines": integerProp("How many lines to return from the end."),
-			}, []string{"pod"}),
+			Description: "List the authorizations in force for this session, active and absorbed.",
+			InputSchema: schema(nil, nil),
 		},
 		{
 			Name:        "describe_group",
+			Class:       ClassSession,
 			Tier:        TierRead,
 			Description: "Describe the group: its phase, its members, the environment it sits in and what a session may do with it.",
 			InputSchema: schema(nil, nil),
 		},
 		{
-			Name:        "list_chart_versions",
-			Tier:        TierPropose,
-			Description: "List the versions of a chart this group may use.",
+			Name:        "request_permission",
+			Class:       ClassSession,
+			Tier:        TierSubmit,
+			Description: "Ask for scope this session does not hold. A person decides it; the receipt is the answer.",
 			InputSchema: schema(map[string]interface{}{
-				"chart": stringProp("Chart name."),
-			}, []string{"chart"}),
+				"namespaces": stringArrayProp("Namespaces the requested scope covers."),
+				"target":     targetProp("What the requested scope selects inside those namespaces."),
+				"tools":      stringArrayProp("Tools the requested scope would allow, a subset of the group-reading tools."),
+				"reason":     stringProp("Why the session needs this scope. A reviewer reads it first."),
+				"ttl":        stringProp("How long the requested scope should last, for example 1h."),
+				"idempotencyKey": stringProp(
+					"The caller's key for this submission, so a retry is answered with the same request."),
+			}, []string{"reason", "idempotencyKey"}),
+		},
+		{
+			Name:        "get_request",
+			Class:       ClassSession,
+			Tier:        TierRead,
+			Description: "Read one receipt: its phase, what it waits on and what to do next.",
+			InputSchema: schema(map[string]interface{}{
+				"id": stringProp("Request id, as returned by a tool that answers with a receipt."),
+			}, []string{"id"}),
+		},
+		{
+			Name:        "list_requests",
+			Class:       ClassSession,
+			Tier:        TierRead,
+			Description: "List the requests this session has left behind, newest first.",
+			InputSchema: schema(map[string]interface{}{
+				"phase": stringProp("Only return requests in this phase."),
+				"kind":  stringProp("Only return requests of this kind: PermissionRequest, ChangeRequest or SmokeTest."),
+			}, nil),
+		},
+		{
+			Name:        "await_request",
+			Class:       ClassSession,
+			Tier:        TierRead,
+			Description: "Wait, bounded, for one request to reach a state it can act on. A timeout answers Pending rather than an error.",
+			InputSchema: schema(map[string]interface{}{
+				"id":             stringProp("Request id, as returned by a tool that answers with a receipt."),
+				"timeoutSeconds": integerProp("How long to wait. The server clamps it to its own maximum."),
+			}, []string{"id"}),
+		},
+		{
+			Name:        "cancel_request",
+			Class:       ClassSession,
+			Tier:        TierSubmit,
+			Description: "Withdraw a request that has not been decided yet.",
+			InputSchema: schema(map[string]interface{}{
+				"id": stringProp("Request id to withdraw."),
+			}, []string{"id"}),
+		},
+		{
+			Name:        "get_resource",
+			Class:       ClassResource,
+			Tier:        TierRead,
+			Description: "Read one object in the group.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":  stringProp("Namespace of the object."),
+				"apiVersion": stringProp("API version of the object, for example apps/v1."),
+				"kind":       stringProp("Kubernetes kind, for example Deployment."),
+				"name":       stringProp("Name of the object."),
+			}, []string{"namespace", "apiVersion", "kind", "name"}),
+		},
+		{
+			Name:        "get_events",
+			Class:       ClassResource,
+			Tier:        TierRead,
+			Description: "Read the events recorded for one object in the group.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":  stringProp("Namespace of the object."),
+				"apiVersion": stringProp("API version of the object, for example apps/v1."),
+				"kind":       stringProp("Kubernetes kind of the object."),
+				"name":       stringProp("Name of the object."),
+			}, []string{"namespace", "apiVersion", "kind", "name"}),
+		},
+		{
+			Name:        "get_logs",
+			Class:       ClassResource,
+			Tier:        TierRead,
+			Description: "Read the logs of one container of a pod in the group.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":  stringProp("Namespace of the pod."),
+				"apiVersion": stringProp("API version of the pod, normally v1."),
+				"pod":        stringProp("Name of the pod."),
+				"container":  stringProp("Container name. The pod's only container is used when it is omitted."),
+				"tailLines":  integerProp("How many lines to return from the end, at most 2000."),
+			}, []string{"namespace", "apiVersion", "pod"}),
 		},
 		{
 			Name:        "render_member",
+			Class:       ClassResource,
 			Tier:        TierPropose,
 			Description: "Render one member with proposed values, without applying anything.",
 			InputSchema: schema(map[string]interface{}{
@@ -123,6 +218,7 @@ func Catalogue() []Tool {
 		},
 		{
 			Name:        "validate_change",
+			Class:       ClassResource,
 			Tier:        TierPropose,
 			Description: "Validate a change: server-side dry-run, the policy check, a quota estimate and a diff against what is deployed.",
 			InputSchema: schema(map[string]interface{}{
@@ -130,7 +226,17 @@ func Catalogue() []Tool {
 			}, []string{"manifests"}),
 		},
 		{
+			Name:        "list_chart_versions",
+			Class:       ClassResource,
+			Tier:        TierPropose,
+			Description: "List the versions of a chart this group may use.",
+			InputSchema: schema(map[string]interface{}{
+				"chart": stringProp("Chart name."),
+			}, []string{"chart"}),
+		},
+		{
 			Name:        "sandbox_apply",
+			Class:       ClassSandbox,
 			Tier:        TierSandboxWrite,
 			Description: "Apply manifests into this session's sandbox. It never reaches a production group.",
 			InputSchema: schema(map[string]interface{}{
@@ -139,34 +245,43 @@ func Catalogue() []Tool {
 		},
 		{
 			Name:        "sandbox_rollback",
+			Class:       ClassSandbox,
 			Tier:        TierSandboxWrite,
 			Description: "Return the sandbox to a change set it applied earlier.",
 			InputSchema: schema(map[string]interface{}{
-				"changeSet": stringProp("Change set to re-apply, as returned by sandbox_apply."),
+				"changeSet": stringProp("Change set to return to, as returned by sandbox_apply."),
 			}, []string{"changeSet"}),
 		},
 		{
 			Name:        "run_smoke_test",
+			Class:       ClassSandbox,
 			Tier:        TierSandboxWrite,
-			Description: "Run a command in the sandbox as a Job and return its logs and exit code.",
+			Description: "Run a command in the sandbox as a Job and answer with a receipt for its result.",
 			InputSchema: schema(map[string]interface{}{
+				"image":   stringProp("Image to run the command in."),
 				"command": arrayProp("Command to run."),
-				"image":   stringProp("Image to run it in."),
-			}, []string{"command"}),
+				"idempotencyKey": stringProp(
+					"The caller's key for this submission, so a retry is answered with the same smoke test."),
+			}, []string{"command", "idempotencyKey"}),
 		},
 		{
 			Name:        "destroy_sandbox",
+			Class:       ClassSandbox,
 			Tier:        TierSandboxWrite,
 			Description: "Delete this session's sandbox. The session ends with it.",
 			InputSchema: schema(nil, nil),
 		},
 		{
 			Name:        "propose_change",
+			Class:       ClassSubmit,
 			Tier:        TierSubmit,
 			Description: "Hand a validated change to a human. The platform never lands it itself.",
 			InputSchema: schema(map[string]interface{}{
-				"summary": stringProp("What the change does, for the person reviewing it."),
-			}, []string{"summary"}),
+				"summary":   stringProp("What the change does, for the person reviewing it."),
+				"changeSet": stringProp("The change set the evidence was gathered for, as returned by sandbox_apply."),
+				"idempotencyKey": stringProp(
+					"The caller's key for this submission, so a retry is answered with the same request."),
+			}, []string{"summary", "changeSet", "idempotencyKey"}),
 		},
 	}
 }
@@ -197,6 +312,48 @@ func schema(properties map[string]interface{}, required []string) map[string]int
 	return s
 }
 
+// targetProp is the selector a permission asks for: which fully qualified
+// kinds, which labels and annotations, and which explicit objects. It is
+// spelled out rather than left open because a field the platform ignores would
+// be a scope the caller believed was requested.
+func targetProp(description string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "object",
+		"description": description,
+		"properties": map[string]interface{}{
+			"kinds": stringArrayProp("Fully qualified types, for example apps/v1/Deployment."),
+			"matchLabels": map[string]interface{}{
+				"type":        "object",
+				"description": "Label selector narrowing the scope.",
+			},
+			"matchAnnotations": map[string]interface{}{
+				"type":        "object",
+				"description": "Annotation selector narrowing the scope.",
+			},
+			"objects": map[string]interface{}{
+				"type":        "array",
+				"description": "Explicit objects the scope covers.",
+				"items":       targetObjectSchema(),
+			},
+		},
+		"additionalProperties": false,
+	}
+}
+
+func targetObjectSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"namespace":  stringProp("Namespace of the object."),
+			"apiVersion": stringProp("API version of the object."),
+			"kind":       stringProp("Kind of the object."),
+			"name":       stringProp("Name of the object."),
+		},
+		"required":             []string{"namespace", "apiVersion", "kind", "name"},
+		"additionalProperties": false,
+	}
+}
+
 func stringProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "string", "description": description}
 }
@@ -210,6 +367,14 @@ func objectProp(description string) map[string]interface{} {
 }
 
 func arrayProp(description string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "array",
+		"description": description,
+		"items":       map[string]interface{}{"type": "string"},
+	}
+}
+
+func stringArrayProp(description string) map[string]interface{} {
 	return map[string]interface{}{
 		"type":        "array",
 		"description": description,

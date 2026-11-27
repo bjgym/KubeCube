@@ -140,7 +140,10 @@ func webhookViolations(configuration *admissionv1.ValidatingWebhookConfiguration
 		core := false
 		for _, rule := range webhook.Rules {
 			for _, group := range rule.APIGroups {
-				if group == "" {
+				// "*" covers the core group as well, so a wildcard webhook is
+				// treated as intercepting every object rather than as acting on
+				// no core object at all.
+				if group == "" || group == "*" {
 					core = true
 				}
 			}
@@ -155,6 +158,32 @@ func webhookViolations(configuration *admissionv1.ValidatingWebhookConfiguration
 		// conditions: it is the ResourceQuota one, it is limited to the
 		// namespaces the platform owns, and a failure to reach the webhook lets
 		// the write through rather than stopping the cluster.
+		// One webhook must act on every object, and therefore on core ones: the
+		// member-side guard that refuses an agent write outside its sandbox. It
+		// is allowed only because it cannot stop the cluster: a failure to reach
+		// it lets the write through.
+		if isAgentWrite(webhook) {
+			if failurePolicyOf(webhook) != admissionv1.Ignore {
+				violations = append(violations, fmt.Sprintf(
+					"webhook %s guards every object, so it must be Ignore", webhook.Name))
+			}
+			if webhook.TimeoutSeconds == nil || *webhook.TimeoutSeconds > 3 {
+				violations = append(violations, fmt.Sprintf(
+					"webhook %s guards every object, so its timeout must be at most 3 seconds", webhook.Name))
+			}
+			for _, rule := range webhook.Rules {
+				for _, operation := range rule.Operations {
+					switch operation {
+					case admissionv1.Create, admissionv1.Update, admissionv1.Delete:
+					default:
+						violations = append(violations, fmt.Sprintf(
+							"webhook %s guards every object, so it may only see create, update and delete", webhook.Name))
+					}
+				}
+			}
+			continue
+		}
+
 		if !isResourceQuota(webhook) {
 			violations = append(violations, fmt.Sprintf(
 				"webhook %s acts on a core object, and only the ResourceQuota one may", webhook.Name))
@@ -263,6 +292,11 @@ func TestTheBoundaryRuleItself(t *testing.T) {
 			}
 		})
 	}
+}
+
+// isAgentWrite names the one wildcard webhook the platform ships.
+func isAgentWrite(webhook admissionv1.ValidatingWebhook) bool {
+	return webhook.Name == "vagentwrite.kubecube.io"
 }
 
 func isResourceQuota(webhook admissionv1.ValidatingWebhook) bool {

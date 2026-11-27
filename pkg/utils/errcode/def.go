@@ -26,6 +26,22 @@ type ErrorInfo struct {
 	Message string `json:"message"`
 }
 
+// ErrorInfoData is a refusal that also carries the machine-readable half of the
+// answer.
+//
+// A refusal a caller can act on — "this object is outside your scope, and here
+// is a scope that would reach it" — is worth more than a sentence, and a
+// sentence cannot be parsed without guessing at its wording. The error itself
+// stays two fields: every refusal in the tree is written as that value, and
+// widening it would have rewritten all of them for the few that need a hint.
+type ErrorInfoData struct {
+	*ErrorInfo
+
+	// Data is the structured half. Keys are the caller's contract, so they are
+	// added deliberately rather than filled in ad hoc.
+	Data map[string]interface{} `json:"data,omitempty"`
+}
+
 func New(errorInfo *ErrorInfo, params ...interface{}) *ErrorInfo {
 	return &ErrorInfo{
 		Code:    errorInfo.Code,

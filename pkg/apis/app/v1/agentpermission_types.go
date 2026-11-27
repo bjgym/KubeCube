@@ -169,6 +169,7 @@ type AgentPermissionStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
+// +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-agentpermission,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=agentpermissions,verbs=create;update,versions=v1,name=vagentpermission.kubecube.io,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 

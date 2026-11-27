@@ -1,0 +1,324 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package agentpermission keeps the baseline authorization of a group.
+//
+// A session does not carry a copy of its group's membership: it is granted a
+// baseline authorization that names only the group, and the decision is taken
+// against the group's live members. That is why the baseline stores no
+// namespaces and no target: a snapshot would go stale the moment a member lost
+// its label, and it would have to be re-approved to be fixed.
+//
+// The baseline is derived state: it exists while sessions of the group do, and
+// it is Revoked rather than deleted when they are gone, so the record of what
+// was allowed and when it stopped stays readable.
+package agentpermission
+
+import (
+	"context"
+	"reflect"
+	"strings"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+)
+
+const (
+	// BaselinePrefix names the authorization compiled for a group. The group's
+	// name follows it, so one group has exactly one baseline however many
+	// sessions it has had.
+	BaselinePrefix = "baseline-"
+
+	// BaselineLabel marks the object as the controller's own. A person may
+	// create a Manual authorization with any name, including one that looks like
+	// a baseline, and this is what keeps the two apart.
+	BaselineLabel = "kubecube.io/agent-baseline"
+)
+
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentpermissions,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentpermissions/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentpermissions/finalizers,verbs=update
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentsessions,verbs=get;list;watch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=resourcegroups,verbs=get;list;watch
+
+// Reconciler derives one group's baseline authorization from the sessions that
+// need it.
+type Reconciler struct {
+	client.Client
+}
+
+// Reconcile keeps one derived baseline in step with its group and its sessions.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	groupName, derived := groupOfBaseline(req.Name)
+	if !derived {
+		// A hand-written authorization's life belongs to whoever wrote it and to
+		// the lifecycle controller M1.5 adds, not to a group's sessions.
+		return ctrl.Result{}, nil
+	}
+
+	permission := &appv1.AgentPermission{}
+	getErr := r.Get(ctx, req.NamespacedName, permission)
+	switch {
+	case getErr == nil:
+	case apierrors.IsNotFound(getErr):
+		permission = nil
+	default:
+		return ctrl.Result{}, getErr
+	}
+
+	if permission != nil && (!permission.DeletionTimestamp.IsZero() || !isDerived(permission)) {
+		return ctrl.Result{}, nil
+	}
+
+	group := &appv1.ResourceGroup{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: groupName}, group)
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		// The group is gone, so its baseline can allow nothing. It is Revoked
+		// rather than deleted so that the record of the grant survives it.
+		if permission == nil {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, r.writePhase(ctx, client.ObjectKeyFromObject(permission), appv1.PermissionPhaseRevoked, appv1.PermissionResolved{})
+	}
+
+	active, err := r.activeSessions(ctx, group)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if permission == nil {
+		// A group with no session does not need a baseline; one arrives with the
+		// first session, which is what enqueues this reconcile.
+		if active == 0 {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, r.createBaseline(ctx, group)
+	}
+
+	if !sameGroup(permission, group) {
+		// The group's name was reused by a new object after a delete. The
+		// baseline is derived state, so it follows the UID rather than keeping an
+		// old grant alive under a new group.
+		if err := r.adopt(ctx, permission, group); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	phase := appv1.PermissionPhaseRevoked
+	if active > 0 {
+		phase = appv1.PermissionPhaseActive
+	}
+	return ctrl.Result{}, r.writePhase(ctx, client.ObjectKeyFromObject(permission), phase, resolvedOf(group))
+}
+
+// createBaseline writes the group-scoped authorization a new session needs.
+func (r *Reconciler) createBaseline(ctx context.Context, group *appv1.ResourceGroup) error {
+	baseline := &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      BaselineName(group.Name),
+			Namespace: group.Namespace,
+			Labels:    map[string]string{BaselineLabel: "true"},
+		},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster:  group.Spec.Cluster,
+			GroupRef: groupRefOf(group),
+			Effect:   appv1.PermissionEffectAllow,
+			Source:   appv1.PermissionSourceBaseline,
+		},
+	}
+
+	if err := r.Create(ctx, baseline); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+		return err
+	}
+	clog.Info("agentpermission: created the baseline of group %s/%s", group.Namespace, group.Name)
+
+	return r.writePhase(ctx, client.ObjectKeyFromObject(baseline), appv1.PermissionPhaseActive, resolvedOf(group))
+}
+
+// adopt points a baseline at the group object that now carries its name.
+func (r *Reconciler) adopt(ctx context.Context, permission *appv1.AgentPermission, group *appv1.ResourceGroup) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &appv1.AgentPermission{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(permission), latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if isDerived(latest) && sameGroup(latest, group) {
+			return nil
+		}
+		latest.Spec.Cluster = group.Spec.Cluster
+		latest.Spec.GroupRef = groupRefOf(group)
+		latest.Spec.Effect = appv1.PermissionEffectAllow
+		latest.Spec.Source = appv1.PermissionSourceBaseline
+		return r.Update(ctx, latest)
+	})
+}
+
+func (r *Reconciler) writePhase(ctx context.Context, key types.NamespacedName, phase appv1.PermissionPhase, resolved appv1.PermissionResolved) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		permission := &appv1.AgentPermission{}
+		if err := r.Get(ctx, key, permission); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+
+		status := permission.Status
+		status.Phase = phase
+		status.Resolved = resolved
+		status.ObservedGeneration = permission.Generation
+		if reflect.DeepEqual(permission.Status, status) {
+			return nil
+		}
+		permission.Status = status
+		return r.Status().Update(ctx, permission)
+	})
+}
+
+// activeSessions counts the sessions that still need the group's baseline.
+func (r *Reconciler) activeSessions(ctx context.Context, group *appv1.ResourceGroup) (int, error) {
+	sessions := &appv1.AgentSessionList{}
+	if err := r.List(ctx, sessions, client.InNamespace(group.Namespace)); err != nil {
+		return 0, err
+	}
+
+	count := 0
+	for i := range sessions.Items {
+		session := &sessions.Items[i]
+		if !session.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if !refersToGroup(session, group) {
+			continue
+		}
+		switch session.Status.Phase {
+		case appv1.SessionPhasePending, appv1.SessionPhaseReady, "":
+			// A session that is still being admitted needs the baseline just as a
+			// Ready one does: its owner may be about to read through it.
+			count++
+		}
+	}
+	return count, nil
+}
+
+func refersToGroup(session *appv1.AgentSession, group *appv1.ResourceGroup) bool {
+	ref := session.Spec.GroupRef
+	if ref.Name != group.Name {
+		return false
+	}
+	if ref.UID != "" && group.UID != "" && ref.UID != string(group.UID) {
+		return false
+	}
+	return true
+}
+
+// isDerived reports whether this authorization is the controller's own.
+func isDerived(permission *appv1.AgentPermission) bool {
+	return permission.Labels[BaselineLabel] == "true" || permission.Spec.Source == appv1.PermissionSourceBaseline
+}
+
+func sameGroup(permission *appv1.AgentPermission, group *appv1.ResourceGroup) bool {
+	ref := permission.Spec.GroupRef
+	if ref == nil {
+		return false
+	}
+	return ref.Name == group.Name &&
+		ref.UID == string(group.UID) &&
+		ref.Namespace == group.Namespace &&
+		permission.Spec.Cluster == group.Spec.Cluster
+}
+
+func groupRefOf(group *appv1.ResourceGroup) *appv1.GroupRef {
+	return &appv1.GroupRef{
+		Name:      group.Name,
+		UID:       string(group.UID),
+		Cluster:   group.Spec.Cluster,
+		Namespace: group.Namespace,
+	}
+}
+
+// resolvedOf is the display count of what the baseline reaches. It is not the
+// decision: the decision is taken against the group's live members.
+func resolvedOf(group *appv1.ResourceGroup) appv1.PermissionResolved {
+	return appv1.PermissionResolved{
+		Objects:    group.Status.Members.Declared + group.Status.Members.Derived,
+		Namespaces: 1,
+	}
+}
+
+// BaselineName is the one name a group's derived authorization carries.
+func BaselineName(groupName string) string {
+	return BaselinePrefix + groupName
+}
+
+// groupOfBaseline reads the group name back out of a derived authorization's
+// name.
+func groupOfBaseline(permissionName string) (string, bool) {
+	if !strings.HasPrefix(permissionName, BaselinePrefix) {
+		return "", false
+	}
+	groupName := strings.TrimPrefix(permissionName, BaselinePrefix)
+	return groupName, groupName != ""
+}
+
+// sessionToBaseline maps a session to the baseline its group needs.
+func (r *Reconciler) sessionToBaseline(_ context.Context, obj client.Object) []reconcile.Request {
+	session, ok := obj.(*appv1.AgentSession)
+	if !ok || session.Spec.GroupRef.Name == "" || session.Namespace == "" {
+		return nil
+	}
+	return []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Namespace: session.Namespace, Name: BaselineName(session.Spec.GroupRef.Name)},
+	}}
+}
+
+// groupToBaseline maps a group to its baseline, so a member count change is
+// reflected in the preview the console shows.
+func (r *Reconciler) groupToBaseline(_ context.Context, obj client.Object) []reconcile.Request {
+	group, ok := obj.(*appv1.ResourceGroup)
+	if !ok || group.Name == "" || group.Namespace == "" {
+		return nil
+	}
+	return []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Namespace: group.Namespace, Name: BaselineName(group.Name)},
+	}}
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
+	r := &Reconciler{Client: mgr.GetClient()}
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&appv1.AgentPermission{}).
+		// the first session of a group is what asks for its baseline
+		Watches(&appv1.AgentSession{}, handler.EnqueueRequestsFromMapFunc(r.sessionToBaseline)).
+		// a member count change is what the resolved preview shows
+		Watches(&appv1.ResourceGroup{}, handler.EnqueueRequestsFromMapFunc(r.groupToBaseline)).
+		Complete(r)
+}

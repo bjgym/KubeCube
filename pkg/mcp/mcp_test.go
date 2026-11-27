@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -63,12 +64,35 @@ func decode(t *testing.T, reply []byte) map[string]interface{} {
 	return out
 }
 
+// TestCatalogueIsWellFormed checks the table §4.4 fixes: nineteen tools, each
+// with a description, a class, a tier and a closed input schema. A tool whose
+// class and tier disagree with the design would be gated by the wrong rule, so
+// both are asserted rather than only the count.
 func TestCatalogueIsWellFormed(t *testing.T) {
-	want := []string{
-		"list_group_resources", "get_resource", "get_events", "get_logs", "describe_group",
-		"list_chart_versions", "render_member", "validate_change",
-		"sandbox_apply", "sandbox_rollback", "run_smoke_test", "destroy_sandbox",
-		"propose_change",
+	want := []struct {
+		name  string
+		class Class
+		tier  Tier
+	}{
+		{"list_group_resources", ClassSession, TierRead},
+		{"list_permissions", ClassSession, TierRead},
+		{"describe_group", ClassSession, TierRead},
+		{"request_permission", ClassSession, TierSubmit},
+		{"get_request", ClassSession, TierRead},
+		{"list_requests", ClassSession, TierRead},
+		{"await_request", ClassSession, TierRead},
+		{"cancel_request", ClassSession, TierSubmit},
+		{"get_resource", ClassResource, TierRead},
+		{"get_events", ClassResource, TierRead},
+		{"get_logs", ClassResource, TierRead},
+		{"render_member", ClassResource, TierPropose},
+		{"validate_change", ClassResource, TierPropose},
+		{"list_chart_versions", ClassResource, TierPropose},
+		{"sandbox_apply", ClassSandbox, TierSandboxWrite},
+		{"sandbox_rollback", ClassSandbox, TierSandboxWrite},
+		{"run_smoke_test", ClassSandbox, TierSandboxWrite},
+		{"destroy_sandbox", ClassSandbox, TierSandboxWrite},
+		{"propose_change", ClassSubmit, TierSubmit},
 	}
 
 	tools := Catalogue()
@@ -77,16 +101,28 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 	}
 
 	tiers := map[Tier]bool{TierRead: true, TierPropose: true, TierSandboxWrite: true, TierSubmit: true}
+	classes := map[Class]bool{ClassSession: true, ClassResource: true, ClassSandbox: true, ClassSubmit: true}
 
 	for i, tool := range tools {
-		if tool.Name != want[i] {
-			t.Errorf("tool %d = %s, want %s", i, tool.Name, want[i])
+		expected := want[i]
+		if tool.Name != expected.name {
+			t.Errorf("tool %d = %s, want %s", i, tool.Name, expected.name)
+			continue
+		}
+		if tool.Class != expected.class {
+			t.Errorf("%s has class %q, want %q", tool.Name, tool.Class, expected.class)
+		}
+		if tool.Tier != expected.tier {
+			t.Errorf("%s has tier %q, want %q", tool.Name, tool.Tier, expected.tier)
 		}
 		if tool.Description == "" {
 			t.Errorf("%s has no description", tool.Name)
 		}
 		if !tiers[tool.Tier] {
 			t.Errorf("%s has the unknown tier %q", tool.Name, tool.Tier)
+		}
+		if !classes[tool.Class] {
+			t.Errorf("%s has the unknown class %q", tool.Name, tool.Class)
 		}
 		if tool.InputSchema["type"] != "object" {
 			t.Errorf("%s does not take an object", tool.Name)
@@ -95,6 +131,123 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 			t.Errorf("%s accepts arguments it would ignore", tool.Name)
 		}
 	}
+}
+
+// The class counts are the design's own arithmetic: S 8 + R 6 + W 4 + T 1 = 19.
+// They are asserted separately because a wrong class can still leave nineteen
+// tools, and a class misfiled under the wrong rule is exactly the bug the table
+// exists to prevent.
+func TestCatalogueClassCounts(t *testing.T) {
+	counts := map[Class]int{}
+	for _, tool := range Catalogue() {
+		counts[tool.Class]++
+	}
+
+	want := map[Class]int{ClassSession: 8, ClassResource: 6, ClassSandbox: 4, ClassSubmit: 1}
+	for class, count := range want {
+		if counts[class] != count {
+			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
+		}
+	}
+
+	total := 0
+	for _, count := range counts {
+		total += count
+	}
+	if total != 19 {
+		t.Errorf("the catalogue has %d tools, want 19", total)
+	}
+}
+
+// The schemas are part of the contract: an argument the platform reads but the
+// schema does not carry is an argument a client is told it may not send, and a
+// required argument left optional is a call the platform answers 400 to.
+func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
+	tests := []struct {
+		tool     string
+		required []string
+		optional []string
+	}{
+		{tool: "list_group_resources"},
+		{tool: "list_permissions"},
+		{tool: "describe_group"},
+		{tool: "request_permission", required: []string{"reason", "idempotencyKey"},
+			optional: []string{"namespaces", "target", "tools", "ttl"}},
+		{tool: "get_request", required: []string{"id"}},
+		{tool: "list_requests", optional: []string{"phase", "kind"}},
+		{tool: "await_request", required: []string{"id"}, optional: []string{"timeoutSeconds"}},
+		{tool: "cancel_request", required: []string{"id"}},
+		{tool: "get_resource", required: []string{"namespace", "apiVersion", "kind", "name"}},
+		{tool: "get_events", required: []string{"namespace", "apiVersion", "kind", "name"}},
+		{tool: "get_logs", required: []string{"namespace", "apiVersion", "pod"},
+			optional: []string{"container", "tailLines"}},
+		{tool: "render_member", required: []string{"member"}, optional: []string{"values"}},
+		{tool: "validate_change", required: []string{"manifests"}},
+		{tool: "list_chart_versions", required: []string{"chart"}},
+		{tool: "sandbox_apply", required: []string{"manifests"}},
+		{tool: "sandbox_rollback", required: []string{"changeSet"}},
+		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},
+		{tool: "destroy_sandbox"},
+		{tool: "propose_change", required: []string{"summary", "changeSet", "idempotencyKey"}},
+	}
+
+	if len(tests) != len(Catalogue()) {
+		t.Fatalf("the table covers %d tools, the catalogue has %d", len(tests), len(Catalogue()))
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.tool, func(t *testing.T) {
+			tool, ok := Lookup(tt.tool)
+			if !ok {
+				t.Fatalf("no such tool: %s", tt.tool)
+			}
+
+			properties, ok := tool.InputSchema["properties"].(map[string]interface{})
+			if !ok {
+				t.Fatalf("%s has no properties", tt.tool)
+			}
+
+			required := requiredOf(t, tool)
+			for _, name := range tt.required {
+				if !required[name] {
+					t.Errorf("%s does not require %q", tt.tool, name)
+				}
+				if _, ok := properties[name]; !ok {
+					t.Errorf("%s does not schematise %q", tt.tool, name)
+				}
+			}
+			for _, name := range tt.optional {
+				if required[name] {
+					t.Errorf("%s requires %q, which the contract leaves optional", tt.tool, name)
+				}
+				if _, ok := properties[name]; !ok {
+					t.Errorf("%s does not schematise %q", tt.tool, name)
+				}
+			}
+			if len(properties) != len(tt.required)+len(tt.optional) {
+				t.Errorf("%s schematises %d arguments, the contract names %d",
+					tt.tool, len(properties), len(tt.required)+len(tt.optional))
+			}
+		})
+	}
+}
+
+func requiredOf(t *testing.T, tool Tool) map[string]bool {
+	t.Helper()
+
+	required := map[string]bool{}
+	raw, ok := tool.InputSchema["required"]
+	if !ok {
+		return required
+	}
+	list, ok := raw.([]string)
+	if !ok {
+		t.Fatalf("%s has a required list of type %T", tool.Name, raw)
+	}
+	for _, name := range list {
+		required[name] = true
+	}
+	return required
 }
 
 func TestLookup(t *testing.T) {
@@ -149,13 +302,28 @@ func TestAuthorize(t *testing.T) {
 			refused: true,
 		},
 		{
-			name: "a readonly session may not submit",
+			name: "a readonly session may submit a change",
 			session: Session{
 				UID: "sess-1", Mode: ModeReadOnly,
 				Tools: []string{"propose_change"}, ExpiresAt: time.Now().Add(time.Hour),
 			},
-			tool:    "propose_change",
-			refused: true,
+			tool: "propose_change",
+		},
+		{
+			name: "a readonly session may ask for scope",
+			session: Session{
+				UID: "sess-1", Mode: ModeReadOnly,
+				Tools: []string{"request_permission"}, ExpiresAt: time.Now().Add(time.Hour),
+			},
+			tool: "request_permission",
+		},
+		{
+			name: "a readonly session may withdraw a request",
+			session: Session{
+				UID: "sess-1", Mode: ModeReadOnly,
+				Tools: []string{"cancel_request"}, ExpiresAt: time.Now().Add(time.Hour),
+			},
+			tool: "cancel_request",
 		},
 		{
 			name:    "a session that was never established",
@@ -422,6 +590,231 @@ func TestServeHTTPResolvesTheSessionPerRequest(t *testing.T) {
 	}
 	if !handler.called {
 		t.Error("the handler was not called with a session")
+	}
+}
+
+// sessionWithTools builds a session granted exactly the tools a test calls.
+func sessionWithTools(tools ...string) Session {
+	return Session{
+		UID:       "sess-7f3a",
+		Owner:     "alice",
+		Mode:      ModeSandbox,
+		Tools:     tools,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+}
+
+// errorPayload decodes the JSON a failed call carries: §4.4 makes the text a
+// document with a code, a message and optional data, so a test can assert the
+// code the model would branch on rather than match a sentence.
+func errorPayload(t *testing.T, result map[string]interface{}) map[string]interface{} {
+	t.Helper()
+
+	text := toolText(t, result)
+	var payload map[string]interface{}
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		t.Fatalf("the error text %q is not JSON: %v", text, err)
+	}
+	return payload
+}
+
+func serve(t *testing.T, s *Server, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	s.ServeHTTP(recorder, request)
+	return recorder
+}
+
+// A platform refusal is a tool result, not a transport error: the call was
+// understood and answered, and §4.4 makes the answer HTTP 200 with isError. A
+// 403 on the outer status would tell an MCP client the protocol failed rather
+// than that one object is out of scope.
+func TestPlatformRefusalIsAnIsErrorNotATransportError(t *testing.T) {
+	handler := &fakeHandler{err: &PlatformRefusal{
+		Status: http.StatusForbidden,
+		Reason: "the object is not a member of this group",
+		Data: map[string]interface{}{
+			"hint": map[string]interface{}{"request_permission": true},
+		},
+	}}
+	s := &Server{Session: readySession(), Handler: handler}
+
+	recorder := serve(t, s, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"describe_group"}}`)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+
+	reply := decode(t, recorder.Body.Bytes())
+	result, _ := reply["result"].(map[string]interface{})
+	if result["isError"] != true {
+		t.Fatalf("result = %v, want isError", result)
+	}
+
+	payload := errorPayload(t, result)
+	if payload["code"] != float64(http.StatusForbidden) {
+		t.Errorf("code = %v, want 403", payload["code"])
+	}
+	data, _ := payload["data"].(map[string]interface{})
+	hint, _ := data["hint"].(map[string]interface{})
+	if hint["request_permission"] != true {
+		t.Errorf("data = %v, want the platform's hint passed through", payload["data"])
+	}
+}
+
+// A missing argument is the caller's mistake and §4.4 answers it 400; it must
+// not be reported as a refusal, which would suggest asking for permissions
+// would help.
+func TestMissingArgumentIsCode400(t *testing.T) {
+	handler := Platform{BaseURL: "http://platform.invalid", Routes: RoutesFor()}
+	s := &Server{Session: sessionWithTools("get_resource"), Handler: handler}
+
+	recorder := serve(t, s, "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_resource","arguments":{"namespace":"demo","kind":"Deployment","name":"web"}}}`)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+
+	reply := decode(t, recorder.Body.Bytes())
+	result, _ := reply["result"].(map[string]interface{})
+	if result["isError"] != true {
+		t.Fatalf("result = %v, want isError", result)
+	}
+	if code := errorPayload(t, result)["code"]; code != float64(http.StatusBadRequest) {
+		t.Errorf("code = %v, want 400", code)
+	}
+}
+
+// A platform 401 is the transport's 401 (D2): the token the client holds will
+// not start working, so no tool result can help. initialize and tools/list only
+// verify locally, so they must still answer 200 for the same token.
+func TestPlatformAuthIsTransport401(t *testing.T) {
+	s := &Server{
+		SessionFrom: func(string) (Session, error) { return readySession(), nil },
+		Handler:     &fakeHandler{err: &PlatformAuthError{Reason: "the token is no longer the session's current one"}},
+	}
+
+	call := serve(t, s, "revoked", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"describe_group"}}`)
+	if call.Code != http.StatusUnauthorized {
+		t.Errorf("tools/call status = %d, want 401", call.Code)
+	}
+	if ct := call.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("401 content type = %q, want application/json", ct)
+	}
+	decode(t, call.Body.Bytes())
+
+	for _, method := range []string{"initialize", "tools/list"} {
+		recorder := serve(t, s, "revoked", `{"jsonrpc":"2.0","id":2,"method":"`+method+`"}`)
+		if recorder.Code != http.StatusOK {
+			t.Errorf("%s status = %d, want 200: local verification does not touch the platform", method, recorder.Code)
+		}
+	}
+}
+
+// A session calling faster than its bucket allows is answered with isError code
+// 429 rather than a transport error: the call is valid and will succeed later.
+func TestRateLimitedCallIsCode429(t *testing.T) {
+	handler := &fakeHandler{result: map[string]interface{}{"ok": true}}
+	s := &Server{
+		Session: sessionWithTools("describe_group"),
+		Handler: handler,
+		Limiter: NewRateLimiter(1, 1),
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"describe_group"}}`
+
+	first := serve(t, s, "", body)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status = %d, want 200", first.Code)
+	}
+	firstReply := decode(t, first.Body.Bytes())
+	if result := firstReply["result"].(map[string]interface{}); result["isError"] != false {
+		t.Fatalf("first result = %v, want a successful call", result)
+	}
+
+	second := serve(t, s, "", body)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second status = %d, want 200", second.Code)
+	}
+	secondReply := decode(t, second.Body.Bytes())
+	result := secondReply["result"].(map[string]interface{})
+	if result["isError"] != true {
+		t.Fatalf("second result = %v, want isError", result)
+	}
+	payload := errorPayload(t, result)
+	if payload["code"] != float64(http.StatusTooManyRequests) {
+		t.Errorf("code = %v, want 429", payload["code"])
+	}
+	data, _ := payload["data"].(map[string]interface{})
+	if data["retryAfterSeconds"] == nil {
+		t.Errorf("data = %v, want a retry delay", payload["data"])
+	}
+}
+
+// blockingHandler holds one call open until the test releases it, which is what
+// a bounded wait looks like from the server's side.
+type blockingHandler struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingHandler) Call(context.Context, Session, Tool, json.RawMessage) (any, error) {
+	h.once.Do(func() { close(h.started) })
+	<-h.release
+	return map[string]interface{}{"phase": "Pending"}, nil
+}
+
+// A session may have one bounded wait in flight. A second is answered 429
+// immediately rather than queued: waiting is what the caller does when it has
+// nothing else to do, and queuing would hold a second connection to learn the
+// same answer.
+func TestSecondConcurrentAwaitIsCode429(t *testing.T) {
+	handler := &blockingHandler{started: make(chan struct{}), release: make(chan struct{})}
+	s := &Server{
+		Session: sessionWithTools("await_request"),
+		Handler: handler,
+		Limiter: NewRateLimiter(100, 100),
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"await_request","arguments":{"id":"pr-1"}}}`
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { firstDone <- serve(t, s, "", body) }()
+
+	<-handler.started
+
+	second := serve(t, s, "", body)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second status = %d, want 200", second.Code)
+	}
+	secondReply := decode(t, second.Body.Bytes())
+	result := secondReply["result"].(map[string]interface{})
+	if result["isError"] != true {
+		t.Fatalf("second result = %v, want isError", result)
+	}
+	if code := errorPayload(t, result)["code"]; code != float64(http.StatusTooManyRequests) {
+		t.Errorf("code = %v, want 429", code)
+	}
+
+	close(handler.release)
+
+	first := <-firstDone
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status = %d, want 200", first.Code)
+	}
+	firstReply := decode(t, first.Body.Bytes())
+	if result := firstReply["result"].(map[string]interface{}); result["isError"] != false {
+		t.Fatalf("first result = %v, want the wait to finish", result)
+	}
+
+	// The slot is released, so the session can wait again.
+	again := &Server{Session: sessionWithTools("await_request"), Handler: &fakeHandler{result: map[string]interface{}{"phase": "Approved"}}, Limiter: s.Limiter}
+	recorder := serve(t, again, "", body)
+	reply := decode(t, recorder.Body.Bytes())
+	if result := reply["result"].(map[string]interface{}); result["isError"] != false {
+		t.Fatalf("third wait = %v, want the slot released", result)
 	}
 }
 

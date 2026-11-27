@@ -38,6 +38,7 @@ package agentapi
 import (
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -58,6 +59,10 @@ func GroupDescription() string { return Group() + "/description" }
 func RenderMember() string { return Group() + "/render" }
 
 // Resource is one object inside the group's namespace.
+//
+// Deprecated: it addresses an object without the namespace it lives in, which a
+// scope expression cannot express. Object is its replacement and the surface
+// uses it; this stays only until the last caller is gone.
 func Resource(kind, name string) (string, error) {
 	segment, err := objectSegment(kind, name)
 	if err != nil {
@@ -67,6 +72,8 @@ func Resource(kind, name string) (string, error) {
 }
 
 // ResourceEvents is the events recorded about one object.
+//
+// Deprecated: see Resource.
 func ResourceEvents(kind, name string) (string, error) {
 	path, err := Resource(kind, name)
 	if err != nil {
@@ -76,12 +83,65 @@ func ResourceEvents(kind, name string) (string, error) {
 }
 
 // ResourceLogs is the log of one object.
+//
+// Deprecated: see Resource.
 func ResourceLogs(kind, name string) (string, error) {
 	path, err := Resource(kind, name)
 	if err != nil {
 		return "", err
 	}
 	return path + "/logs", nil
+}
+
+// Object addresses one namespaced object.
+//
+// The namespace is part of the path because an authorization is expressed in
+// namespaces: a route that took the object's name alone would have to guess
+// which namespace was meant, and guessing is how one reaches another project.
+func Object(namespace, kind, name string) (string, error) {
+	segment, err := objectSegment(namespace, kind, name)
+	if err != nil {
+		return "", err
+	}
+	return Prefix + "/resources/" + segment, nil
+}
+
+// ObjectEvents is the events recorded about one namespaced object.
+func ObjectEvents(namespace, kind, name string) (string, error) {
+	path, err := Object(namespace, kind, name)
+	if err != nil {
+		return "", err
+	}
+	return path + "/events", nil
+}
+
+// PodLogs is the log of one pod. A pod's logs are addressed by the pod alone
+// because the tail is about one container in one pod, and the pod already says
+// which workload it belongs to.
+func PodLogs(namespace, pod string) (string, error) {
+	severed, err := escape("namespace", namespace)
+	if err != nil {
+		return "", err
+	}
+	segment, err := escape("pod name", pod)
+	if err != nil {
+		return "", err
+	}
+	return Prefix + "/resources/" + severed + "/pods/" + segment + "/logs", nil
+}
+
+// WithAPIVersion adds the version a type needs to a resource path.
+//
+// A kind alone does not identify a type: two API groups can carry the same kind,
+// so the object routes require the version and the caller states it. An empty
+// version is refused rather than defaulted, because a default would be the
+// platform choosing a type on the caller's behalf.
+func WithAPIVersion(path, apiVersion string) (string, error) {
+	version, err := escape("api version", apiVersion)
+	if err != nil {
+		return "", err
+	}
+	return path + "?apiVersion=" + version, nil
 }
 
 // ValidateChange is where a change is checked without being applied: the
@@ -211,16 +271,18 @@ type ChangeSetAnswer struct {
 	Digest string `json:"digest"`
 }
 
-func objectSegment(kind, name string) (string, error) {
-	escapedKind, err := escape("kind", kind)
-	if err != nil {
-		return "", err
+// objectSegment builds the path segments of one object: a kind and a name, or a
+// namespace, a kind and a name.
+func objectSegment(parts ...string) (string, error) {
+	escaped := make([]string, 0, len(parts))
+	for _, part := range parts {
+		value, err := escape("path segment", part)
+		if err != nil {
+			return "", err
+		}
+		escaped = append(escaped, value)
 	}
-	escapedName, err := escape("object name", name)
-	if err != nil {
-		return "", err
-	}
-	return escapedKind + "/" + escapedName, nil
+	return strings.Join(escaped, "/"), nil
 }
 
 // escape refuses an empty segment rather than building a path without it: a

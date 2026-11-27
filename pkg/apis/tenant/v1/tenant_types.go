@@ -37,6 +37,7 @@ type TenantSpec struct {
 type TenantStatus struct {
 }
 
+// +kubebuilder:webhook:path=/validate-tenant-kubecube-io-v1-tenant,groups=tenant.kubecube.io,resources=tenants,verbs=create;update;delete,name=vtenant.kb.io,mutating=false,failurePolicy=fail,versions=v1,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 
 // Tenant is the Schema for the tenants API

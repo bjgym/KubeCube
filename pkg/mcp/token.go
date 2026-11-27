@@ -37,6 +37,13 @@ type SessionClaims struct {
 	// SessionUID is the AgentSession the token was issued for.
 	SessionUID string `json:"sessionUID"`
 
+	// SessionNamespace and SessionName are how the platform finds the session
+	// object. They are carried rather than derived from the UID because a
+	// lookup by name is what the cache offers, and the UID is then compared with
+	// what the object holds.
+	SessionNamespace string `json:"sessionNamespace"`
+	SessionName      string `json:"sessionName"`
+
 	// GroupUID is the group the session is scoped to.
 	GroupUID string `json:"groupUID"`
 
@@ -118,10 +125,15 @@ func (v Verifier) Verify(token string) (Session, error) {
 		return Session{}, fmt.Errorf("the token has no id, so it could never be revoked")
 	case claims.Mode != ModeReadOnly && claims.Mode != ModeSandbox:
 		return Session{}, fmt.Errorf("the token carries the unknown mode %q", claims.Mode)
+	case claims.SessionNamespace == "" || claims.SessionName == "":
+		return Session{}, fmt.Errorf("the token does not say which session object it was issued for")
 	}
 
 	return Session{
 		UID:                 claims.SessionUID,
+		Owner:               claims.Subject,
+		SessionNamespace:    claims.SessionNamespace,
+		SessionName:         claims.SessionName,
 		TokenJTI:            claims.Id,
 		GroupUID:            claims.GroupUID,
 		SandboxNamespaceUID: claims.SandboxNamespaceUID,

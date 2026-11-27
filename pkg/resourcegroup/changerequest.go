@@ -33,6 +33,12 @@ const (
 	// EventReject is a person declining it.
 	EventReject ChangeEvent = "reject"
 
+	// EventCancel is a person withdrawing a change before anyone accepted it.
+	// It exists only for a pending request: once somebody took responsibility for
+	// the change, withdrawing it is another change request rather than a rewrite
+	// of this record.
+	EventCancel ChangeEvent = "cancel"
+
 	// EventApply is a person having landed it through an existing channel — a
 	// Helm upgrade, a pipeline, the console's YAML editing, an operator. The
 	// platform does not apply anything itself, and there is no event for it
@@ -53,6 +59,8 @@ func NextPhase(phase appv1.ChangeRequestPhase, event ChangeEvent) (appv1.ChangeR
 		switch event {
 		case EventAccept:
 			return appv1.ChangeRequestPhaseAccepted, nil
+		case EventCancel:
+			return appv1.ChangeRequestPhaseCancelled, nil
 		case EventReject:
 			return appv1.ChangeRequestPhaseRejected, nil
 		case EventApply:
@@ -78,6 +86,9 @@ func NextPhase(phase appv1.ChangeRequestPhase, event ChangeEvent) (appv1.ChangeR
 
 	case appv1.ChangeRequestPhaseRejected:
 		return "", fmt.Errorf("the change was rejected, and a rejected change is not reopened")
+
+	case appv1.ChangeRequestPhaseCancelled:
+		return "", fmt.Errorf("the change was withdrawn, and a withdrawn change is not reopened")
 
 	default:
 		return "", fmt.Errorf("the phase %q is not one this rule knows", phase)

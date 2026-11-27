@@ -22,9 +22,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentpermission"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentsession"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/binding"
 	cluster "github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/cluster"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/quota"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/tenancy"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
 	"github.com/kubecube-io/kubecube/pkg/utils/ctrlopts"
@@ -40,6 +43,12 @@ func init() {
 	setupFns["rolebinding"] = binding.SetupRoleBindingReconcilerWithManager
 	// cascades a tenant's deletion to the projects it owns
 	setupFns["tenancy"] = tenancy.SetupWithManager
+	// observes what each resource group holds and reports members that left it
+	setupFns["resourcegroup"] = resourcegroup.SetupWithManager
+	// advances an agent session to Ready, and retires a token with the session
+	setupFns["agentsession"] = agentsession.SetupWithManager
+	// derives the baseline authorization a group's sessions decide against
+	setupFns["agentpermission"] = agentpermission.SetupWithManager
 }
 
 // SetupWithManager set up controllers into manager

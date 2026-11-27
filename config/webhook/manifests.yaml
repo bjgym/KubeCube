@@ -6,47 +6,145 @@ metadata:
   creationTimestamp: null
   name: validating-webhook-configuration
 webhooks:
-  - admissionReviewVersions:
-      - v1
-      - v1beta1
-    clientConfig:
-      service:
-        name: webhook-service
-        namespace: system
-        path: /validate-tenant-kubecube-io-v1-project
-    failurePolicy: Fail
-    name: vproject.kb.io
-    rules:
-      - apiGroups:
-          - tenant.kubecube.io
-        apiVersions:
-          - v1
-        operations:
-          - CREATE
-          - UPDATE
-          - DELETE
-        resources:
-          - projects
-    sideEffects: None
-  - admissionReviewVersions:
-      - v1
-      - v1beta1
-    clientConfig:
-      service:
-        name: webhook-service
-        namespace: system
-        path: /validate-tenant-kubecube-io-v1-tenant
-    failurePolicy: Fail
-    name: vtenant.kb.io
-    rules:
-      - apiGroups:
-          - tenant.kubecube.io
-        apiVersions:
-          - v1
-        operations:
-          - CREATE
-          - UPDATE
-          - DELETE
-        resources:
-          - tenants
-    sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-app-kubecube-io-v1-agentpermission
+  failurePolicy: Fail
+  name: vagentpermission.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - agentpermissions
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-app-kubecube-io-v1-agentsession
+  failurePolicy: Fail
+  name: vagentsession.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - agentsessions
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-app-kubecube-io-v1-changerequest
+  failurePolicy: Fail
+  name: vchangerequest.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - changerequests
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-app-kubecube-io-v1-permissionrequest
+  failurePolicy: Fail
+  name: vpermissionrequest.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - permissionrequests
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-app-kubecube-io-v1-resourcegroup
+  failurePolicy: Fail
+  name: vresourcegroup.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - resourcegroups
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-tenant-kubecube-io-v1-project
+  failurePolicy: Fail
+  name: vproject.kb.io
+  rules:
+  - apiGroups:
+    - tenant.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    - DELETE
+    resources:
+    - projects
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-tenant-kubecube-io-v1-tenant
+  failurePolicy: Fail
+  name: vtenant.kb.io
+  rules:
+  - apiGroups:
+    - tenant.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    - DELETE
+    resources:
+    - tenants
+  sideEffects: None

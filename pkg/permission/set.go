@@ -1,0 +1,182 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package permission
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+// Membership answers whether one object is a member of a group.
+//
+// A baseline authorization is not a stored list of objects: it names the group,
+// and the group's membership is read when the question is asked. Storing the
+// members instead would make the authorization a snapshot that goes stale the
+// moment a member loses its label.
+type Membership interface {
+	Contains(ctx context.Context, groupUID string, target Target) bool
+}
+
+// Grant is one authorization, assembled for a decision.
+type Grant struct {
+	// Name is the object the grant came from, so a refusal can name it.
+	Name string
+
+	// Effect is Allow or Deny.
+	Effect appv1.PermissionEffect
+
+	// Scope is which objects it reaches. A baseline carries no scope: it
+	// delegates to Membership instead.
+	Scope Scope
+
+	// Tools are the group-reading tools it allows. A baseline carries all of
+	// them; a manual authorization carries the subset a person chose.
+	Tools []appv1.ToolName
+
+	// ExpiresAt is when it stops applying. A zero value means no expiry.
+	ExpiresAt time.Time
+
+	// Baseline marks the authorization a session gets from its group. It is
+	// evaluated against live membership rather than against Scope.
+	Baseline bool
+
+	// GroupUID is the group a baseline belongs to.
+	GroupUID string
+}
+
+// grants reports whether this grant covers one tool.
+func (g Grant) grants(tool appv1.ToolName) bool {
+	if g.Baseline {
+		return IsAuthorizable(tool)
+	}
+	for _, name := range g.Tools {
+		if name == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// expired reports whether the grant has run out at one instant.
+func (g Grant) expired(now time.Time) bool {
+	return !g.ExpiresAt.IsZero() && now.After(g.ExpiresAt)
+}
+
+// Set is the authorization state of one request.
+type Set struct {
+	// Grants are the authorizations in force.
+	Grants []Grant
+
+	// Members answers membership for baselines. A nil one refuses every
+	// baseline: a baseline whose membership cannot be read is not a baseline
+	// that allows everything.
+	Members Membership
+}
+
+// Decide answers whether one resource tool may act on one target.
+//
+// The order is the one the design fixes: a deny that matches is a refusal
+// wherever it sits, then any allow that matches grants the call, and a baseline
+// is consulted last because it is the widest and least specific authorization a
+// session has.
+func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Decision {
+	if class := ClassOf(tool); class != ClassResource {
+		return Decision{
+			Reason: fmt.Sprintf("%s is decided by the session rather than by an authorization, so no grant applies to it", tool),
+		}
+	}
+	if target.Secret {
+		return Decision{Reason: "a Secret's content is never readable by an agent, in a sandbox or out of one"}
+	}
+
+	now := time.Now()
+
+	for _, grant := range s.Grants {
+		if grant.Effect != appv1.PermissionEffectDeny || !grant.grants(tool) || grant.expired(now) {
+			continue
+		}
+		if grant.Baseline {
+			// A baseline is assembled from the group's own members and is always
+			// an Allow; a Deny that claims to be one is refused rather than
+			// guessed at.
+			continue
+		}
+		if grant.Scope.Matches(target) {
+			return Decision{
+				Reason: fmt.Sprintf("the authorization %s refuses this object", grant.Name),
+				Grant:  grant.Name,
+			}
+		}
+	}
+
+	best := Decision{}
+	bestRank := -2
+	found := false
+
+	for _, grant := range s.Grants {
+		if grant.Effect != appv1.PermissionEffectAllow || !grant.grants(tool) || grant.expired(now) {
+			continue
+		}
+
+		rank := grant.Scope.Specificity()
+		if grant.Baseline {
+			// A baseline is the widest authorization a session has, so it is
+			// named only when nothing narrower matched.
+			rank = -1
+		}
+		if found && rank <= bestRank {
+			continue
+		}
+
+		if grant.Baseline {
+			if s.Members == nil || !s.Members.Contains(ctx, grant.GroupUID, target) {
+				continue
+			}
+			best = Decision{
+				Allowed: true,
+				Reason:  fmt.Sprintf("the object is a member of the group %s", grant.GroupUID),
+				Grant:   grant.Name,
+			}
+			bestRank = rank
+			found = true
+			continue
+		}
+
+		if !grant.Scope.Matches(target) {
+			continue
+		}
+		best = Decision{
+			Allowed: true,
+			Reason:  fmt.Sprintf("the authorization %s reaches this object", grant.Name),
+			Grant:   grant.Name,
+		}
+		bestRank = rank
+		found = true
+	}
+
+	if found {
+		return best
+	}
+
+	return Decision{
+		Reason: "no authorization of this session reaches the object, so it can be asked for",
+		Hint:   true,
+	}
+}

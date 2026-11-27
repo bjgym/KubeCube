@@ -44,18 +44,22 @@ var builtinAggregatingRoles = []string{
 
 // itemsNothingCanHoldYet would name the catalogue items no built-in role holds.
 //
-// It is empty now. It used to carry resourcegroups.manage and resourcegroups.scope,
-// which the catalogue declared ahead of the feature that would evaluate them: the
-// chart installed no app.kubecube.io CRD, no built-in role granted resourcegroups,
-// resourcegroups/status or resourcegroups/members, and the string
-// `resourcegroups/members` was named nowhere else in the repository. The decision
-// taken was to remove the two items rather than keep offering a checkbox that can
-// never be ticked, so the catalogue no longer holds them and the assertion below
-// now covers every item it does hold.
+// It is empty, and that now covers the whole catalogue. The six agent MCP items
+// the plan added in T1.6 are held by the built-in roles the chart ships:
+// platform-admin holds the four manage items (resourcegroups.manage,
+// agentsessions.manage, changerequests.manage and agentpermissions.manage),
+// tenant-admin and project-admin hold all six, and reviewer holds
+// agentpermissions.review. The assertion below is what proves it on every run.
 //
-// Keep the list. An item that no role can hold should be recorded here with the
-// same reasoning, and reported on every run, rather than added to the catalogue
-// and left silently unchecked.
+// The list stays, with the reasoning it was built on. It used to carry
+// resourcegroups.manage and resourcegroups.scope while the catalogue declared
+// them ahead of the feature that would evaluate them: the chart installed no
+// app.kubecube.io CRD, no built-in role granted resourcegroups,
+// resourcegroups/status or resourcegroups/members, and the string
+// `resourcegroups/members` was named nowhere else in the repository. Removing
+// them was the right call then. An item that no role can hold should still be
+// recorded here with the same reasoning, and reported on every run, rather than
+// added to the catalogue and left silently unchecked.
 var itemsNothingCanHoldYet = map[string]bool{}
 
 // TestTheBuiltInRolesHoldTheCatalogue reads the catalogue the chart ships and

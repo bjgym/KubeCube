@@ -55,3 +55,16 @@ func FailReturn(c *gin.Context, errorInfo *errcode.ErrorInfo, params ...interfac
 	c.JSON(errorInfo.Code, errcode.New(errorInfo, params...))
 	c.Abort()
 }
+
+// FailReturnData answers a refusal with the structured half a caller can act on.
+//
+// It exists beside FailReturn rather than replacing it: most refusals are one
+// sentence, and a caller that has to check for a missing map would pay for the
+// few that carry one.
+func FailReturnData(c *gin.Context, errorInfo *errcode.ErrorInfo, data map[string]interface{}, params ...interface{}) {
+	c.JSON(errorInfo.Code, errcode.ErrorInfoData{
+		ErrorInfo: errcode.New(errorInfo, params...),
+		Data:      data,
+	})
+	c.Abort()
+}

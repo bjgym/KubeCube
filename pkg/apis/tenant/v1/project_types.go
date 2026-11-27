@@ -39,6 +39,7 @@ type ProjectSpec struct {
 type ProjectStatus struct {
 }
 
+// +kubebuilder:webhook:path=/validate-tenant-kubecube-io-v1-project,groups=tenant.kubecube.io,resources=projects,verbs=create;update;delete,name=vproject.kb.io,mutating=false,failurePolicy=fail,versions=v1,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 
 // Project is the Schema for the projects API

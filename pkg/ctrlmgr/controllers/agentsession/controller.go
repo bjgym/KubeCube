@@ -1,0 +1,381 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package agentsession advances an AgentSession's lifecycle.
+//
+// M1 is the read-only milestone: a readonly session is made Ready and given an
+// expiry, and no token is signed here. A token is a person's explicit action
+// (D12), so the controller holds no key and has no way to spend one. A sandbox
+// session is left Pending with a condition that says why: writing needs the
+// sandbox path M2 brings, and a session that promises a capability the platform
+// does not have yet is worse than one that is visibly waiting.
+package agentsession
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
+)
+
+const (
+	// Finalizer holds a session until its token is retired. The token is invalid
+	// the moment the session's phase changes, so the phase is written before the
+	// session is allowed to go, which is what makes a delete not race a call in
+	// flight.
+	Finalizer = "agentsession.finalizers.kubecube.io"
+
+	// SandboxUnsupportedCondition says a sandbox session is waiting for the
+	// sandbox path rather than for something the user did.
+	SandboxUnsupportedCondition = "SandboxUnsupported"
+
+	// GroupUnavailableCondition says the group a session names cannot be read, so
+	// its expiry cannot be bounded and the session stays Pending.
+	GroupUnavailableCondition = "GroupUnavailable"
+
+	// UnsupportedModeCondition says the session's mode is not one the platform
+	// knows; an unknown mode is refused rather than read as readonly (N2).
+	UnsupportedModeCondition = "UnsupportedMode"
+
+	// ExpiredCondition records why a session stopped being usable.
+	ExpiredCondition = "Expired"
+
+	// RevokedCondition records that a session was retired with the object.
+	RevokedCondition = "Revoked"
+
+	// groupLookupInterval bounds how long a session waits for a group it cannot
+	// read. A group is created before the sessions that use it, so this is a
+	// retry, not a poll.
+	groupLookupInterval = 30 * time.Second
+)
+
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentsessions,verbs=get;list;watch;update;patch;delete
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentsessions/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentsessions/finalizers,verbs=update
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=resourcegroups,verbs=get;list;watch
+
+// Reconciler advances one session.
+type Reconciler struct {
+	client.Client
+}
+
+// Reconcile moves one session to the phase its facts allow.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	session := &appv1.AgentSession{}
+	if err := r.Get(ctx, req.NamespacedName, session); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !session.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.revoke(ctx, req.NamespacedName)
+	}
+
+	if err := r.ensureFinalizer(ctx, req.NamespacedName); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	return r.observe(ctx, session)
+}
+
+func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (ctrl.Result, error) {
+	now := time.Now()
+	key := client.ObjectKeyFromObject(session)
+
+	// A session that already ended is never brought back: a token was refused or
+	// may have been issued against it, and re-enabling one would resurrect a
+	// credential nobody re-approved.
+	if isTerminal(session.Status.Phase) {
+		return ctrl.Result{}, r.retireToken(ctx, key, session)
+	}
+
+	if session.Status.ExpiresAt != nil && !now.Before(session.Status.ExpiresAt.Time) {
+		return ctrl.Result{}, r.expire(ctx, session)
+	}
+
+	switch session.Spec.Mode {
+	case "", appv1.SessionModeReadOnly:
+		return r.makeReady(ctx, session, now)
+	case appv1.SessionModeSandbox:
+		return ctrl.Result{}, r.holdSandbox(ctx, session)
+	default:
+		return ctrl.Result{}, r.holdUnknownMode(ctx, session)
+	}
+}
+
+// makeReady gives a readonly session its expiry and reports it Ready.
+//
+// The expiry is what makes the session usable at all: a token issued for a
+// session that never ends would be a credential nobody can retire. It is not
+// written twice: once recorded it stands, so a later pass does not extend the
+// life of a session by looking at it.
+func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
+	group, reason, err := r.groupOf(ctx, session)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if group == nil {
+		status := session.Status
+		status.ObservedGeneration = session.Generation
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               GroupUnavailableCondition,
+			Status:             metav1.ConditionTrue,
+			Reason:             "GroupUnavailable",
+			Message:            reason,
+			ObservedGeneration: session.Generation,
+		})
+
+		if status.Phase == appv1.SessionPhaseReady {
+			// A Ready session whose group is gone has no scope left, and a name can
+			// be reused by a new group the session never referred to. It is retired
+			// rather than rebound: getting a session back is cheap; inheriting
+			// another group's members is not.
+			status.Phase = appv1.SessionPhaseRevoked
+			status.TokenJTI = ""
+			return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+		}
+
+		status.Phase = appv1.SessionPhasePending
+		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: groupLookupInterval}, nil
+	}
+
+	expiresAt := session.Status.ExpiresAt
+	if expiresAt == nil {
+		expiresAt = &metav1.Time{Time: now.Add(sessionTTL(group))}
+	}
+
+	status := session.Status
+	status.Phase = appv1.SessionPhaseReady
+	status.ExpiresAt = expiresAt
+	status.ObservedGeneration = session.Generation
+	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
+	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
+	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
+
+	if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Expiry is a transition, not a poll: the session is looked at again exactly
+	// when it stops being usable.
+	return ctrl.Result{RequeueAfter: time.Until(expiresAt.Time)}, nil
+}
+
+// holdSandbox keeps a sandbox session Pending with the reason on it.
+func (r *Reconciler) holdSandbox(ctx context.Context, session *appv1.AgentSession) error {
+	status := session.Status
+	status.Phase = appv1.SessionPhasePending
+	status.ObservedGeneration = session.Generation
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               SandboxUnsupportedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             "ReadOnlyMilestone",
+		Message:            "a sandbox session is admitted when the sandbox path lands; it stays Pending until then",
+		ObservedGeneration: session.Generation,
+	})
+	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+}
+
+// holdUnknownMode refuses a mode the platform does not know.
+func (r *Reconciler) holdUnknownMode(ctx context.Context, session *appv1.AgentSession) error {
+	status := session.Status
+	status.Phase = appv1.SessionPhasePending
+	status.ObservedGeneration = session.Generation
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               UnsupportedModeCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             "UnknownMode",
+		Message:            fmt.Sprintf("the mode %q is not one of readonly, sandbox", session.Spec.Mode),
+		ObservedGeneration: session.Generation,
+	})
+	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+}
+
+// expire retires a session that reached its expiry: the token id goes first,
+// because a token whose jti no longer matches is refused on the next call.
+func (r *Reconciler) expire(ctx context.Context, session *appv1.AgentSession) error {
+	status := session.Status
+	status.Phase = appv1.SessionPhaseExpired
+	status.TokenJTI = ""
+	status.ObservedGeneration = session.Generation
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               ExpiredCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             "TTLReached",
+		Message:            fmt.Sprintf("the session reached its expiry at %s", session.Status.ExpiresAt.UTC().Format(time.RFC3339)),
+		ObservedGeneration: session.Generation,
+	})
+	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+}
+
+// retireToken clears a jti left on a session that already ended.
+func (r *Reconciler) retireToken(ctx context.Context, key types.NamespacedName, session *appv1.AgentSession) error {
+	if session.Status.TokenJTI == "" {
+		return nil
+	}
+	status := session.Status
+	status.TokenJTI = ""
+	status.ObservedGeneration = session.Generation
+	return r.writeStatus(ctx, key, status)
+}
+
+// revoke retires a session that is being deleted and then lets the object go.
+func (r *Reconciler) revoke(ctx context.Context, key types.NamespacedName) error {
+	if err := r.writeRevoked(ctx, key); err != nil {
+		return err
+	}
+	return r.removeFinalizer(ctx, key)
+}
+
+func (r *Reconciler) writeRevoked(ctx context.Context, key types.NamespacedName) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session := &appv1.AgentSession{}
+		if err := r.Get(ctx, key, session); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+
+		status := session.Status
+		status.Phase = appv1.SessionPhaseRevoked
+		status.TokenJTI = ""
+		status.ObservedGeneration = session.Generation
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               RevokedCondition,
+			Status:             metav1.ConditionTrue,
+			Reason:             "SessionDeleted",
+			Message:            "the session was deleted, and its token is refused from here on",
+			ObservedGeneration: session.Generation,
+		})
+
+		if reflect.DeepEqual(session.Status, status) {
+			return nil
+		}
+		session.Status = status
+		return r.Status().Update(ctx, session)
+	})
+}
+
+// groupOf reads the group a session is scoped to, and refuses a stale UID: a
+// name can be deleted and recreated, and the session must not inherit the new
+// group's members (N13).
+func (r *Reconciler) groupOf(ctx context.Context, session *appv1.AgentSession) (*appv1.ResourceGroup, string, error) {
+	ref := session.Spec.GroupRef
+	if ref.Name == "" {
+		return nil, "the session names no group", nil
+	}
+
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = session.Namespace
+	}
+
+	group := &appv1.ResourceGroup{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, group)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Sprintf("the group %q does not exist in namespace %q", ref.Name, namespace), nil
+		}
+		return nil, "", err
+	}
+	if !group.DeletionTimestamp.IsZero() {
+		return nil, fmt.Sprintf("the group %q is being deleted", ref.Name), nil
+	}
+	if ref.UID != "" && string(group.UID) != ref.UID {
+		return nil, fmt.Sprintf("the group %q has UID %s, and the session refers to %s", ref.Name, group.UID, ref.UID), nil
+	}
+	return group, "", nil
+}
+
+// sessionTTL bounds a session's life by the group's cap and the platform
+// default, whichever is shorter.
+func sessionTTL(group *appv1.ResourceGroup) time.Duration {
+	ttl := env.MCPDefaultSessionTTL()
+	if cap := group.Spec.Agent.MaxSessionTTL; cap != nil && cap.Duration > 0 && cap.Duration < ttl {
+		ttl = cap.Duration
+	}
+	return ttl
+}
+
+func isTerminal(phase appv1.SessionPhase) bool {
+	return phase == appv1.SessionPhaseExpired || phase == appv1.SessionPhaseRevoked
+}
+
+func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, status appv1.AgentSessionStatus) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session := &appv1.AgentSession{}
+		if err := r.Get(ctx, key, session); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if reflect.DeepEqual(session.Status, status) {
+			return nil
+		}
+		session.Status = status
+		return r.Status().Update(ctx, session)
+	})
+}
+
+func (r *Reconciler) ensureFinalizer(ctx context.Context, key types.NamespacedName) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session := &appv1.AgentSession{}
+		if err := r.Get(ctx, key, session); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if controllerutil.ContainsFinalizer(session, Finalizer) {
+			return nil
+		}
+		controllerutil.AddFinalizer(session, Finalizer)
+		return r.Update(ctx, session)
+	})
+}
+
+func (r *Reconciler) removeFinalizer(ctx context.Context, key types.NamespacedName) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session := &appv1.AgentSession{}
+		if err := r.Get(ctx, key, session); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if !controllerutil.ContainsFinalizer(session, Finalizer) {
+			return nil
+		}
+		clog.Info("agentsession: releasing session %s/%s", session.Namespace, session.Name)
+		controllerutil.RemoveFinalizer(session, Finalizer)
+		return r.Update(ctx, session)
+	})
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
+	r := &Reconciler{Client: mgr.GetClient()}
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&appv1.AgentSession{}).
+		Complete(r)
+}

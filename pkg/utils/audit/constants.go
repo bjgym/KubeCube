@@ -64,3 +64,51 @@ var (
 	UpdateConfigMap  = &EventInfo{"updateConfigMap", "updateConfigMap", "configmap"}
 	RolloutConfigMap = &EventInfo{"rolloutConfigMap", "rolloutConfigMap", "configmap"}
 )
+
+// The agent/MCP events of the agent MCP plan (§4.8). Their EventName is the
+// dotted name from the plan's table: it is what the audit query filters on and
+// what the console shows, so do not rename one without updating the plan and
+// the acceptance script. Agent handlers send the matching Event with
+// audit.Handler.SendEvent and fill the SessionUID/GroupUID/PermissionUID/
+// RequestID/Tool/Decision/DurationMs/ArgsHash/Result fields of
+// pkg/apiserver/middlewares/audit.Event.
+var (
+	// ResourceGroup events (human API).
+	CreateResourceGroup        = &EventInfo{"ResourceGroup.Create", "ResourceGroup.Create", "resourcegroup"}
+	UpdateResourceGroup        = &EventInfo{"ResourceGroup.Update", "ResourceGroup.Update", "resourcegroup"}
+	DeleteResourceGroup        = &EventInfo{"ResourceGroup.Delete", "ResourceGroup.Delete", "resourcegroup"}
+	DeclareResourceGroupMember = &EventInfo{"ResourceGroup.MemberDeclare", "ResourceGroup.MemberDeclare", "resourcegroup"}
+	ReleaseResourceGroupMember = &EventInfo{"ResourceGroup.MemberRelease", "ResourceGroup.MemberRelease", "resourcegroup"}
+
+	// AgentSession events (human API and the session controller).
+	CreateAgentSession = &EventInfo{"AgentSession.Create", "AgentSession.Create", "agentsession"}
+	ReadyAgentSession  = &EventInfo{"AgentSession.Ready", "AgentSession.Ready", "agentsession"}
+	RotateAgentSession = &EventInfo{"AgentSession.Rotate", "AgentSession.Rotate", "agentsession"}
+	RevokeAgentSession = &EventInfo{"AgentSession.Revoke", "AgentSession.Revoke", "agentsession"}
+
+	// AgentPermission events (human API and the permission controller).
+	CreateAgentPermission = &EventInfo{"AgentPermission.Create", "AgentPermission.Create", "agentpermission"}
+	RevokeAgentPermission = &EventInfo{"AgentPermission.Revoke", "AgentPermission.Revoke", "agentpermission"}
+	AbsorbAgentPermission = &EventInfo{"AgentPermission.Absorb", "AgentPermission.Absorb", "agentpermission"}
+
+	// PermissionRequest events (agent API and human API).
+	CreatePermissionRequest  = &EventInfo{"PermissionRequest.Create", "PermissionRequest.Create", "permissionrequest"}
+	ApprovePermissionRequest = &EventInfo{"PermissionRequest.Approve", "PermissionRequest.Approve", "permissionrequest"}
+	RejectPermissionRequest  = &EventInfo{"PermissionRequest.Reject", "PermissionRequest.Reject", "permissionrequest"}
+
+	// AgentTool.Call is sent by every agent tool handler once the call
+	// finishes, either allowed or denied.
+	CallAgentTool = &EventInfo{"AgentTool.Call", "AgentTool.Call", "agenttool"}
+
+	// Request events for the agent wait/cancel/completion path.
+	AwaitRequest    = &EventInfo{"Request.Awaited", "Request.Awaited", "request"}
+	CancelRequest   = &EventInfo{"Request.Cancelled", "Request.Cancelled", "request"}
+	CompleteRequest = &EventInfo{"Request.Completed", "Request.Completed", "request"}
+
+	// ChangeRequest events (human API and propose_change).
+	ProposeChangeRequest = &EventInfo{"ChangeRequest.Propose", "ChangeRequest.Propose", "changerequest"}
+	ApproveChangeRequest = &EventInfo{"ChangeRequest.Approve", "ChangeRequest.Approve", "changerequest"}
+	RejectChangeRequest  = &EventInfo{"ChangeRequest.Reject", "ChangeRequest.Reject", "changerequest"}
+	LandChangeRequest    = &EventInfo{"ChangeRequest.Land", "ChangeRequest.Land", "changerequest"}
+	CancelChangeRequest  = &EventInfo{"ChangeRequest.Cancel", "ChangeRequest.Cancel", "changerequest"}
+)

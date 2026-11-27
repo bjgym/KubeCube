@@ -7,6 +7,88 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - agentpermissions
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - agentpermissions/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - agentpermissions/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - agentsessions
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - agentsessions/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - agentsessions/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - resourcegroups
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - resourcegroups/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - resourcegroups/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - cluster.kubecube.io
   resources:
   - clusters
