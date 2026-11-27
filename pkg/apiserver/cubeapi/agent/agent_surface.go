@@ -64,11 +64,8 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	group.GET("/resources/:namespace/:kind/:name/events", getEvents)
 	group.GET("/resources/:namespace/:kind/:name/logs", getLogs)
 
-	// The tools this release does not answer. They are registered rather than
-	// left out so that a caller gets "not implemented" instead of the router's
-	// "not found", which reads like a wrong path.
-	group.POST(relative(agentapi.RenderMember()), toolNotImplemented(appv1.ToolRenderMember))
-	group.GET("/charts/:chart/versions", toolNotImplemented(appv1.ToolListChartVersions))
+	group.POST(relative(agentapi.RenderMember()), renderMember)
+	group.GET("/charts/:chart/versions", listChartVersions)
 
 	// The sandbox write path: what a sandbox session applies, returns to and
 	// checks, and what hands a validated change to a person.
@@ -90,13 +87,6 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 // so a route and the path the surface calls are the same string.
 func relative(path string) string {
 	return strings.TrimPrefix(path, agentapi.Prefix)
-}
-
-// toolNotImplemented answers one tool this release does not serve.
-func toolNotImplemented(tool appv1.ToolName) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		fail(c, http.StatusNotImplemented, "the tool %s is not implemented in this release", tool)
-	}
 }
 
 // agentSessionOf reads the session the surface's authentication established.

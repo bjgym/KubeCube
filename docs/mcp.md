@@ -107,9 +107,13 @@ unreachable warden cannot stop a cluster.
 - No `Secret` read, and no authorization that names one.
 - No MCP-side approval. Approval is a person acting in the console; the agent
   surface has no tool that decides its own request.
-- `render_member` and `list_chart_versions` answer "not implemented in this
-  release" (501). The contract keeps them because they are read tools a session
-  may request; the implementation follows.
+- No chart repository index. `list_chart_versions` answers the versions this
+  platform can know - an empty list, the installed components carrying that chart
+  name if any, and a note saying the repository is not something the platform
+  keeps - rather than inventing versions.
+- `render_member` renders one member with proposed values merged in and returns a
+  manifest; it never applies it, and it removes the fields a server writes so the
+  answer is about intent rather than about one storage of the object.
 
 ## Operating it
 
