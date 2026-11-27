@@ -3,6 +3,7 @@
 # that can be found in the LICENSE file.
 
 IMG ?= hub.c.163.com/kubecube/cube:v0.0.1
+IMAGE_MCP ?= hub.c.163.com/kubecube/mcp:v0.1.0
 MULTI_ARCH ?= true
 # Produce CRDs that work back to Kubernetes 1.11 (no version conversion)
 CRD_OPTIONS ?= "crd:trivialVersions=true,preserveUnknownFields=false"
@@ -18,7 +19,7 @@ GOFILES=$(shell find . -name "*.go" -type f -not -path "./vendor/*")
 
 all: build
 
-build: build-cube build-warden
+build: build-cube build-warden build-mcp
 
 ##@ General
 
@@ -104,6 +105,14 @@ ifeq ($(MULTI_ARCH),true)
 else
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -a -o warden cmd/warden/main.go
 endif
+# The MCP endpoint is a separate binary: it talks to clients and to cube, and it
+# must not share the console's process.
+build-mcp:
+ifeq ($(MULTI_ARCH),true)
+	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -a -o kubecube-mcp cmd/kubecube-mcp/main.go
+else
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -a -o kubecube-mcp cmd/kubecube-mcp/main.go
+endif
 
 ## build docker images
 
@@ -127,6 +136,13 @@ docker-build-warden-init:
 
 docker-build-warden-init-multi-arch:
 	docker buildx build -f ./build/warden/init.Dockerfile -t ${IMG} --platform=linux/arm,linux/arm64,linux/amd64 . --push
+docker-build-mcp: vendor
+	MULTI_ARCH=false
+	docker build -f ./build/mcp/Dockerfile -t ${IMAGE_MCP} .
+
+docker-build-mcp-multi-arch: vendor
+	MULTI_ARCH=true
+	docker buildx build -f ./build/mcp/Dockerfile -t ${IMAGE_MCP} --platform=linux/arm,linux/arm64,linux/amd64 . --push
 
 ##@ Deployment
 
