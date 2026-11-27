@@ -54,6 +54,10 @@ const (
 const (
 	EventName          = "event"
 	EventTypeUserWrite = "userwrite"
+
+	// EventTypeAgentCall is a tool an agent session called. It is not a person
+	// writing, and recording it as one would hide who acted.
+	EventTypeAgentCall = "agentcall"
 	EventResourceType  = "resourceType"
 	EventAccountId     = "accountId"
 	EventObjectName    = "objectName"

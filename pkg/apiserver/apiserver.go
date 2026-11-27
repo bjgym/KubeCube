@@ -37,6 +37,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/yamldeploy"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
+	auditmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/audit"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/precheck"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/recovery"
 	"github.com/kubecube-io/kubecube/pkg/clog"
@@ -65,7 +66,8 @@ func registerCubeAPI(cfg *Config) http.Handler {
 	router := gin.New()
 
 	// register apis do not need middlewares
-	apisOutsideMiddlewares(router)
+	auditHandler := auditmw.NewHandler(cfg.Gi18nManagers)
+	apisOutsideMiddlewares(router, &auditHandler)
 
 	// set middlewares for apis below
 	middlewares.SetUpMiddlewares(router, cfg.Gi18nManagers)
@@ -168,12 +170,12 @@ func withSimpleServer(s *APIServer) *APIServer {
 	return s
 }
 
-func apisOutsideMiddlewares(root *gin.Engine) {
+func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler) {
 	// The agent surface answers with its own credential: a session token rather
 	// than a person's, verified against the agent signing key. It is registered
 	// before the middlewares because the console's auth would otherwise read that
 	// token and refuse every request.
-	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(), recovery.Recovery())
+	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(), agentmw.Audit(auditHandler), recovery.Recovery())
 	cubeagent.AddAgentApisTo(agentGroup)
 
 	scout.AddApisTo(root)

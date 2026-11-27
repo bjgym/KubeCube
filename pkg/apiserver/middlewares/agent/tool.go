@@ -1,0 +1,87 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"strings"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+// ToolOf names the tool a request used, from the route it arrived on.
+//
+// The agent surface is a set of routes rather than a set of tools, and an audit
+// record that said "POST /api/v1/cube/agent/resources/ns/deployments/web" would
+// leave a reader to infer which tool that was. The inference belongs here, where
+// the route table is, so the record can say the tool's name.
+// prefix is the agent surface the middleware is mounted on.
+var prefix = agentapi.Prefix
+
+func ToolOf(method, path string) appv1.ToolName {
+	if !strings.HasPrefix(path, prefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(path, prefix)
+
+	switch {
+	case rest == "/group":
+		return appv1.ToolListGroupResources
+	case rest == "/group/description":
+		return appv1.ToolDescribeGroup
+	case rest == "/permissions":
+		return appv1.ToolListPermissions
+	case strings.HasSuffix(rest, "/await"):
+		return appv1.ToolAwaitRequest
+	case strings.HasSuffix(rest, "/cancel"):
+		return appv1.ToolCancelRequest
+	case strings.HasPrefix(rest, "/requests/") && method == "GET":
+		return appv1.ToolGetRequest
+	case rest == "/requests":
+		return appv1.ToolListRequests
+	case rest == "/permission-requests":
+		return appv1.ToolRequestPermission
+	case strings.HasPrefix(rest, "/resources/"):
+		switch {
+		case strings.HasSuffix(rest, "/events"):
+			return appv1.ToolGetEvents
+		case strings.HasSuffix(rest, "/logs"):
+			return appv1.ToolGetLogs
+		default:
+			return appv1.ToolGetResource
+		}
+	case strings.HasPrefix(rest, "/charts/"):
+		return appv1.ToolListChartVersions
+	case rest == "/group/render":
+		return appv1.ToolRenderMember
+	case strings.HasPrefix(rest, "/sandbox/changesets"):
+		if strings.HasSuffix(rest, "/rollback") {
+			return appv1.ToolSandboxRollback
+		}
+		return appv1.ToolSandboxApply
+	case strings.HasPrefix(rest, "/sandbox/validate"):
+		return appv1.ToolValidateChange
+	case strings.HasPrefix(rest, "/sandbox/smoke-tests"):
+		return appv1.ToolRunSmokeTest
+	case rest == "/sandbox":
+		return appv1.ToolDestroySandbox
+	case strings.HasPrefix(rest, "/change-requests"):
+		return appv1.ToolProposeChange
+	default:
+		return ""
+	}
+}
