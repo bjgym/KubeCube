@@ -16,6 +16,56 @@ limitations under the License.
 
 package v1
 
+import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+// ObjectRef identifies one object by the only identity that cannot be reused.
+//
+// A name can be deleted and created again, and whoever recreates it inherits
+// nothing the old one owned. Every reference an authorization, a request or a
+// change request keeps is therefore a UID, and the name and namespace are
+// carried beside it only so a person can read the record.
+type ObjectRef struct {
+	// Namespace the object lives in.
+	Namespace string `json:"namespace"`
+
+	// Name of the object.
+	Name string `json:"name"`
+
+	// UID of the object.
+	UID string `json:"uid"`
+}
+
+// TargetObject names one object an authorization or a request is about. Unlike
+// ObjectRef it carries the API version, because a kind alone does not identify
+// a type: the same kind can exist in two API groups.
+type TargetObject struct {
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// APIVersion is the fully qualified version, for example apps/v1.
+	// +optional
+	APIVersion string `json:"apiVersion,omitempty"`
+
+	// Kind of the object.
+	// +optional
+	Kind string `json:"kind,omitempty"`
+
+	// Name of the object.
+	// +optional
+	Name string `json:"name,omitempty"`
+}
+
+// ApprovalRecord is one entry in an approval ledger. A ledger rather than a
+// counter, because the rules have to answer "may this person approve again"
+// and "are the approvers distinct", and a count cannot answer either.
+type ApprovalRecord struct {
+	// User is the platform user who approved.
+	User string `json:"user"`
+
+	// At is when the approval was recorded.
+	At metav1.Time `json:"at"`
+}
+
 // GroupRef points at one resource group in one cluster. It carries the UID
 // because that, and not the name, is the scope key: a name can be deleted and
 // recreated, a UID cannot, so recreating a name inherits nothing.

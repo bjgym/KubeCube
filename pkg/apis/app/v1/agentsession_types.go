@@ -44,24 +44,64 @@ const (
 )
 
 // ToolName is one MCP tool a session may be granted.
-// +kubebuilder:validation:Enum=list_group_resources;get_resource;get_events;get_logs;describe_group;render_member;validate_change;list_chart_versions;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change
+//
+// The list is the whole catalogue: a tool a session asks for but this enum does
+// not carry would be refused by the API server rather than by the code that
+// checks it, which is the failure worth avoiding. The names are grouped the way
+// the authorization rules read them — session control, group reads, sandbox
+// writes, submission — because a session's allowlist is a subset of this one
+// list whatever class each name belongs to.
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;get_events;get_logs;render_member;validate_change;list_chart_versions;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change
 type ToolName string
 
 const (
+	// Session control: these act on the session and its own requests, so they
+	// never need an object-level authorization.
+
 	ToolListGroupResources ToolName = "list_group_resources"
-	ToolGetResource        ToolName = "get_resource"
-	ToolGetEvents          ToolName = "get_events"
-	ToolGetLogs            ToolName = "get_logs"
+	ToolListPermissions    ToolName = "list_permissions"
 	ToolDescribeGroup      ToolName = "describe_group"
-	ToolRenderMember       ToolName = "render_member"
-	ToolValidateChange     ToolName = "validate_change"
-	ToolListChartVersions  ToolName = "list_chart_versions"
-	ToolSandboxApply       ToolName = "sandbox_apply"
-	ToolSandboxRollback    ToolName = "sandbox_rollback"
-	ToolRunSmokeTest       ToolName = "run_smoke_test"
-	ToolDestroySandbox     ToolName = "destroy_sandbox"
-	ToolProposeChange      ToolName = "propose_change"
+	ToolRequestPermission  ToolName = "request_permission"
+	ToolGetRequest         ToolName = "get_request"
+	ToolListRequests       ToolName = "list_requests"
+	ToolAwaitRequest       ToolName = "await_request"
+	ToolCancelRequest      ToolName = "cancel_request"
+
+	// Group reads: these are authorized against a group member.
+
+	ToolGetResource       ToolName = "get_resource"
+	ToolGetEvents         ToolName = "get_events"
+	ToolGetLogs           ToolName = "get_logs"
+	ToolRenderMember      ToolName = "render_member"
+	ToolValidateChange    ToolName = "validate_change"
+	ToolListChartVersions ToolName = "list_chart_versions"
+
+	// Sandbox writes: a session may call these only in sandbox mode, and they
+	// are never the subject of an authorization.
+
+	ToolSandboxApply    ToolName = "sandbox_apply"
+	ToolSandboxRollback ToolName = "sandbox_rollback"
+	ToolRunSmokeTest    ToolName = "run_smoke_test"
+	ToolDestroySandbox  ToolName = "destroy_sandbox"
+
+	// Submission: hands something to a person, and writes nothing itself.
+
+	ToolProposeChange ToolName = "propose_change"
 )
+
+// ToolNames is the catalogue in the order the enum lists it. Code that counts
+// the tools, or checks that a table covers all of them, reads this rather than
+// a slice literal of its own.
+func ToolNames() []ToolName {
+	return []ToolName{
+		ToolListGroupResources, ToolListPermissions, ToolDescribeGroup, ToolRequestPermission,
+		ToolGetRequest, ToolListRequests, ToolAwaitRequest, ToolCancelRequest,
+		ToolGetResource, ToolGetEvents, ToolGetLogs, ToolRenderMember,
+		ToolValidateChange, ToolListChartVersions,
+		ToolSandboxApply, ToolSandboxRollback, ToolRunSmokeTest, ToolDestroySandbox,
+		ToolProposeChange,
+	}
+}
 
 // SessionOwner is who authorized the session and which client holds it. Every
 // action a session takes traces back to the user recorded here.
@@ -105,11 +145,50 @@ type AgentSessionSpec struct {
 	Sandbox SandboxSpec `json:"sandbox,omitempty"`
 }
 
+// SmokeTestRecord is one smoke test a session ran in its sandbox. The name is
+// the receipt a caller polls with, so a record and a receipt cannot disagree
+// about which run they describe.
+type SmokeTestRecord struct {
+	// Name is the receipt id, st-<hash>.
+	Name string `json:"name"`
+
+	// Image is the image the Job ran.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// CommandDigest is the hash of the command, so a receipt names exactly what
+	// was run rather than something that was edited afterwards.
+	// +optional
+	CommandDigest string `json:"commandDigest,omitempty"`
+
+	// JobName is the Job created in the sandbox.
+	// +optional
+	JobName string `json:"jobName,omitempty"`
+
+	// Phase is Pending, Succeeded, Failed or Cancelled.
+	// +kubebuilder:validation:Enum=Pending;Succeeded;Failed;Cancelled
+	// +optional
+	Phase string `json:"phase,omitempty"`
+
+	// ExitCode is the Job's exit code once it finished.
+	// +optional
+	ExitCode *int32 `json:"exitCode,omitempty"`
+
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+
+	// +optional
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
+}
+
 // AgentSessionStatus defines the observed state of AgentSession
 type AgentSessionStatus struct {
 	// +optional
 	Phase SessionPhase `json:"phase,omitempty"`
 
+	// ExpiresAt is when the session stops being usable. It is written when the
+	// session becomes Ready, because a session that has no expiry is one no
+	// token can safely be issued for.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 
@@ -126,9 +205,17 @@ type AgentSessionStatus struct {
 	SandboxNamespaceUID string `json:"sandboxNamespaceUID,omitempty"`
 
 	// TokenJTI is the id of the token currently issued for this session. A
-	// token whose jti is not this value is refused.
+	// token whose jti is not this value is refused. It is empty until a token
+	// is issued, and cleared when the session is revoked or its sandbox is
+	// replaced.
 	// +optional
 	TokenJTI string `json:"tokenJTI,omitempty"`
+
+	// SmokeTests are the recent smoke tests, newest last. The list is bounded
+	// so the record cannot grow without limit; a receipt older than the bound
+	// is answered as not found rather than kept forever.
+	// +optional
+	SmokeTests []SmokeTestRecord `json:"smokeTests,omitempty"`
 
 	// +optional
 	LastUsedAt *metav1.Time `json:"lastUsedAt,omitempty"`
@@ -171,4 +258,8 @@ type AgentSessionList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []AgentSession `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&AgentSession{}, &AgentSessionList{})
 }

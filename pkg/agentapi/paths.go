@@ -118,6 +118,48 @@ func ChartVersions(chart string) (string, error) {
 // ChangeRequests is where a validated change is proposed for a person to land.
 func ChangeRequests() string { return Prefix + "/change-requests" }
 
+// Permissions lists the authorizations in force for the calling session,
+// including the ones a wider authorization covers.
+func Permissions() string { return Prefix + "/permissions" }
+
+// PermissionRequests is where a session asks for scope it does not hold.
+func PermissionRequests() string { return Prefix + "/permission-requests" }
+
+// Requests lists the requests the calling session has left behind.
+func Requests() string { return Prefix + "/requests" }
+
+// Request is one receipt, addressed by the id the request was created under.
+//
+// The id is an object name, so it is escaped the way every other segment here
+// is: a caller that supplied a name containing a separator would otherwise
+// address a different endpoint.
+func Request(id string) (string, error) {
+	segment, err := escape("request id", id)
+	if err != nil {
+		return "", err
+	}
+	return Requests() + "/" + segment, nil
+}
+
+// RequestAwait is where a caller waits, bounded, for one request to reach a
+// state it can act on.
+func RequestAwait(id string) (string, error) {
+	path, err := Request(id)
+	if err != nil {
+		return "", err
+	}
+	return path + "/await", nil
+}
+
+// RequestCancel is where a caller withdraws a request that has not been decided.
+func RequestCancel(id string) (string, error) {
+	path, err := Request(id)
+	if err != nil {
+		return "", err
+	}
+	return path + "/cancel", nil
+}
+
 // ObjectRef names one object inside the group's namespace.
 type ObjectRef struct {
 	Kind string `json:"kind"`

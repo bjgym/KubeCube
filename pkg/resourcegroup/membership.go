@@ -56,6 +56,12 @@ const (
 )
 
 // Ref identifies one object.
+//
+// A Ref is built both from an object that was read and from a route that names
+// one, so it carries exactly the fields both can supply. The object's UID is
+// not one of them: equality here is what lets a request reach a member, and a
+// route has no UID to compare. Where a UID matters — an owner reference that
+// outlives its owner's name — it travels beside the reference instead.
 type Ref struct {
 	APIVersion string
 	Kind       string

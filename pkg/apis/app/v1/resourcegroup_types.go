@@ -157,3 +157,7 @@ type ResourceGroupList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ResourceGroup `json:"items"`
 }
+
+func init() {
+	SchemeBuilder.Register(&ResourceGroup{}, &ResourceGroupList{})
+}

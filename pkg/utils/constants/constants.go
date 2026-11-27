@@ -77,6 +77,33 @@ const (
 	K8sGroupRBAC = "rbac.authorization.k8s.io"
 )
 
+// the agent surface
+const (
+	// AgentGroupPrefix is the impersonation group an agent request carries in a
+	// member cluster. It is a marker rather than a permission: the member's
+	// admission webhook reads it, and the RBAC that lets the request through is
+	// the owner's own.
+	AgentGroupPrefix = "kubecube:agent:"
+
+	// RequestIDPrefixPermission, RequestIDPrefixChange and RequestIDPrefixSmoke
+	// begin the names of the three kinds of request an agent can leave behind.
+	// The prefix is part of the name a receipt is addressed by, so a receipt can
+	// be checked against the kind it claims to be.
+	RequestIDPrefixPermission = "pr"
+	RequestIDPrefixChange     = "cr"
+	RequestIDPrefixSmoke      = "st"
+
+	// LabelSessionUID marks the objects that belong to one session. It is how a
+	// list of requests is narrowed to the session that made them, without
+	// trusting a name a caller supplied.
+	LabelSessionUID = "kubecube.io/session-uid"
+
+	// SandboxLockName is the ConfigMap that serializes the sandbox writes of one
+	// session. Creating it is the lock; the API server's uniqueness is what makes
+	// the claim atomic across processes.
+	SandboxLockName = "kubecube-sandbox-lock"
+)
+
 // rbac related constant
 const (
 	PlatformAdmin = "platform-admin"

@@ -1,0 +1,201 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// PermissionPhase is the observed phase of one authorization.
+// +kubebuilder:validation:Enum=Pending;Active;Expired;Revoked
+type PermissionPhase string
+
+const (
+	PermissionPhasePending PermissionPhase = "Pending"
+	PermissionPhaseActive  PermissionPhase = "Active"
+	PermissionPhaseExpired PermissionPhase = "Expired"
+	PermissionPhaseRevoked PermissionPhase = "Revoked"
+)
+
+// PermissionEffect is what an authorization does when it matches.
+//
+// Deny exists as a value rather than as an absence because a narrower refusal
+// has to be expressible: "everything this group holds except this object" has
+// no allow-only spelling, and an operator writing one needs a way to say it.
+// +kubebuilder:validation:Enum=Allow;Deny
+type PermissionEffect string
+
+const (
+	PermissionEffectAllow PermissionEffect = "Allow"
+	PermissionEffectDeny  PermissionEffect = "Deny"
+)
+
+// PermissionSource is where an authorization came from. A person creates a
+// Manual one, a controller compiles the Baseline from the group's declared
+// members, and an approved request produces a Request one. The source is what
+// lets the platform refuse a hand-written grant the scope rules would never
+// compile, and lets revocation treat the three differently.
+// +kubebuilder:validation:Enum=Baseline;Manual;Request
+type PermissionSource string
+
+const (
+	PermissionSourceBaseline PermissionSource = "Baseline"
+	PermissionSourceManual   PermissionSource = "Manual"
+	PermissionSourceRequest  PermissionSource = "Request"
+)
+
+// PermissionTarget is which objects an authorization covers, expressed as the
+// conditions a member object satisfies. The conditions are ANDed: an object
+// must be in the namespace set, of a listed kind, carry the labels, carry the
+// annotations and be one of the explicit objects, for every condition that is
+// set. An unset condition constrains nothing.
+type PermissionTarget struct {
+	// Kinds are fully qualified types, "apps/v1/Deployment" or "v1/ConfigMap".
+	// A kind alone would not identify a type: two API groups can carry the same
+	// kind.
+	// +optional
+	Kinds []string `json:"kinds,omitempty"`
+
+	// MatchLabels narrows by label selector.
+	// +optional
+	MatchLabels map[string]string `json:"matchLabels,omitempty"`
+
+	// MatchAnnotations narrows by annotation, after the read. Kubernetes has no
+	// annotation selector, so a result filtered this way is marked as filtered
+	// rather than claimed to be exact.
+	// +optional
+	MatchAnnotations map[string]string `json:"matchAnnotations,omitempty"`
+
+	// Objects names explicit objects, the most specific condition there is.
+	// +optional
+	Objects []TargetObject `json:"objects,omitempty"`
+}
+
+// PermissionResolved is a preview of what an authorization covers. It is
+// computed for a reviewer and for audit, and it is never the basis of a
+// decision: the decision is taken against live objects.
+type PermissionResolved struct {
+	// +optional
+	Objects int `json:"objects,omitempty"`
+
+	// +optional
+	Namespaces int `json:"namespaces,omitempty"`
+
+	// Truncated says the count stopped at a bound rather than covering
+	// everything that matched.
+	// +optional
+	Truncated bool `json:"truncated,omitempty"`
+}
+
+// AgentPermissionSpec defines the desired state of AgentPermission
+type AgentPermissionSpec struct {
+	// Cluster the authorized objects live in. One authorization covers one
+	// cluster and the namespaces of one project.
+	Cluster string `json:"cluster"`
+
+	// GroupRef makes this a group-scoped authorization. A Baseline is always one
+	// of these, and it is evaluated against the group's live members rather than
+	// against a copy taken when the session started.
+	// +optional
+	GroupRef *GroupRef `json:"groupRef,omitempty"`
+
+	// SessionRef makes this a session-scoped authorization. Exactly one of
+	// GroupRef and SessionRef is set.
+	// +optional
+	SessionRef *ObjectRef `json:"sessionRef,omitempty"`
+
+	// Namespaces the authorization reaches. They must share the group's tenant
+	// and project, and a Baseline carries none because its members say where it
+	// reaches.
+	// +optional
+	Namespaces []string `json:"namespaces,omitempty"`
+
+	// +optional
+	Target PermissionTarget `json:"target,omitempty"`
+
+	// Tools is the subset of the group-reading tools this authorization allows.
+	// Sandbox writes and session control are not authorizable: the first is
+	// decided by the session's mode and the second belongs to the session
+	// itself.
+	// +optional
+	Tools []ToolName `json:"tools,omitempty"`
+
+	Effect PermissionEffect `json:"effect"`
+
+	// TTL bounds the authorization's life. A request-derived authorization may
+	// not outlive the session that asked for it.
+	// +optional
+	TTL *metav1.Duration `json:"ttl,omitempty"`
+
+	Source PermissionSource `json:"source"`
+}
+
+// AgentPermissionStatus defines the observed state of AgentPermission
+type AgentPermissionStatus struct {
+	// +optional
+	Phase PermissionPhase `json:"phase,omitempty"`
+
+	// +optional
+	Resolved PermissionResolved `json:"resolved,omitempty"`
+
+	// AbsorbedBy names the wider authorization that covers this one. Absorption
+	// changes what a list shows and what the auto-approval rule considers; it
+	// does not change what this authorization allows.
+	// +optional
+	AbsorbedBy string `json:"absorbedBy,omitempty"`
+
+	// AbsorbedCount is how many narrower authorizations this one covers.
+	// +optional
+	AbsorbedCount int `json:"absorbedCount,omitempty"`
+
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+}
+
+//+kubebuilder:object:root=true
+//+kubebuilder:subresource:status
+
+// AgentPermission is the Schema for the agentpermissions API
+// +kubebuilder:resource:categories="kubecube",scope="Namespaced"
+// +kubebuilder:printcolumn:name="Effect",type=string,JSONPath=`.spec.effect`
+// +kubebuilder:printcolumn:name="Source",type=string,JSONPath=`.spec.source`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Expires",type="date",JSONPath=`.spec.ttl`
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+type AgentPermission struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   AgentPermissionSpec   `json:"spec,omitempty"`
+	Status AgentPermissionStatus `json:"status,omitempty"`
+}
+
+//+kubebuilder:object:root=true
+
+// AgentPermissionList contains a list of AgentPermission
+type AgentPermissionList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []AgentPermission `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&AgentPermission{}, &AgentPermissionList{})
+}

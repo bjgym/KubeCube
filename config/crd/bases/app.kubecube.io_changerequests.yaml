@@ -1,0 +1,360 @@
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.4.1
+  creationTimestamp: null
+  name: changerequests.app.kubecube.io
+spec:
+  group: app.kubecube.io
+  names:
+    categories:
+    - kubecube
+    kind: ChangeRequest
+    listKind: ChangeRequestList
+    plural: changerequests
+    singular: changerequest
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.groupRef.name
+      name: Group
+      type: string
+    - jsonPath: .spec.sessionRef.name
+      name: Session
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: ChangeRequest is the Schema for the changerequests API
+        properties:
+          apiVersion:
+            description: 'APIVersion defines the versioned schema of this representation
+              of an object. Servers should convert recognized schemas to the latest
+              internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources'
+            type: string
+          kind:
+            description: 'Kind is a string value representing the REST resource this
+              object represents. Servers may infer this from the endpoint the client
+              submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds'
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: ChangeRequestSpec defines the desired state of ChangeRequest
+            properties:
+              argsDigest:
+                description: ArgsDigest is the hash of the normalized arguments. A
+                  retry with the same key but different arguments is a conflict, not
+                  a replay.
+                type: string
+              changeSet:
+                description: ChangeSet is the validated set of manifests a session
+                  proposes to land.
+                properties:
+                  configMapRef:
+                    description: ConfigMapRef names the ConfigMap in that namespace
+                      that holds the normalized manifests.
+                    type: string
+                  digest:
+                    description: Digest is the hash of that content, so a reviewer
+                      approves exactly what was validated rather than whatever the
+                      ConfigMap holds later.
+                    type: string
+                  namespace:
+                    description: Namespace holds the ConfigMap. It is the session's
+                      sandbox rather than the group's namespace, because that is where
+                      the executor records what it applied; a bare name would not
+                      locate it.
+                    type: string
+                  sandboxUID:
+                    description: SandboxUID is the sandbox the manifests were validated
+                      in. It is part of the identity because the same change set name
+                      can exist in another session's sandbox.
+                    type: string
+                required:
+                - configMapRef
+                - digest
+                - namespace
+                type: object
+              evidence:
+                description: "Evidence is what the session proved before asking a
+                  human to land a change. \n It is bound to one change set: the digest
+                  and sandbox UID here must equal the ones on ChangeSet, which is
+                  what stops a reviewer approving one set of manifests while reading
+                  the checks for another."
+                properties:
+                  digest:
+                    description: Digest must equal ChangeSet.Digest.
+                    type: string
+                  dryRun:
+                    description: "EvidenceResult is the outcome of one check the platform
+                      ran while a change was being prepared. \n It is a closed set
+                      rather than a free string because the rules that read it have
+                      to tell \"failed\" from \"never run\": a field nobody filled
+                      in would otherwise read as success, and a reviewer would approve
+                      something nothing checked."
+                    enum:
+                    - passed
+                    - failed
+                    - not-run
+                    type: string
+                  policy:
+                    description: "EvidenceResult is the outcome of one check the platform
+                      ran while a change was being prepared. \n It is a closed set
+                      rather than a free string because the rules that read it have
+                      to tell \"failed\" from \"never run\": a field nobody filled
+                      in would otherwise read as success, and a reviewer would approve
+                      something nothing checked."
+                    enum:
+                    - passed
+                    - failed
+                    - not-run
+                    type: string
+                  quota:
+                    description: EvidenceQuota is the estimated cost of a change against
+                      what the space has left, so an over-budget change is refused
+                      before it is applied.
+                    properties:
+                      delta:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: ResourceList is a set of (resource name, quantity)
+                          pairs.
+                        type: object
+                      remaining:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: ResourceList is a set of (resource name, quantity)
+                          pairs.
+                        type: object
+                    type: object
+                  sandboxUID:
+                    description: SandboxUID must equal ChangeSet.SandboxUID.
+                    type: string
+                  smokeTest:
+                    description: "EvidenceResult is the outcome of one check the platform
+                      ran while a change was being prepared. \n It is a closed set
+                      rather than a free string because the rules that read it have
+                      to tell \"failed\" from \"never run\": a field nobody filled
+                      in would otherwise read as success, and a reviewer would approve
+                      something nothing checked."
+                    enum:
+                    - passed
+                    - failed
+                    - not-run
+                    type: string
+                type: object
+              groupRef:
+                description: 'GroupRef points at one resource group in one cluster.
+                  It carries the UID because that, and not the name, is the scope
+                  key: a name can be deleted and recreated, a UID cannot, so recreating
+                  a name inherits nothing.'
+                properties:
+                  cluster:
+                    description: Cluster the group's members live in.
+                    type: string
+                  name:
+                    description: Name of the ResourceGroup.
+                    type: string
+                  namespace:
+                    description: Namespace the group and its members live in.
+                    type: string
+                  uid:
+                    description: UID of the ResourceGroup.
+                    type: string
+                required:
+                - cluster
+                - name
+                - namespace
+                - uid
+                type: object
+              idempotencyKey:
+                description: IdempotencyKey is the caller's key for this submission.
+                  It is stored so a retry can be recognised and answered with the
+                  recorded request instead of creating a second one.
+                type: string
+              sessionRef:
+                description: SessionRef names the AgentSession that produced the change.
+                  It carries the session UID, so a name deleted and recreated does
+                  not inherit the change requests of the session that held it.
+                properties:
+                  name:
+                    description: Name of the object.
+                    type: string
+                  namespace:
+                    description: Namespace the object lives in.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - name
+                - namespace
+                - uid
+                type: object
+              summary:
+                description: Summary is what the change does, in the words a reviewer
+                  reads first.
+                maxLength: 200
+                type: string
+            required:
+            - changeSet
+            - groupRef
+            - sessionRef
+            type: object
+          status:
+            description: ChangeRequestStatus defines the observed state of ChangeRequest.
+              The platform never lands a change itself, so Applied means a human landed
+              it through the channel that already owns those resources.
+            properties:
+              approvals:
+                description: Approvals is the ledger. It records who approved and
+                  when; a count would not let the rules answer whether the same person
+                  approved twice.
+                items:
+                  description: ApprovalRecord is one entry in an approval ledger.
+                    A ledger rather than a counter, because the rules have to answer
+                    "may this person approve again" and "are the approvers distinct",
+                    and a count cannot answer either.
+                  properties:
+                    at:
+                      description: At is when the approval was recorded.
+                      format: date-time
+                      type: string
+                    user:
+                      description: User is the platform user who approved.
+                      type: string
+                  required:
+                  - at
+                  - user
+                  type: object
+                type: array
+              conditions:
+                items:
+                  description: "Condition contains details for one aspect of the current
+                    state of this API Resource. --- This struct is intended for direct
+                    use as an array at the field path .status.conditions.  For example,
+                    \n \ttype FooStatus struct{ \t    // Represents the observations
+                    of a foo's current state. \t    // Known .status.conditions.type
+                    are: \"Available\", \"Progressing\", and \"Degraded\" \t    //
+                    +patchMergeKey=type \t    // +patchStrategy=merge \t    // +listType=map
+                    \t    // +listMapKey=type \t    Conditions []metav1.Condition
+                    `json:\"conditions,omitempty\" patchStrategy:\"merge\" patchMergeKey:\"type\"
+                    protobuf:\"bytes,1,rep,name=conditions\"` \n \t    // other fields
+                    \t}"
+                  properties:
+                    lastTransitionTime:
+                      description: lastTransitionTime is the last time the condition
+                        transitioned from one status to another. This should be when
+                        the underlying condition changed.  If that is not known, then
+                        using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: message is a human readable message indicating
+                        details about the transition. This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration represents the .metadata.generation
+                        that the condition was set based upon. For instance, if .metadata.generation
+                        is currently 12, but the .status.conditions[x].observedGeneration
+                        is 9, the condition is out of date with respect to the current
+                        state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: reason contains a programmatic identifier indicating
+                        the reason for the condition's last transition. Producers
+                        of specific condition types may define expected values and
+                        meanings for this field, and whether the values are considered
+                        a guaranteed API. The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                        --- Many .condition.type values are consistent across resources
+                        like Available, but because arbitrary conditions can be useful
+                        (see .node.status.conditions), the ability to deconflict is
+                        important. The regex it matches is (dns1123SubdomainFmt/)?(qualifiedNameFmt)
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              landedBy:
+                description: LandedBy records the human who landed the change, once
+                  it is Applied.
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: ChangeRequestPhase is the observed phase of a change
+                  request.
+                enum:
+                - Pending
+                - Accepted
+                - Rejected
+                - Applied
+                - Cancelled
+                type: string
+              requester:
+                description: Requester is the session's owner, taken from the session
+                  rather than from the request, because the requester's own approval
+                  never counts.
+                type: string
+              requiredApprovers:
+                description: RequiredApprovers is how many distinct approvers this
+                  change needs. It is computed from the group's environment when the
+                  request is created, and stored so a later environment change does
+                  not silently move the bar for a request already under review.
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: []
+  storedVersions: []

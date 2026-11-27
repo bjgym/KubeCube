@@ -1,0 +1,345 @@
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.4.1
+  creationTimestamp: null
+  name: agentpermissions.app.kubecube.io
+spec:
+  group: app.kubecube.io
+  names:
+    categories:
+    - kubecube
+    kind: AgentPermission
+    listKind: AgentPermissionList
+    plural: agentpermissions
+    singular: agentpermission
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.effect
+      name: Effect
+      type: string
+    - jsonPath: .spec.source
+      name: Source
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.ttl
+      name: Expires
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: AgentPermission is the Schema for the agentpermissions API
+        properties:
+          apiVersion:
+            description: 'APIVersion defines the versioned schema of this representation
+              of an object. Servers should convert recognized schemas to the latest
+              internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources'
+            type: string
+          kind:
+            description: 'Kind is a string value representing the REST resource this
+              object represents. Servers may infer this from the endpoint the client
+              submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds'
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AgentPermissionSpec defines the desired state of AgentPermission
+            properties:
+              cluster:
+                description: Cluster the authorized objects live in. One authorization
+                  covers one cluster and the namespaces of one project.
+                type: string
+              effect:
+                description: "PermissionEffect is what an authorization does when
+                  it matches. \n Deny exists as a value rather than as an absence
+                  because a narrower refusal has to be expressible: \"everything this
+                  group holds except this object\" has no allow-only spelling, and
+                  an operator writing one needs a way to say it."
+                enum:
+                - Allow
+                - Deny
+                type: string
+              groupRef:
+                description: GroupRef makes this a group-scoped authorization. A Baseline
+                  is always one of these, and it is evaluated against the group's
+                  live members rather than against a copy taken when the session started.
+                properties:
+                  cluster:
+                    description: Cluster the group's members live in.
+                    type: string
+                  name:
+                    description: Name of the ResourceGroup.
+                    type: string
+                  namespace:
+                    description: Namespace the group and its members live in.
+                    type: string
+                  uid:
+                    description: UID of the ResourceGroup.
+                    type: string
+                required:
+                - cluster
+                - name
+                - namespace
+                - uid
+                type: object
+              namespaces:
+                description: Namespaces the authorization reaches. They must share
+                  the group's tenant and project, and a Baseline carries none because
+                  its members say where it reaches.
+                items:
+                  type: string
+                type: array
+              sessionRef:
+                description: SessionRef makes this a session-scoped authorization.
+                  Exactly one of GroupRef and SessionRef is set.
+                properties:
+                  name:
+                    description: Name of the object.
+                    type: string
+                  namespace:
+                    description: Namespace the object lives in.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - name
+                - namespace
+                - uid
+                type: object
+              source:
+                description: PermissionSource is where an authorization came from.
+                  A person creates a Manual one, a controller compiles the Baseline
+                  from the group's declared members, and an approved request produces
+                  a Request one. The source is what lets the platform refuse a hand-written
+                  grant the scope rules would never compile, and lets revocation treat
+                  the three differently.
+                enum:
+                - Baseline
+                - Manual
+                - Request
+                type: string
+              target:
+                description: 'PermissionTarget is which objects an authorization covers,
+                  expressed as the conditions a member object satisfies. The conditions
+                  are ANDed: an object must be in the namespace set, of a listed kind,
+                  carry the labels, carry the annotations and be one of the explicit
+                  objects, for every condition that is set. An unset condition constrains
+                  nothing.'
+                properties:
+                  kinds:
+                    description: 'Kinds are fully qualified types, "apps/v1/Deployment"
+                      or "v1/ConfigMap". A kind alone would not identify a type: two
+                      API groups can carry the same kind.'
+                    items:
+                      type: string
+                    type: array
+                  matchAnnotations:
+                    additionalProperties:
+                      type: string
+                    description: MatchAnnotations narrows by annotation, after the
+                      read. Kubernetes has no annotation selector, so a result filtered
+                      this way is marked as filtered rather than claimed to be exact.
+                    type: object
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: MatchLabels narrows by label selector.
+                    type: object
+                  objects:
+                    description: Objects names explicit objects, the most specific
+                      condition there is.
+                    items:
+                      description: 'TargetObject names one object an authorization
+                        or a request is about. Unlike ObjectRef it carries the API
+                        version, because a kind alone does not identify a type: the
+                        same kind can exist in two API groups.'
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the fully qualified version,
+                            for example apps/v1.
+                          type: string
+                        kind:
+                          description: Kind of the object.
+                          type: string
+                        name:
+                          description: Name of the object.
+                          type: string
+                        namespace:
+                          type: string
+                      type: object
+                    type: array
+                type: object
+              tools:
+                description: 'Tools is the subset of the group-reading tools this
+                  authorization allows. Sandbox writes and session control are not
+                  authorizable: the first is decided by the session''s mode and the
+                  second belongs to the session itself.'
+                items:
+                  description: "ToolName is one MCP tool a session may be granted.
+                    \n The list is the whole catalogue: a tool a session asks for
+                    but this enum does not carry would be refused by the API server
+                    rather than by the code that checks it, which is the failure worth
+                    avoiding. The names are grouped the way the authorization rules
+                    read them — session control, group reads, sandbox writes, submission
+                    — because a session's allowlist is a subset of this one list whatever
+                    class each name belongs to."
+                  enum:
+                  - list_group_resources
+                  - list_permissions
+                  - describe_group
+                  - request_permission
+                  - get_request
+                  - list_requests
+                  - await_request
+                  - cancel_request
+                  - get_resource
+                  - get_events
+                  - get_logs
+                  - render_member
+                  - validate_change
+                  - list_chart_versions
+                  - sandbox_apply
+                  - sandbox_rollback
+                  - run_smoke_test
+                  - destroy_sandbox
+                  - propose_change
+                  type: string
+                type: array
+              ttl:
+                description: TTL bounds the authorization's life. A request-derived
+                  authorization may not outlive the session that asked for it.
+                type: string
+            required:
+            - cluster
+            - effect
+            - source
+            type: object
+          status:
+            description: AgentPermissionStatus defines the observed state of AgentPermission
+            properties:
+              absorbedBy:
+                description: AbsorbedBy names the wider authorization that covers
+                  this one. Absorption changes what a list shows and what the auto-approval
+                  rule considers; it does not change what this authorization allows.
+                type: string
+              absorbedCount:
+                description: AbsorbedCount is how many narrower authorizations this
+                  one covers.
+                type: integer
+              conditions:
+                items:
+                  description: "Condition contains details for one aspect of the current
+                    state of this API Resource. --- This struct is intended for direct
+                    use as an array at the field path .status.conditions.  For example,
+                    \n \ttype FooStatus struct{ \t    // Represents the observations
+                    of a foo's current state. \t    // Known .status.conditions.type
+                    are: \"Available\", \"Progressing\", and \"Degraded\" \t    //
+                    +patchMergeKey=type \t    // +patchStrategy=merge \t    // +listType=map
+                    \t    // +listMapKey=type \t    Conditions []metav1.Condition
+                    `json:\"conditions,omitempty\" patchStrategy:\"merge\" patchMergeKey:\"type\"
+                    protobuf:\"bytes,1,rep,name=conditions\"` \n \t    // other fields
+                    \t}"
+                  properties:
+                    lastTransitionTime:
+                      description: lastTransitionTime is the last time the condition
+                        transitioned from one status to another. This should be when
+                        the underlying condition changed.  If that is not known, then
+                        using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: message is a human readable message indicating
+                        details about the transition. This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration represents the .metadata.generation
+                        that the condition was set based upon. For instance, if .metadata.generation
+                        is currently 12, but the .status.conditions[x].observedGeneration
+                        is 9, the condition is out of date with respect to the current
+                        state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: reason contains a programmatic identifier indicating
+                        the reason for the condition's last transition. Producers
+                        of specific condition types may define expected values and
+                        meanings for this field, and whether the values are considered
+                        a guaranteed API. The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                        --- Many .condition.type values are consistent across resources
+                        like Available, but because arbitrary conditions can be useful
+                        (see .node.status.conditions), the ability to deconflict is
+                        important. The regex it matches is (dns1123SubdomainFmt/)?(qualifiedNameFmt)
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: PermissionPhase is the observed phase of one authorization.
+                enum:
+                - Pending
+                - Active
+                - Expired
+                - Revoked
+                type: string
+              resolved:
+                description: 'PermissionResolved is a preview of what an authorization
+                  covers. It is computed for a reviewer and for audit, and it is never
+                  the basis of a decision: the decision is taken against live objects.'
+                properties:
+                  namespaces:
+                    type: integer
+                  objects:
+                    type: integer
+                  truncated:
+                    description: Truncated says the count stopped at a bound rather
+                      than covering everything that matched.
+                    type: boolean
+                type: object
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: []
+  storedVersions: []

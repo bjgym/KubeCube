@@ -36,6 +36,11 @@ func obj(apiVersion, kind, namespace, name string, labels map[string]string) *un
 		"kind":       kind,
 		"metadata": map[string]interface{}{
 			"name": name,
+			// A real object always has a UID, and setOwner below writes the same
+			// value into the owner reference. Fixtures that left it out would
+			// make an ownerReference point at a name without saying which object
+			// holds it, which is the case the closure walk now refuses.
+			"uid": name + "-uid",
 		},
 	}}
 	if namespace != "" {
@@ -331,13 +336,60 @@ func TestOwnerGraphIndexesOwnerReferencesTheOtherWayRound(t *testing.T) {
 	}
 }
 
+// A Deployment deleted and recreated under the same name is a different object.
+// A ReplicaSet still pointing at the old UID belongs to the object that no
+// longer exists, so it must not be inferred into the group the new Deployment
+// was declared into: inheriting through a reused name is the accident this
+// check exists for.
+func TestClosureDoesNotFollowAReusedOwnerName(t *testing.T) {
+	deployment := obj("apps/v1", "Deployment", groupNS, "web", map[string]string{Label: groupUID})
+	replicaset := obj("apps/v1", "ReplicaSet", groupNS, "web-6d4f", nil)
+	setOwnerWithUID(replicaset, "apps/v1", "Deployment", "web", "an-older-deployment-uid")
+
+	graph := NewOwnerGraph([]*unstructured.Unstructured{deployment, replicaset})
+
+	members, conflicts := Closure([]Ref{RefOf(deployment)}, groupUID, graph)
+	if len(conflicts) != 0 {
+		t.Fatalf("conflicts = %v, want none", conflicts)
+	}
+	if len(members) != 0 {
+		t.Fatalf("members = %v, want the ReplicaSet left out: its owner UID is not this Deployment", members)
+	}
+}
+
+// A reference written without a UID cannot be checked against one, and refusing
+// it would drop every derived member of a group whose manifests omit the field.
+// The walk therefore falls back to the name, and only a reference that names a
+// different UID is refused.
+func TestClosureFollowsAnOwnerReferenceWithoutAUID(t *testing.T) {
+	deployment := obj("apps/v1", "Deployment", groupNS, "web", map[string]string{Label: groupUID})
+	replicaset := obj("apps/v1", "ReplicaSet", groupNS, "web-6d4f", nil)
+	setOwnerWithoutUID(replicaset, "apps/v1", "Deployment", "web")
+
+	graph := NewOwnerGraph([]*unstructured.Unstructured{deployment, replicaset})
+
+	members, _ := Closure([]Ref{RefOf(deployment)}, groupUID, graph)
+	if len(members) != 1 || members[0].Ref != RefOf(replicaset) {
+		t.Fatalf("members = %v, want the ReplicaSet derived through the name", members)
+	}
+}
+
 func setOwner(child *unstructured.Unstructured, apiVersion, kind, name string) {
-	_ = unstructured.SetNestedSlice(child.Object, []interface{}{
-		map[string]interface{}{
-			"apiVersion": apiVersion,
-			"kind":       kind,
-			"name":       name,
-			"uid":        name + "-uid",
-		},
-	}, "metadata", "ownerReferences")
+	setOwnerWithUID(child, apiVersion, kind, name, name+"-uid")
+}
+
+func setOwnerWithUID(child *unstructured.Unstructured, apiVersion, kind, name, uid string) {
+	reference := map[string]interface{}{
+		"apiVersion": apiVersion,
+		"kind":       kind,
+		"name":       name,
+	}
+	if uid != "" {
+		reference["uid"] = uid
+	}
+	_ = unstructured.SetNestedSlice(child.Object, []interface{}{reference}, "metadata", "ownerReferences")
+}
+
+func setOwnerWithoutUID(child *unstructured.Unstructured, apiVersion, kind, name string) {
+	setOwnerWithUID(child, apiVersion, kind, name, "")
 }

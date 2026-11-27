@@ -39,16 +39,33 @@ type Graph interface {
 // owner, so the graph indexes them the other way round. An owner reference
 // carries no namespace, and Kubernetes requires an owner to be in the same
 // namespace as the object it owns, so the child's namespace is the owner's.
+//
+// A Ref names an object, and a name can be deleted and created again, so an
+// owner reference also carries the owner's UID. The graph keeps that UID beside
+// each edge and compares it with the UID of the object the walk is at: a child
+// whose owner was replaced by a new object holding the same name is not
+// reachable from the new owner. UIDs do not enter Ref itself, because a Ref is
+// also built from a route where no object was read, and equality there is what
+// lets an authorization match a member.
 type OwnerGraph struct {
-	children map[Ref][]Ref
+	children map[Ref][]ownerEdge
 	declared map[Ref]string
+	uids     map[Ref]string
+}
+
+// ownerEdge is one child reachable from an owner, with the UID the owner
+// reference named.
+type ownerEdge struct {
+	ownerUID string
+	child    Ref
 }
 
 // NewOwnerGraph indexes a set of objects by what each one owns.
 func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 	g := &OwnerGraph{
-		children: make(map[Ref][]Ref, len(objs)),
+		children: make(map[Ref][]ownerEdge, len(objs)),
 		declared: make(map[Ref]string, len(objs)),
+		uids:     make(map[Ref]string, len(objs)),
 	}
 
 	for _, obj := range objs {
@@ -57,6 +74,9 @@ func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 		}
 
 		child := RefOf(obj)
+		if uid := string(obj.GetUID()); uid != "" {
+			g.uids[child] = uid
+		}
 		if uid, ok := GroupOf(obj); ok {
 			g.declared[child] = uid
 		}
@@ -68,7 +88,10 @@ func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 				Namespace:  child.Namespace,
 				Name:       owner.Name,
 			}
-			g.children[parent] = append(g.children[parent], child)
+			g.children[parent] = append(g.children[parent], ownerEdge{
+				ownerUID: string(owner.UID),
+				child:    child,
+			})
 		}
 	}
 
@@ -76,7 +99,25 @@ func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 }
 
 func (g *OwnerGraph) Owners(ref Ref) []Ref {
-	return g.children[ref]
+	edges := g.children[ref]
+	if len(edges) == 0 {
+		return nil
+	}
+
+	ownerUID, ownerKnown := g.uids[ref]
+
+	out := make([]Ref, 0, len(edges))
+	for _, edge := range edges {
+		// The reference names a UID only sometimes (a manifest written by hand
+		// may omit it), and the graph knows the owner's UID only when the owner
+		// itself was listed. When both are known they have to agree; a
+		// disagreement means the name was reused by a different object.
+		if edge.ownerUID != "" && ownerKnown && edge.ownerUID != ownerUID {
+			continue
+		}
+		out = append(out, edge.child)
+	}
+	return out
 }
 
 func (g *OwnerGraph) Group(ref Ref) (string, bool) {

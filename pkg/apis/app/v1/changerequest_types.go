@@ -22,14 +22,15 @@ import (
 )
 
 // ChangeRequestPhase is the observed phase of a change request.
-// +kubebuilder:validation:Enum=Pending;Accepted;Rejected;Applied
+// +kubebuilder:validation:Enum=Pending;Accepted;Rejected;Applied;Cancelled
 type ChangeRequestPhase string
 
 const (
-	ChangeRequestPhasePending  ChangeRequestPhase = "Pending"
-	ChangeRequestPhaseAccepted ChangeRequestPhase = "Accepted"
-	ChangeRequestPhaseRejected ChangeRequestPhase = "Rejected"
-	ChangeRequestPhaseApplied  ChangeRequestPhase = "Applied"
+	ChangeRequestPhasePending   ChangeRequestPhase = "Pending"
+	ChangeRequestPhaseAccepted  ChangeRequestPhase = "Accepted"
+	ChangeRequestPhaseRejected  ChangeRequestPhase = "Rejected"
+	ChangeRequestPhaseApplied   ChangeRequestPhase = "Applied"
+	ChangeRequestPhaseCancelled ChangeRequestPhase = "Cancelled"
 )
 
 // EvidenceResult is the outcome of one check the platform ran while a change
@@ -55,13 +56,24 @@ const (
 
 // ChangeSet is the validated set of manifests a session proposes to land.
 type ChangeSet struct {
-	// ConfigMapRef names the ConfigMap in the group's namespace that holds the
+	// Namespace holds the ConfigMap. It is the session's sandbox rather than
+	// the group's namespace, because that is where the executor records what it
+	// applied; a bare name would not locate it.
+	Namespace string `json:"namespace"`
+
+	// ConfigMapRef names the ConfigMap in that namespace that holds the
 	// normalized manifests.
 	ConfigMapRef string `json:"configMapRef"`
 
 	// Digest is the hash of that content, so a reviewer approves exactly what
 	// was validated rather than whatever the ConfigMap holds later.
 	Digest string `json:"digest"`
+
+	// SandboxUID is the sandbox the manifests were validated in. It is part of
+	// the identity because the same change set name can exist in another
+	// session's sandbox.
+	// +optional
+	SandboxUID string `json:"sandboxUID,omitempty"`
 }
 
 // EvidenceQuota is the estimated cost of a change against what the space has
@@ -75,7 +87,19 @@ type EvidenceQuota struct {
 }
 
 // Evidence is what the session proved before asking a human to land a change.
+//
+// It is bound to one change set: the digest and sandbox UID here must equal the
+// ones on ChangeSet, which is what stops a reviewer approving one set of
+// manifests while reading the checks for another.
 type Evidence struct {
+	// Digest must equal ChangeSet.Digest.
+	// +optional
+	Digest string `json:"digest,omitempty"`
+
+	// SandboxUID must equal ChangeSet.SandboxUID.
+	// +optional
+	SandboxUID string `json:"sandboxUID,omitempty"`
+
 	// +optional
 	DryRun EvidenceResult `json:"dryRun,omitempty"`
 
@@ -93,13 +117,31 @@ type Evidence struct {
 type ChangeRequestSpec struct {
 	GroupRef GroupRef `json:"groupRef"`
 
-	// SessionRef names the AgentSession that produced the change.
-	SessionRef string `json:"sessionRef"`
+	// SessionRef names the AgentSession that produced the change. It carries
+	// the session UID, so a name deleted and recreated does not inherit the
+	// change requests of the session that held it.
+	SessionRef ObjectRef `json:"sessionRef"`
+
+	// Summary is what the change does, in the words a reviewer reads first.
+	// +kubebuilder:validation:MaxLength=200
+	// +optional
+	Summary string `json:"summary,omitempty"`
 
 	ChangeSet ChangeSet `json:"changeSet"`
 
 	// +optional
 	Evidence Evidence `json:"evidence,omitempty"`
+
+	// IdempotencyKey is the caller's key for this submission. It is stored so a
+	// retry can be recognised and answered with the recorded request instead of
+	// creating a second one.
+	// +optional
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+
+	// ArgsDigest is the hash of the normalized arguments. A retry with the same
+	// key but different arguments is a conflict, not a replay.
+	// +optional
+	ArgsDigest string `json:"argsDigest,omitempty"`
 }
 
 // ChangeRequestStatus defines the observed state of ChangeRequest. The platform
@@ -108,6 +150,23 @@ type ChangeRequestSpec struct {
 type ChangeRequestStatus struct {
 	// +optional
 	Phase ChangeRequestPhase `json:"phase,omitempty"`
+
+	// Requester is the session's owner, taken from the session rather than from
+	// the request, because the requester's own approval never counts.
+	// +optional
+	Requester string `json:"requester,omitempty"`
+
+	// Approvals is the ledger. It records who approved and when; a count would
+	// not let the rules answer whether the same person approved twice.
+	// +optional
+	Approvals []ApprovalRecord `json:"approvals,omitempty"`
+
+	// RequiredApprovers is how many distinct approvers this change needs. It is
+	// computed from the group's environment when the request is created, and
+	// stored so a later environment change does not silently move the bar for a
+	// request already under review.
+	// +optional
+	RequiredApprovers int `json:"requiredApprovers,omitempty"`
 
 	// LandedBy records the human who landed the change, once it is Applied.
 	// +optional
@@ -129,7 +188,7 @@ type ChangeRequestStatus struct {
 // ChangeRequest is the Schema for the changerequests API
 // +kubebuilder:resource:categories="kubecube",scope="Namespaced"
 // +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.spec.groupRef.name`
-// +kubebuilder:printcolumn:name="Session",type=string,JSONPath=`.spec.sessionRef`
+// +kubebuilder:printcolumn:name="Session",type=string,JSONPath=`.spec.sessionRef.name`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 type ChangeRequest struct {
@@ -147,4 +206,8 @@ type ChangeRequestList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ChangeRequest `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&ChangeRequest{}, &ChangeRequestList{})
 }
