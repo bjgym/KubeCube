@@ -487,8 +487,12 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 				continue
 			}
 
-			// only care about ns under project that the userName can see
-			if !transition.UserBelongsToTenant(user, tenant) && !transition.UserBelongsToProject(user, project) {
+			// only care about ns under project that the userName can see; a
+			// platform administrator sees the whole tree, as it does below for
+			// the namespaces the platform does not own.
+			if !userv1.IsPlatformAdmin(user) &&
+				!transition.UserBelongsToTenant(user, tenant) &&
+				!transition.UserBelongsToProject(user, project) {
 				continue
 			}
 
