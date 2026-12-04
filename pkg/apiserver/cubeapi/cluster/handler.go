@@ -408,11 +408,13 @@ type respBody struct {
 	Unmanaged bool `json:"unmanaged,omitempty"`
 }
 
-// getSubNamespaces list sub namespace by tenant
+// getSubNamespaces lists every namespace the caller can see: managed tenant,
+// project and space namespaces, plus unowned namespaces for platform admins.
 // @Summary Get sub namespace
 // @Description get sub namespaces by tenant
 // @Tags cluster
 // @Param tenant query string false "list sub namespaces by tenant"
+// @Param cluster query string false "list sub namespaces in the given cluster"
 // @Success 200 {object} map[string]interface{} "{"items":[{"namespace":"ns-3","cluster":"member-1","project":"project-2","namespaceBody":{"metadata":{"name":"ns-3","uid":"8b557f42-dcda-4555-bfba-4bc448b4d66f","resourceVersion":"862129","creationTimestamp":"2022-04-28T08:18:35Z","labels":{"hnc.x-k8s.io/included-namespace":"true","kubecube-project-project-2.tree.hnc.x-k8s.io/depth":"1","kubecube-tenant-tenant-2.tree.hnc.x-k8s.io/depth":"2","kubecube.hnc.x-k8s.io/project":"project-2","kubecube.hnc.x-k8s.io/tenant":"tenant-2","kubernetes.io/metadata.name":"ns-3","ns-3.tree.hnc.x-k8s.io/depth":"0"},"annotations":{"hnc.x-k8s.io/subnamespace-of":"kubecube-project-project-2"},"managedFields":[{"manager":"manager","operation":"Update","apiVersion":"v1","time":"2022-05-06T03:33:37Z","fieldsType":"FieldsV1","fieldsV1":{"f:metadata":{"f:annotations":{".":{},"f:hnc.x-k8s.io/subnamespace-of":{}},"f:labels":{".":{},"f:kubecube-project-project-2.tree.hnc.x-k8s.io/depth":{},"f:kubecube-tenant-tenant-2.tree.hnc.x-k8s.io/depth":{},"f:kubecube.hnc.x-k8s.io/project":{},"f:kubecube.hnc.x-k8s.io/tenant":{},"f:kubernetes.io/metadata.name":{},"f:ns-3.tree.hnc.x-k8s.io/depth":{}}}}}]},"spec":{"finalizers":["kubernetes"]},"status":{"phase":"Active"}}},{"namespace":"ns-2","cluster":"member-2","project":"project-2","namespaceBody":{"metadata":{"name":"ns-2","uid":"8924ca69-c309-4e94-a55b-893b21ffde17","resourceVersion":"2270","creationTimestamp":"2022-04-28T08:18:23Z","labels":{"hnc.x-k8s.io/included-namespace":"true","kubecube-project-project-2.tree.hnc.x-k8s.io/depth":"1","kubecube-tenant-tenant-2.tree.hnc.x-k8s.io/depth":"2","kubecube.hnc.x-k8s.io/project":"project-2","kubecube.hnc.x-k8s.io/tenant":"tenant-2","kubernetes.io/metadata.name":"ns-2","ns-2.tree.hnc.x-k8s.io/depth":"0"},"annotations":{"hnc.x-k8s.io/subnamespace-of":"kubecube-project-project-2"},"managedFields":[{"manager":"manager","operation":"Update","apiVersion":"v1","time":"2022-04-28T08:18:23Z","fieldsType":"FieldsV1","fieldsV1":{"f:metadata":{"f:annotations":{".":{},"f:hnc.x-k8s.io/subnamespace-of":{}},"f:labels":{".":{},"f:kubecube-project-project-2.tree.hnc.x-k8s.io/depth":{},"f:kubecube-tenant-tenant-2.tree.hnc.x-k8s.io/depth":{},"f:kubecube.hnc.x-k8s.io/project":{},"f:kubecube.hnc.x-k8s.io/tenant":{},"f:kubernetes.io/metadata.name":{},"f:ns-2.tree.hnc.x-k8s.io/depth":{}}}}}]},"spec":{"finalizers":["kubernetes"]},"status":{"phase":"Active"}}}],"total":2}"
 // @Failure 500 {object} errcode.ErrorInfo
 // @Router /api/v1/cube/clusters/subnamespaces  [get]
@@ -425,6 +427,15 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	clusters := multicluster.Interface().FuzzyCopy()
+	requestedCluster := c.Query("cluster")
+	if requestedCluster != "" {
+		cluster, ok := clusters[requestedCluster]
+		if !ok {
+			response.FailReturn(c, errcode.BadRequest(fmt.Errorf("cluster %v not found", requestedCluster)))
+			return
+		}
+		clusters = map[string]*multicluster.FuzzyCluster{requestedCluster: cluster}
+	}
 
 	userName := c.Query("user")
 	if len(userName) == 0 {
@@ -467,21 +478,13 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 				continue
 			}
 
-			// keep only the project's spaces: the project's own namespace is
-			// owned by the same project, but it is not a space
-			if level, ok := ownership.LevelOf(&ns); !ok || level != ownership.LevelSpace {
-				continue
-			}
-
-			project, ok := ownership.ProjectOf(&ns)
-			if !ok {
-				continue
-			}
-
+			// The console's namespace inventory includes every managed level:
+			// tenant, project and space, plus the unowned namespaces below.
 			tenant, ok := ownership.TenantOf(&ns)
 			if !ok {
 				continue
 			}
+			project, _ := ownership.ProjectOf(&ns)
 
 			if fuzzyName != "" && !strings.Contains(ns.Name, fuzzyName) {
 				continue
