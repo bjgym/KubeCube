@@ -52,6 +52,6 @@ assert_has "web" "$allowed" "an allowed read answers through MCP"
 # await through MCP is capped at 25 seconds; the transport must not hold a caller
 # longer than the platform's own bound.
 started=$(date +%s)
-mcp_tool "$SESSION_TOKEN" await_request '{"requestId":"pr-does-not-exist","timeoutSeconds":25}' 5 >/dev/null
+mcp_tool "$SESSION_TOKEN" await_request '{"id":"pr-does-not-exist","timeoutSeconds":25}' 5 >/dev/null
 took=$(($(date +%s) - started))
 [ "$took" -le 35 ] && pass "await through MCP respected its bound (took ${took}s)" || fail "await through MCP took ${took}s"
