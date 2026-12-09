@@ -554,12 +554,24 @@ func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
 		t.Fatalf("GET permission requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}
 	var list struct {
-		Total int                       `json:"total"`
-		Items []appv1.PermissionRequest `json:"items"`
+		Total int           `json:"total"`
+		Items []requestView `json:"items"`
 	}
 	decodeAnswer(t, recorder.Body.Bytes(), &list)
-	if list.Total != 1 || list.Items[0].Status.RequiredApprovers != 2 {
-		t.Errorf("list = %+v, want the pending request with its required approvers", list)
+	if list.Total != 1 {
+		t.Fatalf("list = %+v, want the pending request", list)
+	}
+	// A caller who may grant the scope decides it, and the response says so:
+	// the console renders its approval buttons from this field, not from its own
+	// copy of the rule.
+	if got := list.Items[0].Access; got != VisibilityDecide.String() {
+		t.Errorf("access = %q, want %q", got, VisibilityDecide.String())
+	}
+	if !list.Items[0].Decidable {
+		t.Errorf("decidable = false, want true for a caller who may grant the scope")
+	}
+	if list.Items[0].Request.Status.RequiredApprovers != 2 {
+		t.Errorf("required approvers = %d, want 2", list.Items[0].Request.Status.RequiredApprovers)
 	}
 
 	other := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Approved", testUser, nil)
@@ -572,16 +584,27 @@ func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
 	}
 }
 
-func TestPermissionRequestAPIWithoutTheRightIs403(t *testing.T) {
+// A caller with no relation to any request sees an empty queue rather than a
+// refusal. The list is a reverse lookup now: "nothing for you" is an answer, and
+// answering 403 instead is what used to make a platform administrator's page fail
+// to load at all.
+func TestListPermissionRequestsWithoutAnyRelationIsEmpty(t *testing.T) {
 	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
 	withAuthorize(t, func(context.Context, string, string, authorizer.Attributes) error {
-		return errors.New("the caller may not review permissions")
+		return errors.New("the caller may not grant this scope")
 	})
 	router := newManualRouter()
 
 	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace, testUser, nil)
-	if recorder.Code != http.StatusForbidden {
-		t.Fatalf("GET permission requests = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET permission requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var list struct {
+		Total int `json:"total"`
+	}
+	decodeAnswer(t, recorder.Body.Bytes(), &list)
+	if list.Total != 0 {
+		t.Errorf("list = %+v, want nothing visible to this caller", list)
 	}
 }
 

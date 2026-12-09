@@ -811,12 +811,12 @@ func getUserProjects(user *user.User, projectList *tenantv1.ProjectList, tenantA
 	return res
 }
 
-// getIdentity show a user identity of platform, tenant or project
+// getIdentity show a user identity of platform, tenant, project or reviewer
 // @Summary Show identity
-// @Description show a user identity of platform, tenant or project
+// @Description show a user identity of platform, tenant, project or reviewer
 // @Tags authorization
 // @Param user query string true "user name"
-// @Success 200 {object} map[string]bool "{"platformAdmin":true,"tenantAdmin":true,"projectAdmin":true}"
+// @Success 200 {object} map[string]bool "{"platformAdmin":true,"tenantAdmin":true,"projectAdmin":true,"reviewer":false}"
 // @Router /api/v1/cube/authorization/identities [get]
 func (h *handler) getIdentity(c *gin.Context) {
 	userName := c.Query("user")
@@ -838,6 +838,10 @@ func (h *handler) getIdentity(c *gin.Context) {
 	r["platformAdmin"] = isPlatformAdmin(u)
 	r["tenantAdmin"] = isTenantAdmin(u)
 	r["projectAdmin"] = isProjectAdmin(u)
+	// The reviewer is a fourth identity, not a weaker administrator: it opens the
+	// request centre and nothing else. The console's page policy names it
+	// separately so a reviewer never inherits an administrator's pages.
+	r["reviewer"] = isReviewer(u)
 
 	response.SuccessReturn(c, r)
 }

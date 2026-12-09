@@ -209,6 +209,21 @@ func isProjectAdmin(user *userv1.User) bool {
 	return res
 }
 
+// isReviewer reports whether the user holds a reviewer binding anywhere.
+//
+// A reviewer is neither a tenant nor a project administrator: the role carries
+// the request queue's read and status-write verbs and nothing else. The console
+// needs it as its own identity so that the request centre opens for the person
+// who decides requests without also opening every administrator page.
+func isReviewer(user *userv1.User) bool {
+	for _, binding := range user.Spec.ScopeBindings {
+		if binding.Role == constants.Reviewer {
+			return true
+		}
+	}
+	return false
+}
+
 func isAllowedAccess(rbac rbac.Interface, user, resource, namespace string, auth mapping.VerbRepresent) bool {
 	read, write, res1, res2 := false, false, true, true
 

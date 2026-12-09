@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -239,5 +240,67 @@ func TestDeletingABindingNeedsTheSameAuthority(t *testing.T) {
 	recorder := call(h, http.MethodDelete, "/bindings?name=carol-t2&namespace=kubecube", "alice", "", h.deleteBinds)
 	if recorder.Code != http.StatusForbidden {
 		t.Errorf("status = %d (%s), want 403", recorder.Code, recorder.Body.String())
+	}
+}
+
+// The console has to tell a reviewer apart from an administrator: the request
+// centre is the reviewer's page, and the administrator pages are not. One
+// identity bit answers that, and it is read from the binding the platform's
+// member page already writes.
+func TestAReviewerIsItsOwnIdentity(t *testing.T) {
+	reviewer := &userv1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "rev"},
+		Spec: userv1.UserSpec{
+			ScopeBindings: []userv1.ScopeBinding{
+				{ScopeType: userv1.TenantScope, ScopeName: "t1", Role: constants.Reviewer},
+			},
+		},
+	}
+
+	tests := []struct {
+		name     string
+		caller   string
+		identity map[string]bool
+	}{
+		{
+			name:     "a reviewer is a reviewer and nothing else",
+			caller:   "rev",
+			identity: map[string]bool{"platformAdmin": false, "tenantAdmin": false, "projectAdmin": false, "reviewer": true},
+		},
+		{
+			name:     "a tenant administrator is not a reviewer",
+			caller:   "alice",
+			identity: map[string]bool{"platformAdmin": false, "tenantAdmin": true, "projectAdmin": false, "reviewer": false},
+		},
+		{
+			name:     "a platform administrator is not a reviewer either",
+			caller:   "root",
+			identity: map[string]bool{"platformAdmin": true, "tenantAdmin": false, "projectAdmin": false, "reviewer": false},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHandlerFor(t, reviewer, tenantMember("alice", "t1"), platformAdmin("root"))
+
+			recorder := call(h, http.MethodGet, "/identities?user="+tt.caller, tt.caller, "", h.getIdentity)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d (%s), want 200", recorder.Code, recorder.Body.String())
+			}
+
+			// The response is the platform's envelope; the payload is what the
+			// console reads, so the assertion is on the whole set of bits rather
+			// than on one key that happens to be true.
+			body := recorder.Body.String()
+			for key, want := range tt.identity {
+				got := regexp.MustCompile(`"` + key + `":(true|false)`).FindStringSubmatch(body)
+				if got == nil {
+					t.Fatalf("the answer names no %s: %s", key, body)
+				}
+				if (got[1] == "true") != want {
+					t.Errorf("%s = %s, want %v", key, got[1], want)
+				}
+			}
+		})
 	}
 }

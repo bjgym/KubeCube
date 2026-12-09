@@ -710,11 +710,20 @@ func sessionHasTool(session appv1.AgentSession, tool appv1.ToolName) bool {
 	return false
 }
 
-// listPermissionRequests answers the requests in one namespace.
+// listPermissionRequests answers the requests one caller has a relation to.
 //
-// The list is what a reviewer works from, so it is authorized as a list rather
-// than per object: the console's RBAC is the boundary, and a reviewer who may not
-// list the namespace may not see the queue at all.
+// It is a reverse lookup rather than a namespace query: the question a reviewer
+// asks is "what may I decide?", and the question a platform administrator asks is
+// "what is stuck?", and neither of them is "give me a namespace's queue". The old
+// shape required the console to name a namespace and then answered 403 for
+// anybody without a queue of their own, which is how a platform administrator ended
+// up staring at a page that refused to load.
+//
+// Three answers come back per request (see visibilityOf): decide, readonly, or
+// nothing at all. A caller who may grant the requested scope decides it; a
+// platform administrator sees it and is told which tenant it belongs to, so it can
+// be routed to somebody who can decide it; the session's owner watches their own
+// request. Nothing else is listed.
 func (h *Handler) listPermissionRequests(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -722,37 +731,46 @@ func (h *Handler) listPermissionRequests(c *gin.Context) {
 	}
 	namespace := c.Query("namespace")
 
-	if !authorizeNow(c, constants.LocalCluster, user, constants.ListVerb, namespace, "permissionrequests", "") {
-		return
-	}
-
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
 		return
 	}
 
-	list := &appv1.PermissionRequestList{}
+	// A namespace narrows the scan when the console already knows where it is
+	// looking, but it is no longer required and it never decides visibility.
 	opts := []client.ListOption{}
 	if namespace != "" {
 		opts = append(opts, client.InNamespace(namespace))
 	}
+
+	list := &appv1.PermissionRequestList{}
 	if err := cli.Direct().List(c.Request.Context(), list, opts...); err != nil {
 		fail(c, http.StatusInternalServerError, "listing permission requests: %s", err.Error())
 		return
 	}
 
 	phase := c.Query("phase")
-	items := make([]appv1.PermissionRequest, 0, len(list.Items))
+	views := make([]requestView, 0, len(list.Items))
 	for i := range list.Items {
-		request := list.Items[i]
+		request := &list.Items[i]
 		if !phaseMatches(phase, string(request.Status.Phase)) {
 			continue
 		}
-		items = append(items, request)
+		access, why := visibilityOf(c.Request.Context(), user, request)
+		if access == VisibilityNone {
+			continue
+		}
+		views = append(views, requestView{
+			Request:   *request,
+			Access:    access.String(),
+			Tenant:    tenantOfRequest(c.Request.Context(), request),
+			Decidable: access == VisibilityDecide,
+			Why:       why,
+		})
 	}
 
-	succeed(c, listResult{Total: len(items), Items: items})
+	succeed(c, listResult{Total: len(views), Items: views})
 }
 
 // getPermissionRequest answers one permission request, with the preview and the
@@ -768,14 +786,29 @@ func (h *Handler) getPermissionRequest(c *gin.Context) {
 	if !found {
 		return
 	}
-	if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
-		return
+
+	// Reading one request is answered by the same rule as listing them: whoever
+	// may see it in the list may open it, and nobody else may. Asking only "may
+	// this person read permissionrequests" would let a platform administrator of
+	// one cluster open a tenant's queue while the list showed them nothing.
+	access, why := visibilityOf(c.Request.Context(), user, request)
+	if access == VisibilityNone {
+		if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
+			return
+		}
 	}
 
-	// The object is the answer, not a wrapper around it: its status carries the
-	// ledger and the required count a reviewer reads, and the console's detail
-	// page reads the object's own shape.
-	succeed(c, request)
+	// The object is the answer, not a wrapper around it, but the caller still
+	// needs to know whether they may decide it and which tenant it belongs to:
+	// the console renders that as the presence or absence of its approval
+	// buttons and as the routing hint an administrator reads.
+	succeed(c, requestView{
+		Request:   *request,
+		Access:    access.String(),
+		Tenant:    tenantOfRequest(c.Request.Context(), request),
+		Decidable: access == VisibilityDecide,
+		Why:       why,
+	})
 }
 
 // approvePermissionRequest records one person's approval.
@@ -802,6 +835,21 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 	namespace, name := c.Param("namespace"), c.Param("name")
 
 	if !authorizeNow(c, constants.LocalCluster, user, constants.UpdateVerb, namespace, "permissionrequests", "status") {
+		return
+	}
+
+	// Recording a decision is not the same permission as granting what it asks
+	// for. RBAC on the request object only says a person may edit its status; the
+	// ledger is what turns that edit into an authorization, so the caller has to
+	// be somebody who could write that authorization themselves. Without this
+	// check a reviewer bound anywhere could approve a request reaching a tenant
+	// they have no authority in.
+	request, found := readPermissionRequest(c, namespace, name)
+	if !found {
+		return
+	}
+	if can, why := grantsRequest(c.Request.Context(), user, request); !can {
+		fail(c, http.StatusForbidden, "%s", why)
 		return
 	}
 
@@ -922,6 +970,11 @@ func readPermissionRequest(c *gin.Context, namespace, name string) (*appv1.Permi
 }
 
 // resolvePermissionRequest previews what approving one request would grant.
+//
+// The preview is part of reading the request, not of deciding it: a platform
+// administrator routing a stuck request needs the size of what it asks for
+// before they know who to route it to. It is therefore gated by the same rule as
+// the detail answer rather than by the decision rule.
 func (h *Handler) resolvePermissionRequest(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -933,10 +986,15 @@ func (h *Handler) resolvePermissionRequest(c *gin.Context) {
 	if !found {
 		return
 	}
-	if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
-		return
+	if access, _ := visibilityOf(c.Request.Context(), user, request); access == VisibilityNone {
+		if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
+			return
+		}
 	}
 
+	// The preview is asked about the scope the request names, and it needs the
+	// tools as well: a scope without its tools is a different question from the
+	// one the approver is really answering.
 	preview, err := previewOf(c, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target)
 	if err != nil {
 		fail(c, http.StatusBadGateway, "previewing the request's scope: %s", err.Error())

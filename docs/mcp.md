@@ -59,6 +59,32 @@ approving twice is still one approval. An approval writes the ledger and answers
 202; the controller advances the phase, so a caller polls rather than waiting for
 the HTTP call to settle.
 
+## Who may see and who may decide
+
+Who can decide a request is derived from the scope it asks for rather than from
+the level the console happens to be looking at: a caller may decide a request
+when they could write the authorization that approving it would create, asked per
+requested namespace through the same RBAC boundary every other human route uses.
+The decision endpoint re-checks this before writing the ledger, so holding
+`permissionrequests/status` update is not by itself enough to approve.
+
+`GET /permissionrequests` answers that verdict per row instead of refusing the
+page, and it does not require a namespace. Each item is
+`{request, access, tenant, decidable, why}` where `access` is one of:
+
+| `access` | Who | The console |
+|---|---|---|
+| `decide` | A caller who may grant the requested scope | Shows 同意 and 驳回 |
+| `readonly` | A platform administrator, or the owner of the session that filed it | Shows the row, the tenant and `why`, and no decision buttons |
+| — | Everybody else | The row is not in the list at all |
+
+`why` carries the reason a weaker answer was given — which namespace the caller
+cannot grant in, or which requested tool an authorization may never carry — so an
+administrator who sees a stuck request knows who to route it to without reading
+the server log. `GET /permissionrequests/:namespace/:name` answers the same shape,
+and the preview sub-resource follows the same rule: reading a request includes
+previewing it, because the size of what it asks for is how it gets routed.
+
 ## Asynchronous results
 
 An agent action can outlive one HTTP call, so the answer is a receipt:
