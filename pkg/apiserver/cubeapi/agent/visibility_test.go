@@ -167,6 +167,33 @@ func TestVisibilityFollowsAProjectBinding(t *testing.T) {
 	}
 }
 
+// A reviewer decides requests without administering anything else. The platform
+// binds reviewers at its own scope, where there is no tenant to match, so the
+// rule has to read the role rather than only the scope name.
+func TestVisibilityReviewerDecidesWithoutAdministering(t *testing.T) {
+	request := pendingRequestForReview(testUser)
+	reviewer := &userv1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "reviewer-a"},
+		Spec: userv1.UserSpec{
+			ScopeBindings: []userv1.ScopeBinding{
+				{ScopeType: userv1.PlatformScope, ScopeName: "platform", Role: constants.Reviewer},
+			},
+		},
+	}
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		reviewer,
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	allowAllAuthorize(t)
+
+	access, why := visibilityOf(context.Background(), "reviewer-a", request)
+	if access != VisibilityDecide {
+		t.Fatalf("access = %v (%q), want decide for a reviewer", access, why)
+	}
+}
+
 // A platform administrator holds every verb on every agent object - that is how a
 // break-glass operator runs the platform - but the catalogue declares the agent
 // management items at tenant and project level only. Deciding a request is

@@ -65,10 +65,11 @@ Who can decide a request is derived from the scope it asks for rather than from
 the level the console happens to be looking at. Two things together make a caller
 able to decide one:
 
-- they administer the scope that owns the requested namespace — a tenant binding
-  on the namespace's tenant, or a project binding on its project. The
-  authorization catalogue declares the agent management items at tenant and
-  project level only, so a platform-wide operator permission is not one of them;
+- they hold a binding that makes them the scope's decider — a `tenant-admin` or
+  `project-admin` binding on the namespace's tenant or project, or a `reviewer`
+  binding anywhere. The reviewer is named separately because the platform binds
+  reviewers at its own scope, where there is no tenant to match, and because the
+  role carries the request queue and nothing else;
 - they pass the same RBAC boundary every other human route uses, the way a
   decision written by hand would.
 
