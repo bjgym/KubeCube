@@ -18,12 +18,11 @@
   it asks for: a tenant or project administrator of the scope the request reaches
   into, or a `reviewer` bound anywhere, may decide it; a platform administrator
   sees it read-only with the tenant to route it to; and the owning session watches
-  its own. The list answers that
-  verdict per row instead of refusing the page, and the decision endpoint
-  re-checks it before writing the ledger, so `permissionrequests/status` update
-  alone no longer approves a request reaching a namespace the caller does not
-  administer, and a platform administrator's cluster-wide verbs deliberately do not
-  count as authority over a tenant.
+  its own. The list answers that verdict per row instead of refusing the page, and
+  the decision endpoint re-checks it before writing the ledger, so
+  `permissionrequests/status` update alone no longer approves a request reaching a
+  namespace the caller does not administer, and a platform administrator's
+  cluster-wide verbs deliberately do not count as authority over a tenant.
 # v1.9.2
 
 ## Feature
