@@ -545,11 +545,15 @@ func pendingRequestForReview(requester string) *appv1.PermissionRequest {
 }
 
 func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
-	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser("tenant-admin-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	withAuthorize(t, allowAll)
 	router := newManualRouter()
 
-	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Pending", testUser, nil)
+	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Pending", "tenant-admin-a", nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("GET permission requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}
@@ -574,7 +578,7 @@ func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
 		t.Errorf("required approvers = %d, want 2", list.Items[0].Request.Status.RequiredApprovers)
 	}
 
-	other := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Approved", testUser, nil)
+	other := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Approved", "tenant-admin-a", nil)
 	var filtered struct {
 		Total int `json:"total"`
 	}
@@ -589,7 +593,10 @@ func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
 // answering 403 instead is what used to make a platform administrator's page fail
 // to load at all.
 func TestListPermissionRequestsWithoutAnyRelationIsEmpty(t *testing.T) {
-	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	withAuthorize(t, func(context.Context, string, string, authorizer.Attributes) error {
 		return errors.New("the caller may not grant this scope")
 	})
@@ -609,7 +616,14 @@ func TestListPermissionRequestsWithoutAnyRelationIsEmpty(t *testing.T) {
 }
 
 func TestApprovePermissionRequestRecordsTheLedger(t *testing.T) {
-	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	// The requester is a tenant administrator too, so the only thing left to
+	// refuse their own approval is the ledger's rule rather than a grant check.
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser(testUser, testTenant),
+		tenantAdminUser("reviewer-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	withAuthorize(t, allowAll)
 	router := newManualRouter()
 	path := "/api/v1/cube/permissionrequests/" + testNamespace + "/pr-review/approve"
@@ -638,7 +652,11 @@ func TestApprovePermissionRequestRecordsTheLedger(t *testing.T) {
 }
 
 func TestRejectPermissionRequestEndsIt(t *testing.T) {
-	startPlatform(t, []client.Object{pendingRequestForReview(testUser)}, nil)
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser("reviewer-b", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	withAuthorize(t, allowAll)
 
 	recorder := perform(newManualRouter(), http.MethodPost,
@@ -662,7 +680,7 @@ func TestResolvePermissionRequestPreviewsTheScope(t *testing.T) {
 	request.Spec.Namespaces = []string{testNamespace}
 	request.Spec.Target = appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}, MatchLabels: map[string]string{"app": "shop-web"}}
 
-	startPlatform(t, []client.Object{session, request}, nil)
+	startPlatform(t, []client.Object{session, request, tenantAdminUser("tenant-admin-a", testTenant), tenantNamespace(testNamespace, testTenant)}, nil)
 	withAuthorize(t, allowAll)
 	withMemberMapper(t, memberMapper())
 	withMemberReads(t, newFakeDynamic(
@@ -671,7 +689,7 @@ func TestResolvePermissionRequestPreviewsTheScope(t *testing.T) {
 	))
 
 	recorder := perform(newManualRouter(), http.MethodGet,
-		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/resolved", testUser, nil)
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/resolved", "tenant-admin-a", nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("GET resolved = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}

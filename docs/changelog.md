@@ -15,13 +15,14 @@
 - each tool call is recorded in the audit log with the session, the group, the
   tool, the decision and the duration.
 - who may see and who may decide a permission request is derived from the scope
-  it asks for: a caller who could write the authorization that approving it would
-  create may decide it, a platform administrator sees it read-only with the
-  tenant to route it to, and the owning session watches its own. The list answers
-  that verdict per row instead of refusing the page, and the decision endpoint
+  it asks for: a caller who administers the tenant or project the request reaches
+  into may decide it, a platform administrator sees it read-only with the tenant
+  to route it to, and the owning session watches its own. The list answers that
+  verdict per row instead of refusing the page, and the decision endpoint
   re-checks it before writing the ledger, so `permissionrequests/status` update
-  alone no longer approves a request reaching a namespace the caller cannot
-  grant in.
+  alone no longer approves a request reaching a namespace the caller does not
+  administer. A platform administrator's cluster-wide verbs deliberately do not
+  count as authority over a tenant.
 # v1.9.2
 
 ## Feature

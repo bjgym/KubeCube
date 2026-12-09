@@ -62,11 +62,23 @@ the HTTP call to settle.
 ## Who may see and who may decide
 
 Who can decide a request is derived from the scope it asks for rather than from
-the level the console happens to be looking at: a caller may decide a request
-when they could write the authorization that approving it would create, asked per
-requested namespace through the same RBAC boundary every other human route uses.
-The decision endpoint re-checks this before writing the ledger, so holding
-`permissionrequests/status` update is not by itself enough to approve.
+the level the console happens to be looking at. Two things together make a caller
+able to decide one:
+
+- they administer the scope that owns the requested namespace — a tenant binding
+  on the namespace's tenant, or a project binding on its project. The
+  authorization catalogue declares the agent management items at tenant and
+  project level only, so a platform-wide operator permission is not one of them;
+- they pass the same RBAC boundary every other human route uses, the way a
+  decision written by hand would.
+
+The first condition is what keeps a platform administrator read-only. A platform
+administrator holds every verb on every agent object — that is how a break-glass
+operator runs the platform at all — so asking RBAC alone would answer "may
+decide" everywhere and the approval would collapse back into "whoever can write
+anything may approve anything". The decision endpoint re-checks both before
+writing the ledger, so holding `permissionrequests/status` update is not by
+itself enough to approve.
 
 `GET /permissionrequests` answers that verdict per row instead of refusing the
 page, and it does not require a namespace. Each item is

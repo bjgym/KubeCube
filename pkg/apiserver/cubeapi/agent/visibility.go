@@ -96,12 +96,20 @@ func grantScopeOf(request *appv1.PermissionRequest) (permission.Scope, error) {
 // grantsRequest answers whether one caller may grant the scope this request asks
 // for.
 //
-// The question is asked through the same RBAC boundary every other human route
-// uses: a caller who cannot create an authorization covering a namespace cannot
-// decide a request that reaches into it either. Asking it this way keeps one
-// authorization source — the built-in roles and the catalogue that writes them —
-// instead of giving the approval path a second, weaker reading of who may grant
-// what.
+// Two things together, because either alone would be wrong:
+//
+//   - the caller must hold authority over the namespace that owns it: a tenant
+//     binding on the namespace's tenant, or a project binding on its project. The
+//     authorization catalogue declares `agentpermissions.manage` at tenant and
+//     project level only, so a platform-wide operator permission is not a grant
+//     authority over a tenant's scope. Without this a platform administrator -
+//     who holds every verb on every agent object, which is how a break-glass
+//     operator manages the platform at all - would read as "may decide", and the
+//     approval would collapse back into "whoever can edit anything can approve
+//     anything".
+//   - the caller must pass the same RBAC boundary every other human route uses,
+//     so that a User object's claimed bindings are not the only thing standing
+//     between a caller and a write.
 func grantsRequest(ctx context.Context, caller string, request *appv1.PermissionRequest) (bool, string) {
 	namespaces := request.Spec.Namespaces
 	if len(namespaces) == 0 {
@@ -123,6 +131,10 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 	}
 
 	for _, namespace := range namespaces {
+		if !holdsGovernance(ctx, caller, namespace) {
+			return false, fmt.Sprintf("the namespace %s belongs to no scope you administer: a request is decided by the tenant or project it reaches into", namespace)
+		}
+
 		attrs := &authorizer.AttributesRecord{
 			User:            &userinfo.DefaultInfo{Name: caller},
 			Verb:            constants.CreateVerb,
@@ -138,6 +150,58 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 	}
 
 	return true, ""
+}
+
+// holdsGovernance reports whether the caller administers the scope that owns one
+// namespace.
+//
+// The binding is what it is: a platform binding administers the platform, not the
+// tenants inside it, and the authorization catalogue says the same thing by
+// declaring the agent management items at tenant and project level only. Ask it
+// here rather than relying on the RBAC fan-out, which deliberately gives a
+// platform administrator every verb so that it can run the platform.
+func holdsGovernance(ctx context.Context, caller, namespace string) bool {
+	user := callerUser(ctx, caller)
+	if user == nil {
+		return false
+	}
+
+	tenant, project := scopeOfNamespace(ctx, namespace)
+	if tenant == "" && project == "" {
+		// A namespace the platform does not own has no tenant to decide for it; the
+		// request is not one this rule can place, so it is not decidable by this
+		// rule either.
+		return false
+	}
+
+	for _, binding := range user.Spec.ScopeBindings {
+		switch binding.ScopeType {
+		case userv1.TenantScope:
+			if tenant != "" && binding.ScopeName == tenant {
+				return true
+			}
+		case userv1.ProjectScope:
+			if project != "" && binding.ScopeName == project {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scopeOfNamespace reads the tenant and the project a namespace belongs to.
+func scopeOfNamespace(ctx context.Context, namespace string) (tenant, project string) {
+	cli, err := pivot()
+	if err != nil {
+		return "", ""
+	}
+	ns := &corev1.Namespace{}
+	if err := cli.Cache().Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil {
+		return "", ""
+	}
+	tenant, _ = ownership.TenantOf(ns)
+	project, _ = ownership.ProjectOf(ns)
+	return tenant, project
 }
 
 // submittableTools is the subset of the requested tools an authorization may

@@ -30,7 +30,12 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
+
+// testTenant is the tenant the test namespace belongs to. A request is placed by
+// the scope it reaches into, so the fixtures carry that scope.
+const testTenant = "digital-retail"
 
 // platformAdminUser is a User with the platform-admin status bit and no tenant
 // membership. It is the identity this change exists for: it used to be refused
@@ -43,13 +48,19 @@ func platformAdminUser() *userv1.User {
 	}
 }
 
-// tenantAdminUser is a User that belongs to one tenant. The visibility rule reads
-// the caller's own grant authority rather than this membership, but a realistic
-// fixture keeps the tests honest about who is being asked.
+// tenantAdminUser is a User that administers one tenant. Its binding is what
+// makes it able to grant a request reaching that tenant: the authorization
+// catalogue declares the agent management items at tenant and project level, so
+// a platform-wide operator permission is deliberately not one of them.
 func tenantAdminUser(name, tenant string) *userv1.User {
 	return &userv1.User{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Status:     userv1.UserStatus{BelongTenants: []string{tenant}},
+		Spec: userv1.UserSpec{
+			ScopeBindings: []userv1.ScopeBinding{
+				{ScopeType: userv1.TenantScope, ScopeName: tenant, Role: constants.TenantAdmin},
+			},
+		},
+		Status: userv1.UserStatus{BelongTenants: []string{tenant}},
 	}
 }
 
@@ -60,6 +71,17 @@ func tenantNamespace(name, tenant string) *corev1.Namespace {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
 			Labels: ownership.TenantLabels(tenant),
+		},
+	}
+}
+
+// ownerNamespace is a namespace a project owns: the scope a request reaching a
+// project's space belongs to.
+func ownerNamespace(name, tenant, project string) *corev1.Namespace {
+	return &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: ownership.SpaceLabels(tenant, project),
 		},
 	}
 }
@@ -89,12 +111,86 @@ func denyGrantExcept(t *testing.T, namespace string) {
 // page depends on them being distinguishable.
 func TestVisibilityGrantsWhatItCanDecide(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{request, sessionObject("uid-1", appv1.SessionPhaseReady, "")}, nil)
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		tenantAdminUser("tenant-admin-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	allowAllAuthorize(t)
 
 	access, why := visibilityOf(context.Background(), "tenant-admin-a", request)
 	if access != VisibilityDecide {
 		t.Fatalf("access = %v (%q), want decide", access, why)
+	}
+}
+
+// A project administrator decides inside its project, which is the nesting below
+// the tenant: the binding names the project, so a space the project owns is in
+// scope and another project's space is not.
+func TestVisibilityFollowsAProjectBinding(t *testing.T) {
+	request := pendingRequestForReview(testUser)
+	request.Spec.Namespaces = []string{"shop-staging"}
+	admin := &userv1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "project-admin-a"},
+		Spec: userv1.UserSpec{
+			ScopeBindings: []userv1.ScopeBinding{
+				{ScopeType: userv1.ProjectScope, ScopeName: "shop", Role: constants.ProjectAdmin},
+			},
+		},
+	}
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		admin,
+		ownerNamespace("shop-staging", testTenant, "shop"),
+	}, nil)
+	allowAllAuthorize(t)
+
+	access, why := visibilityOf(context.Background(), "project-admin-a", request)
+	if access != VisibilityDecide {
+		t.Fatalf("access = %v (%q), want decide for the project's administrator", access, why)
+	}
+
+	// Same caller, a namespace belonging to another project.
+	elsewhere := pendingRequestForReview(testUser)
+	elsewhere.Spec.Namespaces = []string{"other-staging"}
+	startPlatform(t, []client.Object{
+		elsewhere,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		admin,
+		ownerNamespace("other-staging", testTenant, "other"),
+	}, nil)
+	allowAllAuthorize(t)
+	if access, _ := visibilityOf(context.Background(), "project-admin-a", elsewhere); access == VisibilityDecide {
+		t.Errorf("access = decide for another project's space, want a weaker answer")
+	}
+}
+
+// A platform administrator holds every verb on every agent object - that is how a
+// break-glass operator runs the platform - but the catalogue declares the agent
+// management items at tenant and project level only. Deciding a request is
+// therefore not something that permission buys: without this, "may I edit it"
+// would answer "yes" everywhere and the approval would collapse into "whoever can
+// write anything may approve anything".
+func TestVisibilityPlatformAdminCannotDecideDespiteItsClusterWideVerbs(t *testing.T) {
+	request := pendingRequestForReview(testUser)
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		platformAdminUser(),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	// The RBAC boundary allows the platform administrator everything, which is
+	// exactly the fixture that used to read as "decidable".
+	allowAllAuthorize(t)
+
+	access, why := visibilityOf(context.Background(), "platform-admin", request)
+	if access != VisibilityReadOnly {
+		t.Fatalf("access = %v (%q), want readonly: a platform-wide grant is not authority over a tenant", access, why)
+	}
+	if why == "" {
+		t.Errorf("why is empty, want the reason the platform administrator cannot decide")
 	}
 }
 
@@ -124,7 +220,11 @@ func TestVisibilityPlatformAdminSeesWithoutDeciding(t *testing.T) {
 
 func TestVisibilityOwnerSeesTheirOwnRequest(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{request, sessionObject("uid-1", appv1.SessionPhaseReady, "")}, nil)
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	denyGrant(t)
 
 	access, _ := visibilityOf(context.Background(), testUser, request)
@@ -135,7 +235,11 @@ func TestVisibilityOwnerSeesTheirOwnRequest(t *testing.T) {
 
 func TestVisibilityRefusesAnUnrelatedCaller(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{request, sessionObject("uid-1", appv1.SessionPhaseReady, "")}, nil)
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	denyGrant(t)
 
 	access, _ := visibilityOf(context.Background(), "somebody-else", request)
@@ -150,7 +254,12 @@ func TestVisibilityRefusesAnUnrelatedCaller(t *testing.T) {
 func TestVisibilityIsUndecidableWhenNoToolCouldBeGranted(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	request.Spec.Tools = []appv1.ToolName{appv1.ToolSandboxApply}
-	startPlatform(t, []client.Object{request, sessionObject("uid-1", appv1.SessionPhaseReady, "")}, nil)
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		tenantAdminUser("tenant-admin-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	allowAllAuthorize(t)
 
 	access, why := visibilityOf(context.Background(), "tenant-admin-a", request)
@@ -167,7 +276,15 @@ func TestVisibilityIsUndecidableWhenNoToolCouldBeGranted(t *testing.T) {
 func TestVisibilityIsScopedToEveryRequestedNamespace(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	request.Spec.Namespaces = []string{testNamespace, "other-space"}
-	startPlatform(t, []client.Object{request, sessionObject("uid-1", appv1.SessionPhaseReady, "")}, nil)
+	startPlatform(t, []client.Object{
+		request,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		tenantAdminUser("tenant-admin-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+		tenantNamespace("other-space", "somebody-else"),
+	}, nil)
+	// The binding covers the first namespace's tenant and not the second's,
+	// which is the per-namespace question the rule has to ask.
 	denyGrantExcept(t, testNamespace)
 
 	access, why := visibilityOf(context.Background(), "tenant-admin-a", request)
@@ -182,7 +299,11 @@ func TestVisibilityIsScopedToEveryRequestedNamespace(t *testing.T) {
 // anywhere could otherwise approve a request reaching a tenant they have no
 // authority in.
 func TestDecidingARequestRequiresGrantingItsScope(t *testing.T) {
-	startPlatform(t, []client.Object{pendingRequestForReview(testUser), sessionObject("uid-1", appv1.SessionPhaseReady, "")}, nil)
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
 	withAuthorize(t, func(_ context.Context, _ string, _ string, attrs authorizer.Attributes) error {
 		// Editing a request's status is allowed; granting its scope is not.
 		if attrs.GetVerb() == "update" && attrs.GetResource() == "permissionrequests" {
