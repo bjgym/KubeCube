@@ -16,9 +16,9 @@
   tool, the decision and the duration.
 - who may see and who may decide a permission request is derived from the scope
   it asks for: a tenant or project administrator of the scope the request reaches
-  into, or a `reviewer` bound anywhere, may decide it; a platform administrator
-  sees it read-only with the tenant to route it to; and the owning session watches
-  its own. The list answers that verdict per row instead of refusing the page, and
+  into, or a `reviewer` bound to it (a platform-scoped reviewer decides the
+  platform's queue), may decide it; a platform administrator sees it read-only with
+  the tenant to route it to; and the owning session watches its own. The list answers that verdict per row instead of refusing the page, and
   the decision endpoint re-checks it before writing the ledger, so
   `permissionrequests/status` update alone no longer approves a request reaching a
   namespace the caller does not administer, and a platform administrator's

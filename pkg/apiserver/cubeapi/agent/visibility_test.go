@@ -168,18 +168,11 @@ func TestVisibilityFollowsAProjectBinding(t *testing.T) {
 }
 
 // A reviewer decides requests without administering anything else. The platform
-// binds reviewers at its own scope, where there is no tenant to match, so the
-// rule has to read the role rather than only the scope name.
-func TestVisibilityReviewerDecidesWithoutAdministering(t *testing.T) {
+// binds reviewers at its own scope, where there is no tenant to match, so a
+// platform-scoped reviewer decides the platform's queue.
+func TestVisibilityPlatformReviewerDecides(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	reviewer := &userv1.User{
-		ObjectMeta: metav1.ObjectMeta{Name: "reviewer-a"},
-		Spec: userv1.UserSpec{
-			ScopeBindings: []userv1.ScopeBinding{
-				{ScopeType: userv1.PlatformScope, ScopeName: "platform", Role: constants.Reviewer},
-			},
-		},
-	}
+	reviewer := reviewerOf("reviewer-a", userv1.PlatformScope, "platform")
 	startPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
@@ -191,6 +184,48 @@ func TestVisibilityReviewerDecidesWithoutAdministering(t *testing.T) {
 	access, why := visibilityOf(context.Background(), "reviewer-a", request)
 	if access != VisibilityDecide {
 		t.Fatalf("access = %v (%q), want decide for a reviewer", access, why)
+	}
+}
+
+// The reviewer's binding is a statement about where it decides. A reviewer bound
+// to one tenant decides that tenant's requests and not another tenant's.
+func TestVisibilityReviewerIsScopedToItsBinding(t *testing.T) {
+	own := pendingRequestForReview(testUser)
+	own.Spec.Namespaces = []string{testNamespace}
+	reviewer := reviewerOf("reviewer-a", userv1.TenantScope, testTenant)
+	startPlatform(t, []client.Object{
+		own,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		reviewer,
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	allowAllAuthorize(t)
+	if access, why := visibilityOf(context.Background(), "reviewer-a", own); access != VisibilityDecide {
+		t.Fatalf("access = %v (%q), want decide inside the bound tenant", access, why)
+	}
+
+	// The same reviewer, a request reaching another tenant's namespace.
+	foreign := pendingRequestForReview(testUser)
+	foreign.Spec.Namespaces = []string{"other-space"}
+	startPlatform(t, []client.Object{
+		foreign,
+		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
+		reviewer,
+		tenantNamespace("other-space", "somebody-else"),
+	}, nil)
+	allowAllAuthorize(t)
+	if access, why := visibilityOf(context.Background(), "reviewer-a", foreign); access == VisibilityDecide {
+		t.Fatalf("access = decide for another tenant's request, want a weaker answer: %q", why)
+	}
+}
+
+// reviewerOf builds a User bound as a reviewer at one scope.
+func reviewerOf(name string, scope userv1.BindingScopeType, scopeName string) *userv1.User {
+	return &userv1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: userv1.UserSpec{
+			ScopeBindings: []userv1.ScopeBinding{{ScopeType: scope, ScopeName: scopeName, Role: constants.Reviewer}},
+		},
 	}
 }
 

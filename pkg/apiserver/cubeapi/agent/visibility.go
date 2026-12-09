@@ -159,24 +159,23 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 // holdsGovernance reports whether the caller governs the scope that owns one
 // namespace.
 //
-// Two kinds of binding answer yes, and the role on each is what distinguishes
-// them:
+// A binding answers yes for the scope it names: a `tenant-admin` binding decides
+// its tenant's requests, a `project-admin` binding its project's, and a `reviewer`
+// binding the scope it is bound to. The reviewer is a decider and not an
+// administrator - the role carries the request queue and nothing else - but its
+// binding is still a statement about where, not a licence to decide every tenant.
 //
-//   - an administrator binding on the namespace's tenant or project: the tenant
-//     administrator decides its tenant's requests, and the project administrator
-//     decides its project's;
-//   - a reviewer binding, which decides requests without administering anything
-//     else. The reviewer role carries the request queue and nothing more, so it
-//     has to be named here: a reviewer is often bound at platform scope, where
-//     there is no tenant to match against, and asking only about administrator
-//     bindings would leave every reviewer unable to decide anything.
+// A *platform-administrator* binding is excluded. It administers the platform
+// rather than the tenants inside it, which the authorization catalogue says by
+// declaring the agent management items at tenant and project level only. The RBAC
+// fan-out gives a platform administrator every verb so that it can run the platform
+// at all, which is exactly why that permission cannot be the test here.
 //
-// A platform-administrator binding is deliberately not one of them. It
-// administers the platform rather than the tenants inside it, and the
-// authorization catalogue says the same thing by declaring the agent management
-// items at tenant and project level only. The RBAC fan-out gives a platform
-// administrator every verb so that it can run the platform at all, which is
-// exactly why that permission cannot be the test here.
+// A reviewer bound at *platform* scope is the one exception to "the binding names
+// the scope": the platform binds a reviewer there when that person decides the
+// whole platform's queue, and there is no tenant to match against. The narrowing
+// holds in the other direction, because a reviewer bound to one tenant keeps
+// deciding only that tenant's requests.
 func holdsGovernance(ctx context.Context, caller, namespace string) bool {
 	user := callerUser(ctx, caller)
 	if user == nil {
@@ -192,9 +191,6 @@ func holdsGovernance(ctx context.Context, caller, namespace string) bool {
 	}
 
 	for _, binding := range user.Spec.ScopeBindings {
-		if binding.Role == constants.Reviewer {
-			continue
-		}
 		switch binding.ScopeType {
 		case userv1.TenantScope:
 			if tenant != "" && binding.ScopeName == tenant {
@@ -204,28 +200,16 @@ func holdsGovernance(ctx context.Context, caller, namespace string) bool {
 			if project != "" && binding.ScopeName == project {
 				return true
 			}
+		case userv1.PlatformScope:
+			// A reviewer bound at platform scope decides the platform's queue; any
+			// other platform binding is a platform administrator's, which the
+			// catalogue keeps out of a tenant's decisions.
+			if binding.Role == constants.Reviewer {
+				return true
+			}
 		}
 	}
 
-	return hasReviewerBinding(user)
-}
-
-// hasReviewerBinding reports whether the caller holds a reviewer binding.
-//
-// A reviewer decides requests; the binding's scope is where they are needed
-// rather than which tenant they answer for, because the platform binds reviewers
-// at its own scope so that one queue serves every tenant. The RBAC boundary is
-// what bounds the answer: the reviewer role grants the request queue and nothing
-// else, and `grantsRequest` still asks it per namespace.
-func hasReviewerBinding(user *userv1.User) bool {
-	if user == nil {
-		return false
-	}
-	for _, binding := range user.Spec.ScopeBindings {
-		if binding.Role == constants.Reviewer {
-			return true
-		}
-	}
 	return false
 }
 

@@ -67,9 +67,12 @@ able to decide one:
 
 - they hold a binding that makes them the scope's decider — a `tenant-admin` or
   `project-admin` binding on the namespace's tenant or project, or a `reviewer`
-  binding anywhere. The reviewer is named separately because the platform binds
-  reviewers at its own scope, where there is no tenant to match, and because the
-  role carries the request queue and nothing else;
+  binding on that scope. A reviewer bound at *platform* scope decides the platform's
+  queue, which is how the platform binds a person who reviews for every tenant; a
+  reviewer bound to one tenant decides only that tenant's requests, because the
+  binding is a statement about where, not a licence for every tenant. The reviewer
+  is named separately from the administrators because the role carries the request
+  queue and nothing else;
 - they pass the RBAC boundary of the operation a decision performs — writing the
   request's status. That is the permission a reviewer holds and an unrelated caller
   does not, so it is the one the ledger write needs; the ability to create
