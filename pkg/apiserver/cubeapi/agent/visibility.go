@@ -98,18 +98,21 @@ func grantScopeOf(request *appv1.PermissionRequest) (permission.Scope, error) {
 //
 // Two things together, because either alone would be wrong:
 //
-//   - the caller must hold authority over the namespace that owns it: a tenant
-//     binding on the namespace's tenant, or a project binding on its project. The
-//     authorization catalogue declares `agentpermissions.manage` at tenant and
-//     project level only, so a platform-wide operator permission is not a grant
-//     authority over a tenant's scope. Without this a platform administrator -
-//     who holds every verb on every agent object, which is how a break-glass
-//     operator manages the platform at all - would read as "may decide", and the
+//   - the caller must hold a binding that makes them the decider of the namespace
+//     the request reaches into: a tenant or project administrator of that scope,
+//     or a reviewer. A platform-administrator binding is not one of them - it
+//     administers the platform rather than the tenants inside it, which the
+//     authorization catalogue says by declaring the agent management items at
+//     tenant and project level only. Without this a platform administrator, who
+//     holds every verb on every agent object because that is how a break-glass
+//     operator runs the platform, would read as "may decide" everywhere and the
 //     approval would collapse back into "whoever can edit anything can approve
 //     anything".
-//   - the caller must pass the same RBAC boundary every other human route uses,
-//     so that a User object's claimed bindings are not the only thing standing
-//     between a caller and a write.
+//   - the caller must pass the RBAC boundary of the operation a decision actually
+//     performs: writing the request's status. That boundary is what a reviewer
+//     holds and what an unrelated caller does not, so it is the one the ledger
+//     write needs; asking for `create` on `agentpermissions` instead would
+//     require a permission the reviewer role deliberately does not carry.
 func grantsRequest(ctx context.Context, caller string, request *appv1.PermissionRequest) (bool, string) {
 	namespaces := request.Spec.Namespaces
 	if len(namespaces) == 0 {
@@ -137,15 +140,16 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 
 		attrs := &authorizer.AttributesRecord{
 			User:            &userinfo.DefaultInfo{Name: caller},
-			Verb:            constants.CreateVerb,
+			Verb:            constants.UpdateVerb,
 			Namespace:       namespace,
 			APIGroup:        appGroupVersion.Group,
 			APIVersion:      appGroupVersion.Version,
-			Resource:        "agentpermissions",
+			Resource:        "permissionrequests",
+			Subresource:     "status",
 			ResourceRequest: true,
 		}
 		if err := checkAuthorize(ctx, constants.LocalCluster, caller, attrs); err != nil {
-			return false, fmt.Sprintf("you cannot grant an authorization in %s: %v", namespace, err)
+			return false, fmt.Sprintf("you cannot record a decision in %s: %v", namespace, err)
 		}
 	}
 
@@ -203,17 +207,17 @@ func holdsGovernance(ctx context.Context, caller, namespace string) bool {
 		}
 	}
 
-	return isReviewerOf(ctx, user)
+	return hasReviewerBinding(user)
 }
 
-// isReviewerOf reports whether the caller holds a reviewer binding.
+// hasReviewerBinding reports whether the caller holds a reviewer binding.
 //
 // A reviewer decides requests; the binding's scope is where they are needed
 // rather than which tenant they answer for, because the platform binds reviewers
 // at its own scope so that one queue serves every tenant. The RBAC boundary is
 // what bounds the answer: the reviewer role grants the request queue and nothing
 // else, and `grantsRequest` still asks it per namespace.
-func isReviewerOf(ctx context.Context, user *userv1.User) bool {
+func hasReviewerBinding(user *userv1.User) bool {
 	if user == nil {
 		return false
 	}

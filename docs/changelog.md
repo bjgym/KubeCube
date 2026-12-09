@@ -22,7 +22,7 @@
   verdict per row instead of refusing the page, and the decision endpoint
   re-checks it before writing the ledger, so `permissionrequests/status` update
   alone no longer approves a request reaching a namespace the caller does not
-  administer. A platform administrator's cluster-wide verbs deliberately do not
+  administer, and a platform administrator's cluster-wide verbs deliberately do not
   count as authority over a tenant.
 # v1.9.2
 

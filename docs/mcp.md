@@ -70,8 +70,11 @@ able to decide one:
   binding anywhere. The reviewer is named separately because the platform binds
   reviewers at its own scope, where there is no tenant to match, and because the
   role carries the request queue and nothing else;
-- they pass the same RBAC boundary every other human route uses, the way a
-  decision written by hand would.
+- they pass the RBAC boundary of the operation a decision performs — writing the
+  request's status. That is the permission a reviewer holds and an unrelated caller
+  does not, so it is the one the ledger write needs; the ability to create
+  authorizations by hand is a different, wider permission that a reviewer
+  deliberately does not carry.
 
 The first condition is what keeps a platform administrator read-only. A platform
 administrator holds every verb on every agent object — that is how a break-glass

@@ -95,12 +95,12 @@ func denyGrant(t *testing.T) {
 	})
 }
 
-// denyGrantExcept allows only the create verb on agentpermissions in the named
-// namespace, which is the shape of a caller who may grant there and nowhere else.
+// denyGrantExcept allows only the ledger write in the named namespace, which is
+// the shape of a caller who may decide there and nowhere else.
 func denyGrantExcept(t *testing.T, namespace string) {
 	t.Helper()
 	withAuthorize(t, func(_ context.Context, _ string, _ string, attrs authorizer.Attributes) error {
-		if attrs.GetVerb() == "create" && attrs.GetNamespace() == namespace && attrs.GetResource() == "agentpermissions" {
+		if attrs.GetVerb() == "update" && attrs.GetNamespace() == namespace && attrs.GetResource() == "permissionrequests" {
 			return nil
 		}
 		return errors.New("no rule allows it")
