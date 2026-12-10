@@ -33,6 +33,7 @@ import (
 	hotplug2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/hotplug"
 	project2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/project"
 	quota2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/quota"
+	"github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/structural"
 	tenant2 "github.com/kubecube-io/kubecube/pkg/warden/localmgr/webhooks/tenant"
 )
 
@@ -147,4 +148,7 @@ func setupWithWebhooks(m *LocalManager) {
 	// The member's last line for an agent session's writes: a request that does
 	// not carry the agent marker group is allowed straight through.
 	hookServer.Register("/warden-validate-app-kubecube-io-v1-agent-write", &webhook.Admission{Handler: agentwrite.NewValidator(m.GetClient())})
+	// A tenant's or a project's own namespace is a tree node, not a space: a
+	// workload placed there is admitted under no quota and accounted to nobody.
+	hookServer.Register("/warden-validate-structural-workload", &webhook.Admission{Handler: structural.NewValidator(m.GetClient())})
 }
