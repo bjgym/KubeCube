@@ -1166,14 +1166,16 @@ func (h *handler) onboardNamespace(c *gin.Context) {
 // Everything the namespace holds is kept. A release changes who may reach it,
 // not what is in it, which is what onboarding promised in reverse.
 //
-// A leaked propagated binding is dealt with by removing this namespace's own
-// first, before the labels, so that a failure part-way leaves a space that is
-// still managed rather than one nobody owns but the old project can still reach.
+// The order inside the release is the reverse of onboarding's. The propagated
+// bindings and the quota go before the labels, because the labels are the commit
+// point: a failure before they are removed leaves a space that is still managed,
+// whose members the next reconcile restores, rather than a namespace nobody owns
+// that the old project can still reach.
 //
 // @Summary release an onboarded space from its project
 // @Description remove a space's ownership labels, the bindings spread into it and its resourceQuota, leaving its contents in place
 // @Tags cluster
-// @Param offboard body cluster.offboardNamespaceBody true "namespace to release"
+// @Param namespace body nsAndQuota true "namespace data"
 // @Success 200 {string} string "success"
 // @Failure 400 {object} errcode.ErrorInfo
 // @Failure 500 {object} errcode.ErrorInfo
