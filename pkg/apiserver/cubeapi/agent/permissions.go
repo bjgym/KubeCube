@@ -18,6 +18,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -35,6 +36,18 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
+
+// errStaleSession says the session an authorization names by UID is not the
+// session of that name any more: a name can be deleted and recreated, and the
+// UID is what stops the new object inheriting the old authorization's scope.
+//
+// It is a sentinel because two answers depend on it. The platform refused this
+// as 502 for a while, which reads as "the member cluster is unreachable" to
+// every operator, every alert and every retry policy - and it is nothing of the
+// kind: the record is simply tied to a session that no longer exists, so
+// nothing can compute its scope and nothing can use it either. That is a fact
+// about the record, which is a client-side answer, and the caller can act on it.
+var errStaleSession = errors.New("the session was recreated")
 
 // listAgentPermissions answers the authorizations recorded in one namespace.
 //
@@ -326,7 +339,7 @@ func (h *Handler) resolveAgentPermission(c *gin.Context) {
 
 	computed, err := previewOf(c, *object.Spec.SessionRef, object.Spec.Namespaces, object.Spec.Target)
 	if err != nil {
-		fail(c, http.StatusBadGateway, "previewing the authorization's scope: %s", err.Error())
+		previewFailure(c, err, "authorization")
 		return
 	}
 	computed.AbsorbedBy = object.Status.AbsorbedBy
@@ -416,9 +429,28 @@ func sessionOfRef(ctx context.Context, ref appv1.ObjectRef) (*appv1.AgentSession
 		return nil, fmt.Errorf("reading the session the authorization belongs to: %w", err)
 	}
 	if ref.UID != "" && string(session.UID) != ref.UID {
-		return nil, fmt.Errorf("the session %s/%s is no longer the one the authorization was written for", ref.Namespace, ref.Name)
+		// The sentinel carries the names so the handler can explain the record
+		// rather than the lookup. The addresses are not secrets: they are the
+		// objects the caller is already looking at.
+		return nil, fmt.Errorf("%w: %s/%s", errStaleSession, ref.Namespace, ref.Name)
 	}
 	return session, nil
+}
+
+// previewFailure answers one preview that could not be computed, choosing the
+// status from what went wrong rather than from where the failure was noticed.
+//
+// A stale session is a 409: the record is tied to an object that no longer
+// exists, which is a conflict the caller resolves by retiring the record, and
+// nothing about the platform is broken. Anything else is a 502, because
+// everything else here is the member cluster or its API answering badly.
+func previewFailure(c *gin.Context, err error, what string) {
+	if errors.Is(err, errStaleSession) {
+		fail(c, http.StatusConflict,
+			"this %s was written for a session that has since been deleted and recreated, so its scope cannot be computed and no session can use it; revoke it and delete the record", what)
+		return
+	}
+	fail(c, http.StatusBadGateway, "previewing the %s's scope: %s", what, err.Error())
 }
 
 // previewScope counts the objects one scope reaches in the member cluster it

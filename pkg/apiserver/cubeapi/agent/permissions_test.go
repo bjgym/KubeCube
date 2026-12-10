@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -196,6 +197,40 @@ func TestResolveAgentPermissionPreviewsLiveObjects(t *testing.T) {
 	}
 	if preview.AbsorbedBy != "perm-wide" {
 		t.Errorf("absorbedBy = %q, want the covering authorization", preview.AbsorbedBy)
+	}
+}
+
+// An authorization tied to a session that was deleted and recreated is not a
+// platform fault: the record names a session by UID precisely so a recreated
+// name inherits nothing, and once the two disagree nothing can compute the
+// scope and nothing can use the record either. The answer says so and says what
+// to do, and it is a 409 rather than the 502 it used to be - a 502 tells every
+// operator that a member cluster is down, which is the opposite of the truth.
+func TestResolveStaleSessionIsAClientConflict(t *testing.T) {
+	grant := manualPermission("perm-stale")
+	// The grant carries the old session's UID; the live session of that name
+	// carries another, which is what a delete-and-recreate leaves behind.
+	grant.Spec.SessionRef.UID = "uid-old"
+
+	startPlatform(t, []client.Object{
+		grant,
+		sessionObject("uid-new", appv1.SessionPhaseReady, "jti-1"),
+	}, nil)
+	withAuthorize(t, allowAll)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic())
+
+	recorder := perform(newManualRouter(), http.MethodGet,
+		"/api/v1/cube/agentpermissions/"+testNamespace+"/perm-stale/resolved", testUser, nil)
+
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("GET resolved = %d, want 409: %s", recorder.Code, recorder.Body.String())
+	}
+	body := recorder.Body.String()
+	for _, want := range []string{"deleted and recreated", "revoke it and delete the record"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the refusal does not say %q: %s", want, body)
+		}
 	}
 }
 

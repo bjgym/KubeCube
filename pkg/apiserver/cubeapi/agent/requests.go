@@ -997,7 +997,7 @@ func (h *Handler) resolvePermissionRequest(c *gin.Context) {
 	// one the approver is really answering.
 	preview, err := previewOf(c, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target)
 	if err != nil {
-		fail(c, http.StatusBadGateway, "previewing the request's scope: %s", err.Error())
+		previewFailure(c, err, "request")
 		return
 	}
 	succeed(c, preview)
