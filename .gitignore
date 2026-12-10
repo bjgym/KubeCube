@@ -27,3 +27,9 @@ logs
 
 # self dir
 helmchartpkg
+
+# Assembled by `make install-bundle` before a cube image is built, and baked into
+# that image: the installer scripts, the manifests they reference and the chart,
+# copied from the installer and chart checkouts. It is build input, not source —
+# committing it would pin a copy of two other repositories inside this one.
+build/cube/install-bundle
