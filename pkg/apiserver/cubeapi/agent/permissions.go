@@ -330,14 +330,27 @@ func (h *Handler) resolveAgentPermission(c *gin.Context) {
 	if object.Spec.Source == appv1.PermissionSourceBaseline || object.Spec.SessionRef == nil {
 		// A baseline has no stored scope: it reaches the group's live members, and
 		// the controller's own count is the only answer that describes it.
-		preview.Objects = object.Status.Resolved.Objects
+		//
+		// That count is a member *snapshot*, and it is reported as `members`
+		// rather than `objects`. The two are different quantities - one is how
+		// many objects the group holds (declared members plus what they own), the
+		// other is how many a scoped authorization matches right now - and stating
+		// them under one name made a comparison between two authorizations a
+		// comparison between a snapshot and a live read.
+		preview.Members = object.Status.Resolved.Objects
 		preview.Namespaces = object.Status.Resolved.Namespaces
 		preview.Truncated = object.Status.Resolved.Truncated
+		preview.Source = string(object.Spec.Source)
 		succeed(c, preview)
 		return
 	}
 
-	computed, err := previewOf(c, *object.Spec.SessionRef, object.Spec.Namespaces, object.Spec.Target)
+	computed, err := previewOf(c, *object.Spec.SessionRef, object.Spec.Namespaces, object.Spec.Target, previewMeta{
+		Tools:   object.Spec.Tools,
+		TTL:     object.Spec.TTL,
+		Source:  object.Spec.Source,
+		Request: requestOfGrant(c, object),
+	})
 	if err != nil {
 		previewFailure(c, err, "authorization")
 		return
@@ -364,17 +377,76 @@ func readAgentPermission(c *gin.Context, namespace, name string) (*appv1.AgentPe
 
 // scopePreview is what a reviewer sees of a scope before deciding on it.
 //
-// It is the preview the console shows beside an authorization or a request: the
-// count is the objects the scope reaches now, the sample is a few of them so a
-// person can tell a scope that reaches the right things from one that reaches the
-// wrong ones, and truncated says the count stopped at a bound rather than
-// covering everything.
+// It is the preview the console shows beside an authorization or a request. The
+// two halves answer different questions and are kept apart on the wire because
+// a reader has to compare them:
+//
+//   - what the scope *permits* is stated as data - namespaces, kinds, tools,
+//     selectors, TTL, where it came from - because "is this too wide?" is a
+//     question about the permission, not about what happens to be in the cluster
+//     this minute;
+//   - what the scope *reaches* is a count of live objects, which is the only
+//     part that has to be read from the member cluster.
+//
+// A baseline is the one case where the two collapse: it stores no scope, so it
+// sits outside `objects` (its reach is a member snapshot the controller keeps)
+// and reports `members` instead. Counts of two different things under one field
+// name was the earlier shape, and a reader comparing a baseline to an
+// authorization was comparing a snapshot to a live count without being told.
 type scopePreview struct {
-	Objects    int             `json:"objects"`
-	Namespaces int             `json:"namespaces"`
-	Truncated  bool            `json:"truncated"`
-	Sample     []previewObject `json:"sample"`
-	AbsorbedBy string          `json:"absorbedBy,omitempty"`
+	Objects    int  `json:"objects"`
+	Members    int  `json:"members,omitempty"`
+	Namespaces int  `json:"namespaces"`
+	Truncated  bool `json:"truncated"`
+	// ScanLimit is where the walk stopped, so a truncated count reads as
+	// "at least this many" rather than "exactly this many".
+	ScanLimit int             `json:"scanLimit,omitempty"`
+	Sample    []previewObject `json:"sample"`
+	Tools     []string        `json:"tools,omitempty"`
+	Kinds     []string        `json:"kinds,omitempty"`
+
+	MatchLabels      map[string]string `json:"matchLabels,omitempty"`
+	MatchAnnotations map[string]string `json:"matchAnnotations,omitempty"`
+
+	TTL     string `json:"ttl,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Request string `json:"request,omitempty"`
+
+	// ByKind is the count split by kind: a scope that matches twelve Deployments
+	// reads differently from one that matches twelve Pods nobody meant to name.
+	ByKind map[string]int `json:"byKind,omitempty"`
+
+	AbsorbedBy string `json:"absorbedBy,omitempty"`
+}
+
+// previewMeta is the part of a preview that comes from the record rather than
+// from the cluster.
+//
+// It is passed separately because a PermissionRequest and an AgentPermission
+// carry the same scope but not the same record: one has no tools subset of its
+// own and names the request it will become, the other states its tools and its
+// source. Both fill the same half of the answer.
+type previewMeta struct {
+	Tools   []appv1.ToolName
+	TTL     *metav1.Duration
+	Source  appv1.PermissionSource
+	Request string
+}
+
+// apply fills the half of a preview the record already knows, so that the
+// permission a scope states is answered without touching the member cluster.
+func (m previewMeta) apply(preview *scopePreview) {
+	if len(m.Tools) > 0 {
+		preview.Tools = make([]string, 0, len(m.Tools))
+		for _, tool := range m.Tools {
+			preview.Tools = append(preview.Tools, string(tool))
+		}
+	}
+	preview.Source = string(m.Source)
+	preview.Request = m.Request
+	if m.TTL != nil {
+		preview.TTL = m.TTL.Duration.String()
+	}
 }
 
 // previewObject is one object a preview sample names.
@@ -396,7 +468,7 @@ const (
 )
 
 // previewOf reads what one scope reaches, on behalf of the session it belongs to.
-func previewOf(c *gin.Context, ref appv1.ObjectRef, namespaces []string, target appv1.PermissionTarget) (scopePreview, error) {
+func previewOf(c *gin.Context, ref appv1.ObjectRef, namespaces []string, target appv1.PermissionTarget, meta previewMeta) (scopePreview, error) {
 	session, err := sessionOfRef(c.Request.Context(), ref)
 	if err != nil {
 		return scopePreview{}, err
@@ -412,7 +484,35 @@ func previewOf(c *gin.Context, ref appv1.ObjectRef, namespaces []string, target 
 		return scopePreview{}, err
 	}
 
-	return previewScope(c.Request.Context(), access, scope)
+	preview, err := previewScope(c.Request.Context(), access, scope)
+	if err != nil {
+		return scopePreview{}, err
+	}
+	meta.apply(&preview)
+	preview.Kinds = append([]string(nil), target.Kinds...)
+	preview.MatchLabels = target.MatchLabels
+	preview.MatchAnnotations = target.MatchAnnotations
+
+	// The scope the record states and the scope the matcher was built from are
+	// the same object, so a namespace list that the request narrowed is what the
+	// reader should see rather than the count of what happened to match.
+	preview.Namespaces = len(scope.Namespaces)
+
+	return preview, nil
+}
+
+// requestOfGrant names the request an authorization was produced from.
+//
+// The controller names a grant after the request that produced it (`grant-` +
+// the request's name), and that name is the only back-reference the object
+// carries: a reader routing a stuck or stale authorization needs the request it
+// came from, and asking for it is one string operation rather than a list of
+// the namespace's requests.
+func requestOfGrant(_ *gin.Context, grant *appv1.AgentPermission) string {
+	if grant.Spec.Source != appv1.PermissionSourceRequest {
+		return ""
+	}
+	return strings.TrimPrefix(grant.Name, "grant-")
 }
 
 // sessionOfRef reads the session one reference names.
@@ -473,6 +573,13 @@ func previewScope(ctx context.Context, access *memberAccess, scope permission.Sc
 	stopped := false
 	record := func(namespace string, object *unstructured.Unstructured, gvk string) bool {
 		count++
+		// The split is built as the walk goes rather than from the sample: the
+		// sample is deliberately short, and "twelve Deployments" has to mean the
+		// twelve that were counted, not the three the reader happens to see.
+		if preview.ByKind == nil {
+			preview.ByKind = make(map[string]int)
+		}
+		preview.ByKind[object.GetKind()]++
 		if len(preview.Sample) < previewSampleSize {
 			preview.Sample = append(preview.Sample, previewObject{
 				Namespace: namespace, APIVersion: gvk, Kind: object.GetKind(), Name: object.GetName(),
@@ -480,6 +587,7 @@ func previewScope(ctx context.Context, access *memberAccess, scope permission.Sc
 		}
 		if count >= maxPreviewObjects {
 			preview.Truncated = true
+			preview.ScanLimit = maxPreviewObjects
 			stopped = true
 		}
 		return stopped

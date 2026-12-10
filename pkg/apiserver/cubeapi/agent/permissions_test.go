@@ -198,6 +198,29 @@ func TestResolveAgentPermissionPreviewsLiveObjects(t *testing.T) {
 	if preview.AbsorbedBy != "perm-wide" {
 		t.Errorf("absorbedBy = %q, want the covering authorization", preview.AbsorbedBy)
 	}
+
+	// The other half of the answer: what the scope permits, stated as data rather
+	// than left to the console's own reading of the spec. "Is this too wide?" is
+	// a question about the permission, and a reviewer cannot answer it from an
+	// object count alone.
+	if len(preview.Tools) != 1 || preview.Tools[0] != string(appv1.ToolGetResource) {
+		t.Errorf("tools = %v, want the authorization's own tool list", preview.Tools)
+	}
+	if len(preview.Kinds) != 1 || preview.Kinds[0] != "apps/v1/Deployment" {
+		t.Errorf("kinds = %v, want the kind the authorization was written for", preview.Kinds)
+	}
+	if preview.MatchLabels["app"] != "shop-web" {
+		t.Errorf("matchLabels = %v, want the selector the scope was written with", preview.MatchLabels)
+	}
+	if preview.Source != string(appv1.PermissionSourceManual) {
+		t.Errorf("source = %q, want the record's own source", preview.Source)
+	}
+	if byKind := preview.ByKind["Deployment"]; byKind != 1 {
+		t.Errorf("byKind = %v, want the counted object split by kind", preview.ByKind)
+	}
+	if preview.Request != "" {
+		t.Errorf("request = %q, want none: a manual authorization was not produced by one", preview.Request)
+	}
 }
 
 // An authorization tied to a session that was deleted and recreated is not a
@@ -261,8 +284,13 @@ func TestResolveBaselineUsesTheStoredCount(t *testing.T) {
 
 	var preview scopePreview
 	decodeAnswer(t, recorder.Body.Bytes(), &preview)
-	if preview.Objects != 7 || preview.Namespaces != 1 {
-		t.Errorf("preview = %+v, want the controller's stored count", preview)
+	// A baseline's reach is a member snapshot, and it is reported as such: the
+	// live-count field belongs to scoped authorizations, whose reach is a read.
+	if preview.Members != 7 || preview.Namespaces != 1 {
+		t.Errorf("preview = %+v, want the controller's stored member count", preview)
+	}
+	if preview.Objects != 0 {
+		t.Errorf("objects = %d, want 0: a baseline reaches members, not a live match", preview.Objects)
 	}
 }
 

@@ -995,7 +995,14 @@ func (h *Handler) resolvePermissionRequest(c *gin.Context) {
 	// The preview is asked about the scope the request names, and it needs the
 	// tools as well: a scope without its tools is a different question from the
 	// one the approver is really answering.
-	preview, err := previewOf(c, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target)
+	preview, err := previewOf(c, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target, previewMeta{
+		Tools:  request.Spec.Tools,
+		TTL:    request.Spec.TTL,
+		Source: appv1.PermissionSourceRequest,
+		// A request is previewed before it becomes an authorization, so it names
+		// itself rather than a grant that does not exist yet.
+		Request: request.Name,
+	})
 	if err != nil {
 		previewFailure(c, err, "request")
 		return

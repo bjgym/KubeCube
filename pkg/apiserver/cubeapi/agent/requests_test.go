@@ -702,4 +702,18 @@ func TestResolvePermissionRequestPreviewsTheScope(t *testing.T) {
 	if preview.Namespaces != 1 || len(preview.Sample) != 1 {
 		t.Errorf("preview = %+v, want one namespace and one sample", preview)
 	}
+	// A request states what it is asking for, and names itself: an approver
+	// previewing it has to see the tools and the selectors, not only the reach.
+	if preview.Request != request.Name {
+		t.Errorf("request = %q, want the request's own name %q", preview.Request, request.Name)
+	}
+	if len(preview.Tools) == 0 {
+		t.Errorf("tools = %v, want the tools this request asks for", preview.Tools)
+	}
+	if preview.MatchLabels["app"] != "shop-web" {
+		t.Errorf("matchLabels = %v, want the selector the request asks for", preview.MatchLabels)
+	}
+	if preview.Source != string(appv1.PermissionSourceRequest) {
+		t.Errorf("source = %q, want %q", preview.Source, appv1.PermissionSourceRequest)
+	}
 }
