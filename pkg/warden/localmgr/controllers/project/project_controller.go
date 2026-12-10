@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -36,6 +35,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/warden/localmgr/controllers/tree"
 )
 
 var _ reconcile.Reconciler = &ProjectReconciler{}
@@ -138,7 +138,15 @@ func (r *ProjectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// The project's namespace is what the spaces live in. HNC used to
 	// materialise it from an anchor, so this sat behind a flag that nothing set;
 	// with HNC gone the platform has to create it.
-	if err := r.crateProjectNamespace(ctx, tenantName, project.Name); err != nil {
+	//
+	// It creates it only the first time. A project namespace that was built
+	// before and is now gone is somebody's deletion: rebuilding it silently would
+	// detach the spaces created under it and replace an unrecoverable
+	// configuration with an empty one that looks healthy. That case is recorded on
+	// the Project instead, and waits for a person to choose between rebuilding and
+	// deleting.
+	_, err = tree.Reconcile(ctx, r.Client, &project, constants.ProjectNsPrefix+project.Name, ownership.ProjectLabels(tenantName, project.Name))
+	if err != nil {
 		clog.Error(err.Error())
 		return ctrl.Result{}, err
 	}
@@ -204,20 +212,4 @@ func SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&tenantv1.Project{}).
 		Complete(r)
-}
-
-func (r *ProjectReconciler) crateProjectNamespace(ctx context.Context, tenant, project string) error {
-	ns := &v1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   constants.ProjectNsPrefix + project,
-			Labels: ownership.ProjectLabels(tenant, project),
-		},
-	}
-
-	err := r.Create(ctx, ns)
-	if err != nil && !errors.IsAlreadyExists(err) {
-		return err
-	}
-
-	return nil
 }
