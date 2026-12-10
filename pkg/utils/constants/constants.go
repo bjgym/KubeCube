@@ -249,6 +249,20 @@ const (
 	OnboardByRegister = "register"
 )
 
+// CubeOnboardTokenAnnotation carries the non-secret half of a one-command
+// onboarding: the digest of the token, the cluster it may onboard, who asked
+// for it, and when it expires and was spent.
+//
+// It lives on the Cluster object the token is for rather than on a Secret, for
+// two reasons. A Secret in the platform's namespace is readable by more
+// identities than a token that onboards one cluster should be, and the record
+// describes the cluster — an operator reading the cluster list is exactly who
+// needs to see that a command was generated and whether it was used.
+//
+// The value is JSON. It is small and it is read whole; a second annotation per
+// field would multiply the writes one command takes.
+const CubeOnboardTokenAnnotation = "cluster.kubecube.io/onboard-token"
+
 // hnc related const
 const (
 	// HncInherited means resource is inherited form upon namespace by hnc

@@ -504,6 +504,48 @@ func listUnownedNsFunc(ctx context.Context) func(cli mgrclient.Client) (corev1.N
 	}
 }
 
+// namespacesWithQuota answers, once per cluster, which namespaces hold a
+// ResourceQuota.
+//
+// The console's inventory asks whether each space is accounted for, and a space
+// may be adopted without a quota — onboarding allows it. Answering that per row
+// with a 404 would put one request behind every space on the page; this answers
+// it for all of them with one list.
+//
+// It reads through the direct client rather than the cache: a cache sees a type
+// it has never watched only after its informer syncs, so the first inventory
+// after a restart would report every space as unquotaed, and a false alarm here
+// is worse than one extra list.
+//
+// It answers by namespace name and not by quota name: what the reader needs is
+// whether an admission check is in force, and any ResourceQuota in the namespace
+// is one. A space whose quota was deleted out of it therefore reads as
+// unaccounted for, which is exactly what it is.
+func namespacesWithQuota(ctx context.Context) func(cli mgrclient.Client) (map[string]bool, error) {
+	return func(cli mgrclient.Client) (map[string]bool, error) {
+		quotaList := corev1.ResourceQuotaList{}
+		if err := cli.Direct().List(ctx, &quotaList); err != nil {
+			return nil, err
+		}
+
+		names := make(map[string]bool, len(quotaList.Items))
+		for _, quotaObj := range quotaList.Items {
+			names[quotaObj.Namespace] = true
+		}
+		return names, nil
+	}
+}
+
+// isSpace reports whether a namespace is one of a project's spaces.
+//
+// The level is what separates a space from the project's own namespace: the
+// owner names the project for both, and only the derived level key says which is
+// which.
+func isSpace(ns *corev1.Namespace) bool {
+	level, ok := ownership.LevelOf(ns)
+	return ok && level == ownership.LevelSpace
+}
+
 func listManagedNsByTenantsFunc(ctx context.Context, tenantList []string) func(cli mgrclient.Client) (corev1.NamespaceList, error) {
 	return func(cli mgrclient.Client) (corev1.NamespaceList, error) {
 		nsList := corev1.NamespaceList{}

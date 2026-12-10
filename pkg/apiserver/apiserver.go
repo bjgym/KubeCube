@@ -29,6 +29,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/authorization"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/cluster"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/healthz"
+	cubeinstall "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/install"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/k8s"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/key"
 	resourcemanage "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/handle"
@@ -69,6 +70,13 @@ func registerCubeAPI(cfg *Config) http.Handler {
 	auditHandler := auditmw.NewHandler(cfg.Gi18nManagers)
 	apisOutsideMiddlewares(router, &auditHandler)
 
+	// The onboarding bootstrap routes fetch the files one command needs: the
+	// script, the manifests, the chart and the registration credential. They are
+	// registered here, before the middlewares, because the cluster calling them
+	// has not joined yet and has no session — the token in their query is what
+	// guards them. See pkg/apiserver/cubeapi/install.
+	cubeinstall.NewHandler().AddPublicApisTo(router)
+
 	// set middlewares for apis below
 	middlewares.SetUpMiddlewares(router, cfg.Gi18nManagers)
 
@@ -79,6 +87,11 @@ func registerCubeAPI(cfg *Config) http.Handler {
 
 	// clusters apis handler
 	cluster.NewHandler().AddApisTo(router)
+
+	// onboarding command minting: the session-authenticated half of the install
+	// API, registered with the console's calls because a person in the console is
+	// who asks for a command.
+	cubeinstall.NewHandler().AddApisTo(router)
 
 	// authZ apis handler
 	authorization.NewHandler().AddApisTo(router)

@@ -39,4 +39,26 @@ FROM alpine:3.18
 WORKDIR /
 COPY --from=builder /workspace/cube .
 
+# The onboarding bundle: the files one `curl | bash` command downloads from this
+# pivot, after the token it carries is redeemed.
+#
+# The pivot serves them rather than pointing a target cluster at a shared
+# download host, because an enterprise install has no route to that host and a
+# host that has to stay reachable is one more thing an install depends on. The
+# directory is assembled by `make install-bundle` before this image is built; a
+# build without it produces a pivot that mints tokens and then 404s the
+# downloads, which is why the Makefile target fails rather than skipping.
+#
+# KUBECUBE_INSTALL_BUNDLE_DIR is the other half of this path; see
+# pkg/apiserver/cubeapi/install/bundle.go.
+#
+# The path is relative to the build context, which is the repository root (the
+# Makefile builds with `.`), not this file's directory: `make install-bundle`
+# assembles the artefacts into build/cube/install-bundle, so that is the path
+# that resolves here. A bare `install-bundle/` looks for them at the root and
+# fails every cube build.
+COPY build/cube/install-bundle/ /opt/kubecube/install/
+
+ENV KUBECUBE_INSTALL_BUNDLE_DIR=/opt/kubecube/install
+
 ENTRYPOINT ["/cube"]

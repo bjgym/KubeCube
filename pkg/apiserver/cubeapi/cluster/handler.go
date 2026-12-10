@@ -70,6 +70,7 @@ func (h *handler) AddApisTo(root *gin.Engine) {
 	r.POST("add", h.addCluster)
 	r.POST("nsquota", h.createNsAndQuota)
 	r.POST("nsquota/onboard", h.onboardNamespace)
+	r.POST("nsquota/offboard", h.offboardNamespace)
 	r.GET("cuberesourcequotas", h.getCubeResourceQuota)
 }
 
@@ -412,6 +413,13 @@ type respBody struct {
 	// for a platform administrator, and it is what tells the console to show the
 	// namespace without a project or a tenant rather than as a broken one.
 	Unmanaged bool `json:"unmanaged,omitempty"`
+
+	// QuotaMissing marks a space that holds no ResourceQuota of its own. A space
+	// may be adopted without one — onboarding allows it — and the console then
+	// offers to create one rather than to edit a quota that is not there. Only a
+	// space is expected to have one, so a tenant's or a project's own namespace
+	// never sets it, and neither does a namespace the platform does not own.
+	QuotaMissing bool `json:"quotaMissing,omitempty"`
 }
 
 // getSubNamespaces lists every namespace the caller can see: managed tenant,
@@ -479,6 +487,14 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 			clusterName = cluster.Name
 		}
 
+		// Which namespaces are accounted for, asked once for the whole cluster: a
+		// space's quota is read per row otherwise, and onboarding may leave one out.
+		quotaNamespaces, err := namespacesWithQuota(ctx)(cli)
+		if err != nil {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+			return
+		}
+
 		for _, ns := range nsList.Items {
 			if !ns.ObjectMeta.DeletionTimestamp.IsZero() {
 				continue
@@ -512,6 +528,7 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 				Project:       project,
 				Tenant:        tenant,
 				NamespaceBody: ns,
+				QuotaMissing:  !quotaNamespaces[ns.Name] && isSpace(&ns),
 			}
 
 			items = append(items, item)
@@ -785,6 +802,11 @@ func (h *handler) createNsAndQuota(c *gin.Context) {
 	cli := clients.Interface().Kubernetes(data.Cluster)
 	ctx := c.Request.Context()
 
+	if data.Space == nil {
+		response.FailReturn(c, errcode.InvalidBodyFormat)
+		return
+	}
+
 	ns := data.Space.Namespace()
 	if ns == nil {
 		response.FailReturn(c, errcode.InvalidBodyFormat)
@@ -849,28 +871,35 @@ func (h *handler) createNsAndQuota(c *gin.Context) {
 		time.Sleep(retryInterval)
 	}
 
-	// The space's quota is created on the member, and the member's resourcequota webhook
-	// checks the tenant's per-cluster quota on the pivot before it lets it through. The
-	// console sends a space's quota and never its tenant's, so a tenant created before
-	// the clusters it runs on has no parent there and no space can be created on them.
+	// The quota is optional on both paths, because onboarding lets an administrator
+	// adopt a namespace without one and the console sends one payload shape for
+	// both. A space created this way leaves the tenant's accounting unaware of it
+	// just as an onboarded one does, and the inventory reports both the same way.
 	if data.ResourceQuota != nil {
+		// The space's quota is created on the member, and the member's resourcequota webhook
+		// checks the tenant's per-cluster quota on the pivot before it lets it through. The
+		// console sends a space's quota and never its tenant's, so a tenant created before
+		// the clusters it runs on has no parent there and no space can be created on them.
 		if err = ensureTenantQuota(ctx, h.Direct(), data.Cluster, data.Space.Labels[constants.TenantLabel], data.ResourceQuota.Spec.Hard); err != nil {
 			rollback()
 			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
 			return
 		}
-	}
 
-	// final action failed would rollback whole action
-	err = cli.Direct().Create(ctx, data.ResourceQuota)
-	if err != nil {
-		rollback()
-		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
-		return
-	}
+		// final action failed would rollback whole action
+		err = cli.Direct().Create(ctx, data.ResourceQuota)
+		if err != nil {
+			rollback()
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+			return
+		}
 
-	clog.Debug("user %v create ns %v and resourceQuota %v in cluster %v success",
-		username, data.Space.Name, data.ResourceQuota.Name, data.Cluster)
+		clog.Debug("user %v create ns %v and resourceQuota %v in cluster %v success",
+			username, data.Space.Name, data.ResourceQuota.Name, data.Cluster)
+	} else {
+		clog.Debug("user %v create ns %v without a resourceQuota in cluster %v success",
+			username, data.Space.Name, data.Cluster)
+	}
 
 	response.SuccessJsonReturn(c, "success")
 }
@@ -932,6 +961,15 @@ func ensureTenantQuota(ctx context.Context, c client.Client, cluster, tenant str
 // management: it labels it as a space of the project the request names and gives
 // it the ResourceQuota the console expects a space to have.
 //
+// The quota is optional. Adopting a namespace is a permission and accounting
+// decision; the quota is how the platform bounds what runs in it, and an
+// administrator may deliberately not want one — a namespace holding something
+// the platform does not schedule, or one whose limits are managed elsewhere.
+// Refusing that would leave the namespace either unmanaged or managed and
+// over-quota, and the console offers no third state. When the body carries no
+// resourceQuota the namespace is labelled and nothing else, and both the console
+// and this API report the space as one without a quota from then on.
+//
 // The body is createNsAndQuota's, because the console builds one payload shape
 // for both: the namespace to adopt is named where a created one would be, and
 // the tenant and project are its labels. What differs is that the namespace is
@@ -939,7 +977,7 @@ func ensureTenantQuota(ctx context.Context, c client.Client, cluster, tenant str
 // see the quota step.
 //
 // @Summary onboard an unmanaged namespace as a space
-// @Description label an existing unmanaged namespace as a space of a project and create its resourceQuota
+// @Description label an existing unmanaged namespace as a space of a project and, when the body carries one, create its resourceQuota
 // @Tags cluster
 // @Param nsAndQuota body nsAndQuota true "namespace and quota data"
 // @Success 200 {string} string "success"
@@ -972,7 +1010,7 @@ func (h *handler) onboardNamespace(c *gin.Context) {
 		return
 	}
 
-	if data.Space == nil || data.ResourceQuota == nil {
+	if data.Space == nil {
 		response.FailReturn(c, errcode.InvalidBodyFormat)
 		return
 	}
@@ -1041,29 +1079,31 @@ func (h *handler) onboardNamespace(c *gin.Context) {
 		return
 	}
 
-	// The quota has to land in the namespace being onboarded, whatever the body
-	// says: a quota in another namespace would leave this one unadmitted and
-	// create a quota where nobody asked for one.
-	if data.ResourceQuota.Name == "" || data.ResourceQuota.Namespace != ns.Name {
-		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, "the resourceQuota must be named and created in namespace %v", ns.Name))
-		return
-	}
+	if data.ResourceQuota != nil {
+		// The quota has to land in the namespace being onboarded, whatever the body
+		// says: a quota in another namespace would leave this one unadmitted and
+		// create a quota where nobody asked for one.
+		if data.ResourceQuota.Name == "" || data.ResourceQuota.Namespace != ns.Name {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, "the resourceQuota must be named and created in namespace %v", ns.Name))
+			return
+		}
 
-	// Everything that can be known before the namespace changes is known here, so
-	// that the two writes that follow are the only things left to fail. A quota
-	// already under the name this space is supposed to use means a previous
-	// attempt got this far; the namespace is still unmanaged, so the leftover can
-	// be looked at and removed before trying again.
-	leftover := &v1.ResourceQuota{}
-	err = cli.Direct().Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: data.ResourceQuota.Name}, leftover)
-	if err == nil {
-		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
-			"namespace %v already holds a resourceQuota named %v", ns.Name, data.ResourceQuota.Name))
-		return
-	}
-	if !errors.IsNotFound(err) {
-		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
-		return
+		// Everything that can be known before the namespace changes is known here, so
+		// that the two writes that follow are the only things left to fail. A quota
+		// already under the name this space is supposed to use means a previous
+		// attempt got this far; the namespace is still unmanaged, so the leftover can
+		// be looked at and removed before trying again.
+		leftover := &v1.ResourceQuota{}
+		err = cli.Direct().Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: data.ResourceQuota.Name}, leftover)
+		if err == nil {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+				"namespace %v already holds a resourceQuota named %v", ns.Name, data.ResourceQuota.Name))
+			return
+		}
+		if !errors.IsNotFound(err) {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+			return
+		}
 	}
 
 	// The labels are the commit point: every reader of a namespace's tenancy goes
@@ -1088,22 +1128,196 @@ func (h *handler) onboardNamespace(c *gin.Context) {
 		return
 	}
 
-	err = cli.Direct().Create(ctx, data.ResourceQuota)
-	if err != nil {
-		// There is no rollback: the namespace is managed from here on, and undoing
-		// that by deleting it would take everything it holds with it. The failure
-		// is reported as the state it leaves behind, so an administrator can see
-		// that the space exists without its quota rather than that nothing
-		// happened.
-		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
-			"namespace %v is now managed by project %v, but its resourceQuota was not created: %v", ns.Name, project, err))
-		return
+	if data.ResourceQuota != nil {
+		err = cli.Direct().Create(ctx, data.ResourceQuota)
+		if err != nil {
+			// There is no rollback: the namespace is managed from here on, and undoing
+			// that by deleting it would take everything it holds with it. The failure
+			// is reported as the state it leaves behind, so an administrator can see
+			// that the space exists without its quota rather than that nothing
+			// happened.
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+				"namespace %v is now managed by project %v, but its resourceQuota was not created: %v", ns.Name, project, err))
+			return
+		}
 	}
 
 	clog.Info("user %v onboarded namespace %v into project %v of tenant %v in cluster %v",
 		username, ns.Name, project, tenant, data.Cluster)
 
 	response.SuccessJsonReturn(c, "success")
+}
+
+// offboardNamespace releases a space from the project that owns it.
+//
+// It is the inverse of onboarding, and it exists because onboarding is
+// reachable from the console: an administrator who can adopt a namespace has to
+// be able to put it back, or the only way out of a mistaken adoption is to
+// delete the namespace and everything it holds.
+//
+// What a release has to undo is measured by what onboarding wrote: the ownership
+// labels every reader of a namespace's tenancy consults, the tenant and project
+// labels that select a tenant's whole subtree, the RoleBindings warden spread
+// for the project's members — which are not re-derived when the labels disappear
+// because the namespace predicate stops matching — and the space's ResourceQuota,
+// whose deletion drops it from the parent CubeResourceQuota's accounting through
+// the warden finalizer.
+//
+// Everything the namespace holds is kept. A release changes who may reach it,
+// not what is in it, which is what onboarding promised in reverse.
+//
+// A leaked propagated binding is dealt with by removing this namespace's own
+// first, before the labels, so that a failure part-way leaves a space that is
+// still managed rather than one nobody owns but the old project can still reach.
+//
+// @Summary release an onboarded space from its project
+// @Description remove a space's ownership labels, the bindings spread into it and its resourceQuota, leaving its contents in place
+// @Tags cluster
+// @Param offboard body cluster.offboardNamespaceBody true "namespace to release"
+// @Success 200 {string} string "success"
+// @Failure 400 {object} errcode.ErrorInfo
+// @Failure 500 {object} errcode.ErrorInfo
+// @Router /api/v1/cube/clusters/nsquota/offboard  [post]
+func (h *handler) offboardNamespace(c *gin.Context) {
+	data := &offboardNamespaceBody{}
+	if err := c.ShouldBindJSON(data); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
+	}
+
+	ctx := c.Request.Context()
+	username := c.GetString(constants.UserName)
+
+	// Releasing a space changes who can reach data that already exists, so it is
+	// the same decision as onboarding and reaches the same audience.
+	user := &userv1.User{}
+	if err := h.Cache().Get(ctx, types.NamespacedName{Name: username}, user); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
+	}
+	if !userv1.IsPlatformAdmin(user) {
+		response.FailReturn(c, errcode.ForbiddenErr)
+		return
+	}
+
+	if data.Space == nil || data.Space.Name == "" {
+		response.FailReturn(c, errcode.InvalidBodyFormat)
+		return
+	}
+
+	cli := clients.Interface().Kubernetes(data.Cluster)
+	if cli == nil {
+		response.FailReturn(c, errcode.ClusterNotFoundError(data.Cluster))
+		return
+	}
+
+	ns := &v1.Namespace{}
+	err := cli.Direct().Get(ctx, types.NamespacedName{Name: data.Space.Name}, ns)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+				"namespace %v does not exist in cluster %v", data.Space.Name, data.Cluster))
+			return
+		}
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
+	}
+
+	if err = offboardable(ns); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+			"namespace %v cannot be released: %v", ns.Name, err))
+		return
+	}
+
+	tenant := ns.Labels[ownership.TenantKey]
+	project := ns.Labels[constants.ProjectLabel]
+
+	// The bindings go first. The labels are the commit point: once they are gone
+	// the namespace is unmanaged, and every reader that used to resolve it
+	// through them stops. A failure before that point leaves a managed space whose
+	// members are momentarily without access, which the next reconcile restores;
+	// a failure after it would leave a namespace nobody owns and the old project
+	// still reaches.
+	if err = removePropagatedBindings(ctx, cli, ns.Name); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+			"the role bindings spread into namespace %v could not be removed: %v", ns.Name, err))
+		return
+	}
+
+	// The quota is torn down before the labels for the same reason onboarding
+	// creates it after them: the webhook selects on the owner label, so a quota
+	// deleted while the namespace is still owned is admitted under its project's
+	// chain, and one deleted afterwards would report to a parent it no longer
+	// belongs to.
+	quotaName := releasedSpaceQuotaName(data.Cluster, ns.Labels, ns.Name)
+	quota := &v1.ResourceQuota{}
+	err = cli.Direct().Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: quotaName}, quota)
+	if err != nil && !errors.IsNotFound(err) {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
+	}
+	if err == nil {
+		if err = cli.Direct().Delete(ctx, quota); err != nil && !errors.IsNotFound(err) {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+				"the resourceQuota of namespace %v could not be removed: %v", ns.Name, err))
+			return
+		}
+	}
+
+	patch := client.MergeFrom(ns.DeepCopy())
+	for key := range releasableLabels(ns.Labels) {
+		delete(ns.Labels, key)
+	}
+	if err = cli.Direct().Patch(ctx, ns, patch); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
+	}
+
+	clog.Info("user %v released namespace %v from project %v of tenant %v in cluster %v",
+		username, ns.Name, project, tenant, data.Cluster)
+
+	response.SuccessJsonReturn(c, "success")
+}
+
+// offboardNamespaceBody is the release request: the cluster and the space.
+//
+// The space is spelled with the same struct the console sends for onboarding,
+// so one payload shape covers both directions and a namespace is named the same
+// way going out as it came in. Only its name is read — the tenant and project
+// a release needs come from the namespace itself, because a request that
+// disagreed with the labels would be releasing something other than what it
+// names.
+type offboardNamespaceBody struct {
+	Cluster string                   `json:"cluster"`
+	Space   *transition.SpaceRequest `json:"space"`
+}
+
+// removePropagatedBindings deletes the RoleBindings warden spread into a
+// namespace for its tenant's and project's members.
+//
+// They are read from the API server rather than the cache: a release is a
+// one-off action on one namespace, and the cache holds every binding in the
+// cluster. The selector narrows it to the namespaces that carry the marker
+// anyway, and the second check is what makes the deletion safe — a binding a
+// person wrote is not the platform's to remove.
+func removePropagatedBindings(ctx context.Context, cli mgrclient.Client, namespace string) error {
+	bindings := &rbacv1.RoleBindingList{}
+	err := cli.Direct().List(ctx, bindings, client.InNamespace(namespace))
+	if err != nil {
+		return err
+	}
+
+	for i := range bindings.Items {
+		binding := &bindings.Items[i]
+		if !isPropagatedBinding(binding) {
+			continue
+		}
+		if err = cli.Direct().Delete(ctx, binding); err != nil && !errors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	return nil
 }
 
 type getCubeResourceQuotaResp struct {

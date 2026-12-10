@@ -5,6 +5,16 @@
 IMG ?= hub.c.163.com/kubecube/cube:v0.0.1
 IMAGE_MCP ?= hub.c.163.com/kubecube/mcp:v0.1.0
 MULTI_ARCH ?= true
+# Where the sibling installer and chart checkouts live, so the cube image can
+# carry the artefacts one onboarding command needs. A checkout that has them as
+# siblings of this repository needs nothing; CI passes its own paths.
+INSTALLER_DIR ?= ../kubecube-installer
+CHART_DIR ?= ../kubecube-chart
+# The directory inside the build context the artefacts are assembled into, and
+# the path inside the image the handler reads. build/cube/Dockerfile is the other
+# half of both.
+INSTALL_BUNDLE_STAGE ?= build/cube/install-bundle
+INSTALL_BUNDLE_DIR ?= /opt/kubecube/install
 # Produce CRDs that work back to Kubernetes 1.11 (no version conversion)
 CRD_OPTIONS ?= "crd:trivialVersions=true,preserveUnknownFields=false"
 
@@ -114,13 +124,43 @@ else
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -a -o kubecube-mcp cmd/kubecube-mcp/main.go
 endif
 
+## onboarding bundle
+
+# install-bundle assembles the files one onboarding command downloads.
+#
+# The pivot serves its own copies rather than pointing a target cluster at a
+# shared download host: an enterprise install has no route to that host, and a
+# host that has to stay reachable is one more thing an install depends on. The
+# files are the installer scripts, the manifests they reference and the chart —
+# the same three things an offline bundle carries, minus the images.
+#
+# The target fails rather than skipping: a cube image without them serves a
+# command whose downloads 404, which is worse than not serving a command at all.
+install-bundle:
+	@test -d "$(INSTALLER_DIR)" || (echo "INSTALLER_DIR=$(INSTALLER_DIR) does not exist; point it at the kubecube-installer checkout" && exit 1)
+	@test -d "$(CHART_DIR)" || (echo "CHART_DIR=$(CHART_DIR) does not exist; point it at the kubecube-chart checkout" && exit 1)
+	@rm -rf "$(INSTALL_BUNDLE_STAGE)"
+	@mkdir -p "$(INSTALL_BUNDLE_STAGE)/manifests"
+	@echo "assembling the onboarding bundle from $(INSTALLER_DIR) and $(CHART_DIR)"
+	@cp "$(INSTALLER_DIR)"/*.sh "$(INSTALL_BUNDLE_STAGE)/manifests/"
+	@cp "$(INSTALLER_DIR)/install.conf" "$(INSTALL_BUNDLE_STAGE)/manifests/"
+	@cp -a "$(INSTALLER_DIR)/cni" "$(INSTALL_BUNDLE_STAGE)/manifests/"
+	@cp "$(INSTALLER_DIR)/member-bootstrap.sh" "$(INSTALL_BUNDLE_STAGE)/member-bootstrap.sh"
+	@tar -C "$(INSTALL_BUNDLE_STAGE)/manifests" -czf "$(INSTALL_BUNDLE_STAGE)/manifests.tar.gz" .
+	@tar -C "$(CHART_DIR)/.." -czf "$(INSTALL_BUNDLE_STAGE)/kubecube-chart.tar.gz" "$(notdir $(CHART_DIR))"
+	@rm -rf "$(INSTALL_BUNDLE_STAGE)/manifests"
+	@echo "onboarding bundle: $$(ls -la $(INSTALL_BUNDLE_STAGE) | tail -n +2 | wc -l) files"
+
+clean-install-bundle:
+	@rm -rf "$(INSTALL_BUNDLE_STAGE)"
+
 ## build docker images
 
-docker-build-cube: vendor
+docker-build-cube: vendor install-bundle
 	MULTI_ARCH=false
 	docker build -f ./build/cube/Dockerfile -t ${IMG} .
 
-docker-build-cube-multi-arch: vendor
+docker-build-cube-multi-arch: vendor install-bundle
 	MULTI_ARCH=true
 	docker buildx build -f ./build/cube/Dockerfile -t ${IMG} --platform=linux/arm,linux/arm64,linux/amd64 . --push
 
