@@ -65,6 +65,7 @@ func (h *handler) AddApisTo(root *gin.Engine) {
 	r.GET("namespaces", h.getClusterNames)
 	r.GET("resources", h.getClusterResource)
 	r.GET("subnamespaces", h.getSubNamespaces)
+	r.GET("capabilities", h.getOnboardCapabilities)
 	r.POST("register", h.registerCluster)
 	r.POST("add", h.addCluster)
 	r.POST("nsquota", h.createNsAndQuota)
@@ -96,6 +97,11 @@ type clusterMetaInfo struct {
 	IngressDomainSuffix string            `json:"ingressDomainSuffix,omitempty"`
 	Labels              map[string]string `json:"labels,omitempty"`
 	Annotations         map[string]string `json:"annotations,omitempty"`
+
+	// How this cluster came to be part of the platform, and what kind of
+	// credential the pivot holds for it. Both are read-only and derived; see
+	// onboard_mode.go.
+	transportMeta
 }
 
 type clusterLivedataInfo struct {
@@ -553,19 +559,29 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 	response.SuccessReturn(c, res)
 }
 
-// scriptData is the data to render script
+// scriptData is the body the console sends to onboard a cluster by having the
+// pivot install its own resources into it.
+//
+// The name is older than the endpoint: it used to render an install script. What
+// it carries now is the cluster record the console builds plus the kubeconfig the
+// pivot needs to reach the cluster with, which is why every field here is a
+// decision somebody made in the dialog and nothing is derived.
 type scriptData struct {
 	ClusterName string `json:"clusterName"`
-	KubeConfig  string `json:"kubeConfig"`
-	K8sEndpoint string `json:"k8sEndpoint,omitempty"`
-	NetworkType string `json:"networkType,omitempty"`
-	Description string `json:"description,omitempty"`
-	HarborAddr  string `json:"harborAddr,omitempty"`
+	// ClusterDisplayName is the name the console shows, stamped as the cn-name
+	// annotation. It is optional: without it the cluster is listed under its
+	// identifier, which is the shape every reader already falls back to.
+	ClusterDisplayName string `json:"clusterDisplayName,omitempty"`
+	KubeConfig         string `json:"kubeConfig"`
+	K8sEndpoint        string `json:"k8sEndpoint,omitempty"`
+	NetworkType        string `json:"networkType,omitempty"`
+	Description        string `json:"description,omitempty"`
+	HarborAddr         string `json:"harborAddr,omitempty"`
 }
 
-// addCluster return script which need be execute in member cluster node
+// addCluster onboard a cluster by installing the platform's own resources into it
 // @Summary Add cluster
-// @Description add cluster to KubeCube
+// @Description onboard a cluster by installing the platform's member-side resources into it. Requires a kubeconfig with cluster-administrator rights in the target cluster, and a pivot that is not in register mode.
 // @Tags cluster
 // @Param scriptData body scriptData true "new cluster raw data"
 // @Success 200 {string} string "success"
@@ -581,10 +597,29 @@ func (h *handler) addCluster(c *gin.Context) {
 		defaultDescription = "this is member cluster"
 	)
 
+	// Refused before the body is read: on a platform in register mode the
+	// reconciler returns before its first write, so accepting this request would
+	// create a Cluster object that stays in `processing` forever. The console is
+	// answered with the structured reason so it can offer the other path.
+	if !pushOnboardAvailable() {
+		response.FailReturnData(c, errcode.CustomReturn(http.StatusBadRequest,
+			"this platform is in register mode (WARDEN_REGISTER_MODE_ENABLE=true), so it does not install resources into clusters: install the member side in the target cluster and let its warden register it, or ask an operator to turn register mode off"),
+			map[string]interface{}{
+				"onboardMode":          string(onboardModeRegister),
+				"pushOnboardAvailable": false,
+			})
+		return
+	}
+
 	d := scriptData{}
 	err := c.ShouldBindJSON(&d)
 	if err != nil {
 		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
+	}
+
+	if len(d.ClusterName) == 0 {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, "clusterName is required"))
 		return
 	}
 
@@ -613,16 +648,21 @@ func (h *handler) addCluster(c *gin.Context) {
 	}
 
 	cluster := &clusterv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: d.ClusterName,
-		},
+		ObjectMeta: objectMetaWithDisplayName(d.ClusterName, d.ClusterDisplayName),
 		Spec: clusterv1.ClusterSpec{
 			KubeConfig:            kubeConfig,
 			KubernetesAPIEndpoint: config.Host,
 			IsMemberCluster:       true,
-			Description:           d.Description,
+			// The push path never set this, so every cluster it onboarded was
+			// reported as not writable and no workload was ever placed on it by
+			// anything that selects a writable cluster (the agent runtime's app
+			// registry is one such caller). A cluster the platform installs its
+			// own agent into is writable by definition.
+			IsWritable:  true,
+			Description: d.Description,
 		},
 	}
+	stampOnboardMode(cluster, onboardModePush)
 
 	if len(d.NetworkType) > 0 {
 		cluster.Spec.NetworkType = d.NetworkType
@@ -639,18 +679,29 @@ func (h *handler) addCluster(c *gin.Context) {
 
 	err = h.Direct().Create(c.Request.Context(), cluster)
 	if err != nil {
+		// A taken identifier is reported rather than swallowed. It used to be
+		// logged and answered with success, so a second onboarding of the same
+		// name silently discarded the kubeconfig the caller just pasted and left
+		// the dialog claiming the cluster had been added.
 		if errors.IsAlreadyExists(err) {
-			clog.Warn(err.Error())
-		} else {
-			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+			response.FailReturnData(c, errcode.CustomReturn(http.StatusConflict,
+				"a cluster named %v already exists; remove its record first, or register it again from the cluster side", d.ClusterName),
+				map[string]interface{}{"clusterName": d.ClusterName})
 			return
 		}
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
+		return
 	}
 
 	response.SuccessJsonReturn(c, "success")
 }
 
 // registerCluster is a callback api for add cluster to pivot cluster
+//
+// The body is the cluster's own statement of itself, written by its warden from
+// what the chart gave it; the pivot stamps the mode it arrived by, because only
+// this endpoint receives a registration. What the cluster says about its own name
+// is kept: the warden has no display name to send, so none is invented here.
 func (h *handler) registerCluster(c *gin.Context) {
 	cluster := &clusterv1.Cluster{}
 	err := c.ShouldBindJSON(cluster)
@@ -660,10 +711,25 @@ func (h *handler) registerCluster(c *gin.Context) {
 		return
 	}
 
+	if cluster.Name == "" {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, "cluster metadata.name is required"))
+		return
+	}
+
+	// Only a member that joined is marked. The pivot's own warden reaches this
+	// endpoint with inMemberCluster=false, and it is the control plane rather than
+	// a cluster that was onboarded, so it carries no mode.
+	if cluster.Spec.IsMemberCluster {
+		stampOnboardMode(cluster, onboardModeRegister)
+	}
+
 	err = h.Direct().Create(c.Request.Context(), cluster)
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
-			clog.Warn(err.Error())
+			// Registration is idempotent on purpose: a warden restarts, and the
+			// membership it already reported is not an error. It is not silent
+			// either — the log says a second statement of the same cluster arrived.
+			clog.Info("cluster %v registered again; keeping the record already on the pivot", cluster.Name)
 		} else {
 			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, err.Error()))
 			return
@@ -673,15 +739,34 @@ func (h *handler) registerCluster(c *gin.Context) {
 	response.SuccessJsonReturn(c, "success")
 }
 
+// getOnboardCapabilities answers what onboarding paths this platform offers, so
+// the console renders one dialog instead of discovering the unavailable path
+// from a refusal.
+// @Summary Show onboarding capabilities
+// @Description report whether this pivot pushes its own resources into clusters, and which path the console should offer by default
+// @Tags cluster
+// @Success 200 {object} onboardCapabilities "{&quot;pushAvailable&quot;:false,&quot;defaultMode&quot;:&quot;register&quot;}"
+// @Failure 500 {object} errcode.ErrorInfo
+// @Router /api/v1/cube/clusters/capabilities  [get]
+func (h *handler) getOnboardCapabilities(c *gin.Context) {
+	response.SuccessReturn(c, capabilitiesOf())
+}
+
+// nsAndQuota is the body both space paths bind: the namespace to create or
+// adopt, and the quota to give it.
+//
+// ResourceQuota is a pointer and may bind nil, which is a space without a quota
+// rather than a malformed request. Both handlers accept that shape — see
+// onboardNamespace for why an administrator would want it.
 type nsAndQuota struct {
 	Cluster       string                   `json:"cluster"`
 	Space         *transition.SpaceRequest `json:"space"`
-	ResourceQuota *v1.ResourceQuota        `json:"resourceQuota"`
+	ResourceQuota *v1.ResourceQuota        `json:"resourceQuota,omitempty"`
 }
 
 // createNsAndQuota create quota when rbac was spread to new namespace
 // @Summary create subNamespace and resourceQuota
-// @Description create subNamespace and resourceQuota
+// @Description create subNamespace and, when the body carries one, its resourceQuota
 // @Tags cluster
 // @Param nsAndQuota body nsAndQuota true "ns and quota data"
 // @Success 200 {string} string "success"

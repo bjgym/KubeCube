@@ -271,16 +271,23 @@ func makeMetadataInfo(cluster clusterv1.Cluster) clusterMetaInfo {
 	info.NetworkType = cluster.Spec.NetworkType
 	info.IngressDomainSuffix = cluster.Spec.IngressDomainSuffix
 	info.Labels = cluster.Labels
-	info.Annotations = cluster.Annotations
-
-	if info.Annotations == nil {
-		info.Annotations = make(map[string]string)
+	// A copy, not the same map: the fallback below writes into it, and writing
+	// into the Cluster object's own annotations would change what every other
+	// reader of that object sees.
+	info.Annotations = make(map[string]string, len(cluster.Annotations)+1)
+	for k, v := range cluster.Annotations {
+		info.Annotations[k] = v
 	}
 
 	// set cluster cn name same as en name by default
 	if _, ok := info.Annotations[constants.CubeCnAnnotation]; !ok {
 		info.Annotations[constants.CubeCnAnnotation] = cluster.Name
 	}
+
+	// How the cluster got here, and what the pivot holds for it. Both are
+	// read-only and derived from the annotation the creating path stamped; see
+	// onboard_mode.go.
+	info.transportMeta = metaOf(cluster)
 
 	return info
 }

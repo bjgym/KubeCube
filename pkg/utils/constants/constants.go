@@ -224,6 +224,29 @@ const (
 
 	// CubeCnAnnotation is the annotation of cluster contains cluster cn name
 	CubeCnAnnotation = "cluster.kubecube.io/cn-name"
+
+	// CubeOnboardAnnotation records how a cluster came to be one of this
+	// platform's: whether the pivot pushed its own resources into the cluster
+	// (OnboardByPush, which takes the cluster's administrator kubeconfig) or the
+	// cluster's warden registered itself (OnboardByRegister, which takes only a
+	// credential that can create a Cluster object).
+	//
+	// It is an annotation rather than a field on ClusterSpec because it records
+	// what already happened, not something anybody chooses afterwards: it is
+	// written once, by whichever of the two paths created the object, and it never
+	// changes. It is what lets the console say which path a cluster took without
+	// inferring it from a credential it must not read, and what lets the API
+	// distinguish the two in a list a person is looking at.
+	CubeOnboardAnnotation = "cluster.kubecube.io/onboard-mode"
+)
+
+const (
+	// OnboardByPush is the annotation value for a cluster the pivot installed into.
+	OnboardByPush = "push"
+
+	// OnboardByRegister is the annotation value for a cluster whose warden
+	// registered it with the pivot.
+	OnboardByRegister = "register"
 )
 
 // hnc related const

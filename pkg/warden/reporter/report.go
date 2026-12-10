@@ -31,6 +31,7 @@ import (
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/multicluster/scout"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/kubeconfig"
 )
 
@@ -73,6 +74,24 @@ func (r *Reporter) registerIfNeed(ctx context.Context) error {
 				KubernetesAPIEndpoint: cfg.Host,
 			},
 		}
+
+		// This is where self-registration actually happens, and it is not the
+		// pivot's HTTP API: the warden holds a credential for the pivot's
+		// apiserver and creates the Cluster object there, so no endpoint receives
+		// the registration. The mode is stamped here because there is nowhere
+		// else that sees it — the pivot only ever sees an object appear.
+		//
+		// The pivot's own warden runs this same code with inMemberCluster=false.
+		// It is not a member that joined, it is the control plane, so it gets no
+		// mode: marking it `register` would tell a reader the platform holds a
+		// limited token for its own cluster, which is not true.
+		if r.IsMemberCluster {
+			if cluster.Annotations == nil {
+				cluster.Annotations = make(map[string]string)
+			}
+			cluster.Annotations[constants.CubeOnboardAnnotation] = constants.OnboardByRegister
+		}
+
 		err = r.PivotClient.Direct().Create(ctx, cluster)
 		if err != nil {
 			if errors.IsAlreadyExists(err) {
