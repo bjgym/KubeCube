@@ -83,6 +83,14 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 	}, nil
 }
 
+// GrantOf is the decision side's test for one authorization, exported so that a
+// reader can ask the same question the decision asks instead of copying the rule.
+//
+// Its second answer is whether the authorization applies to this session at all.
+func GrantOf(permission *appv1.AgentPermission, session *appv1.AgentSession, now time.Time) (Grant, bool) {
+	return grantOf(permission, session, now)
+}
+
 // grantOf converts one authorization into a grant, and reports whether it
 // applies to this session at all.
 func grantOf(permission *appv1.AgentPermission, session *appv1.AgentSession, now time.Time) (Grant, bool) {

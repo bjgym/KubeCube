@@ -31,6 +31,7 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -66,13 +67,19 @@ const (
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=resourcegroups,verbs=get;list;watch
 
 // Reconciler derives one group's baseline authorization from the sessions that
-// need it.
+// need it, and keeps the phase of every other authorization current.
 type Reconciler struct {
 	client.Client
+
+	// Now is the clock an authorization's TTL is compared against. A nil one
+	// means time.Now, which is what production runs with; a test pins it so the
+	// expiry of a grant can be observed without waiting an hour.
+	Now func() time.Time
 }
 
 // Reconcile keeps one derived baseline in step with its group and its sessions,
-// and keeps the absorption marks of the namespace's authorizations current.
+// keeps the phase of the namespace's other authorizations current, and keeps
+// the absorption marks current.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	// Absorption is a property of a set of authorizations rather than of one
 	// object, so every pass rebuilds it for the namespace: a grant appearing,
@@ -83,13 +90,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	groupName, derived := groupOfBaseline(req.Name)
-	if !derived {
-		// A hand-written authorization's life belongs to whoever wrote it and to
-		// the lifecycle controller M1.5 adds, not to a group's sessions.
-		return ctrl.Result{}, nil
-	}
-
 	permission := &appv1.AgentPermission{}
 	getErr := r.Get(ctx, req.NamespacedName, permission)
 	switch {
@@ -98,6 +98,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		permission = nil
 	default:
 		return ctrl.Result{}, getErr
+	}
+
+	groupName, derived := groupOfBaseline(req.Name)
+	if !derived {
+		// An authorization that is not a baseline is somebody's own: a person
+		// wrote it, or an approval produced it. Its scope belongs to whoever wrote
+		// it, so this controller does not derive it - but its *phase* is observed
+		// state, and nothing else was observing it. An empty phase is what the
+		// table used to read as "Pending" while the decision side read it as "in
+		// force"; see settleScoped.
+		if permission == nil || !permission.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
+		}
+		return r.settleScoped(ctx, permission)
 	}
 
 	if permission != nil && (!permission.DeletionTimestamp.IsZero() || !isDerived(permission)) {
@@ -191,6 +205,55 @@ func (r *Reconciler) adopt(ctx context.Context, permission *appv1.AgentPermissio
 		latest.Spec.Source = appv1.PermissionSourceBaseline
 		return r.Update(ctx, latest)
 	})
+}
+
+// settleScoped writes the phase an authorization's own facts already imply.
+//
+// A scoped authorization that nobody revoked is in force while its TTL has not
+// run out. The decision side reads it exactly that way today: it skips a record
+// whose TTL has passed, and it also treats an *empty* phase as in force. This
+// pass writes down what that rule is already deciding, which is why it changes
+// nothing about what an agent may read - it only stops the object from
+// contradicting the rule it is judged by.
+//
+// The direction matters and must not be reversed. Tightening the loader's
+// empty-phase rule instead, with no backfill, would take access away from
+// sessions that hold it right now; writing the phase first and letting the
+// loader keep its rule is a change no session can feel.
+func (r *Reconciler) settleScoped(ctx context.Context, permission *appv1.AgentPermission) (ctrl.Result, error) {
+	if permission.Status.Phase == appv1.PermissionPhaseRevoked {
+		// A person retired this authorization. That is a decision rather than an
+		// observation, and an observer does not overwrite it.
+		return ctrl.Result{}, nil
+	}
+
+	phase := appv1.PermissionPhaseActive
+	var requeueAfter time.Duration
+	if permission.Spec.TTL != nil && permission.Spec.TTL.Duration > 0 {
+		expiresAt := permission.CreationTimestamp.Add(permission.Spec.TTL.Duration)
+		now := r.now()
+		if !now.Before(expiresAt) {
+			phase = appv1.PermissionPhaseExpired
+		} else {
+			// Come back when it expires rather than polling for it: a record that
+			// expired hours ago but still says Active is a row the table has to
+			// explain away.
+			requeueAfter = expiresAt.Sub(now)
+		}
+	}
+
+	if err := r.writePhase(ctx, client.ObjectKeyFromObject(permission), phase, permission.Status.Resolved); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// now is the clock this pass compares a TTL against.
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 func (r *Reconciler) writePhase(ctx context.Context, key types.NamespacedName, phase appv1.PermissionPhase, resolved appv1.PermissionResolved) error {

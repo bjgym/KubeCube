@@ -18,7 +18,9 @@ package agentpermission
 
 import (
 	"context"
+	"reflect"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 )
 
 const (
@@ -249,9 +252,11 @@ func TestDeletedGroupRevokesTheBaseline(t *testing.T) {
 	}
 }
 
-// A hand-written authorization is not the controller's object, even when its
-// name looks like a baseline's.
-func TestHandWrittenPermissionIsLeftAlone(t *testing.T) {
+// A hand-written authorization's *scope* is not the controller's object, even
+// when its name looks like a baseline's. Its phase is observed state though,
+// and nothing else observed it: writing it down is what stops the object from
+// contradicting the rule it is judged by (see TestSettleWritesOnlyWhatTheDecisionReads).
+func TestHandWrittenPermissionKeepsItsOwnScope(t *testing.T) {
 	manual := &appv1.AgentPermission{
 		ObjectMeta: metav1.ObjectMeta{Name: "perm-manual", Namespace: testNamespace},
 		Spec: appv1.AgentPermissionSpec{
@@ -274,8 +279,8 @@ func TestHandWrittenPermissionIsLeftAlone(t *testing.T) {
 	if got.Spec.Source != appv1.PermissionSourceManual || len(got.Spec.Namespaces) != 1 {
 		t.Errorf("a hand-written authorization was changed: %+v", got.Spec)
 	}
-	if got.Status.Phase != "" {
-		t.Errorf("phase = %q, want the controller to leave it to its own lifecycle", got.Status.Phase)
+	if got.Status.Phase != appv1.PermissionPhaseActive {
+		t.Errorf("phase = %q, want it settled to Active: it carries no TTL, so nothing retires it", got.Status.Phase)
 	}
 }
 
@@ -294,5 +299,127 @@ func TestSessionMapsToItsGroupsBaseline(t *testing.T) {
 	requests = r.groupToBaseline(context.Background(), newGroup(0, 0))
 	if len(requests) != 1 || requests[0].NamespacedName != want {
 		t.Errorf("a group mapped to %v, want %v", requests, want)
+	}
+}
+
+// scopedAuthorization is one somebody-else's authorization, produced by an
+// approval and therefore carrying a session and a TTL.
+func scopedAuthorization(name string, createdAt time.Time, ttl *metav1.Duration) *appv1.AgentPermission {
+	return &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         testNamespace,
+			CreationTimestamp: metav1.NewTime(createdAt),
+		},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster:    testCluster,
+			SessionRef: &appv1.ObjectRef{Namespace: testNamespace, Name: testSession, UID: testGroupUID},
+			Namespaces: []string{testNamespace},
+			Target:     appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}},
+			Tools:      []appv1.ToolName{appv1.ToolGetResource},
+			Effect:     appv1.PermissionEffectAllow,
+			Source:     appv1.PermissionSourceRequest,
+			TTL:        ttl,
+		},
+	}
+}
+
+// What this pass writes is what the decision side was already deciding.
+//
+// It is the whole justification for writing a phase at all: the loader treats an
+// empty phase as in force and skips a record whose TTL has run out, so a pass
+// that substitutes one of those for the other would either widen or narrow what
+// an agent may read. This pins the equivalence by asking the loader itself, for
+// each of the cases this pass can produce.
+func TestSettleWritesOnlyWhatTheDecisionReads(t *testing.T) {
+	hourAgo := time.Now().Add(-time.Hour)
+	longTTL := 2 * time.Hour
+	shortTTL := 10 * time.Minute
+
+	cases := []struct {
+		name      string
+		createdAt time.Time
+		ttl       *metav1.Duration
+		written   appv1.PermissionPhase
+		requeues  bool
+	}{
+		// no TTL: nothing retires it, so it is in force today and says so
+		{name: "no TTL", createdAt: hourAgo, written: appv1.PermissionPhaseActive},
+		// a TTL still running: in force today, and the pass comes back for it
+		{name: "live TTL", createdAt: hourAgo, ttl: &metav1.Duration{Duration: longTTL}, written: appv1.PermissionPhaseActive, requeues: true},
+		// a TTL that ran out: the loader already refuses it, so it says Expired
+		{name: "expired TTL", createdAt: hourAgo, ttl: &metav1.Duration{Duration: shortTTL}, written: appv1.PermissionPhaseExpired},
+	}
+
+	session := newSession(testGroupUID, "Ready")
+	session.UID = types.UID(testGroupUID)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			grant := scopedAuthorization("grant-1", tc.createdAt, tc.ttl)
+			before := &appv1.AgentPermission{}
+			grant.DeepCopyInto(before)
+
+			// what the decision side reads of the record as it arrived
+			wasGrants := inForce(before, session)
+
+			r, fakeClient := newReconciler(t, newGroup(1, 1), session, grant)
+			result, err := r.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: grant.Name},
+			})
+			if err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+
+			after := &appv1.AgentPermission{}
+			if err := fakeClient.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: grant.Name}, after); err != nil {
+				t.Fatalf("cannot read the authorization back: %v", err)
+			}
+			if after.Status.Phase != tc.written {
+				t.Errorf("phase = %q, want %q", after.Status.Phase, tc.written)
+			}
+			// the scope is untouched: this pass observes, it does not derive
+			if !reflect.DeepEqual(before.Spec, after.Spec) {
+				t.Errorf("spec changed: %+v -> %+v", before.Spec, after.Spec)
+			}
+			if got := inForce(after, session); got != wasGrants {
+				t.Errorf("the decision changed: before = %v, after = %v (%v -> %v)", wasGrants, got, before.Status.Phase, after.Status.Phase)
+			}
+			if tc.requeues && result.RequeueAfter <= 0 {
+				t.Errorf("RequeueAfter = %v, want the pass to come back when the TTL runs out", result.RequeueAfter)
+			}
+			if !tc.requeues && result.RequeueAfter != 0 {
+				t.Errorf("RequeueAfter = %v, want none for a record with nothing left to wait for", result.RequeueAfter)
+			}
+		})
+	}
+}
+
+// inForce is the decision side's own test for one record, answered through
+// permission's loader rather than through a copy of its rule: a copy would agree
+// with the code that wrote the phase and prove nothing.
+func inForce(grant *appv1.AgentPermission, session *appv1.AgentSession) bool {
+	_, ok := permission.GrantOf(grant, session, time.Now())
+	return ok
+}
+
+// A person's Revoked decision is not the controller's to overwrite.
+func TestSettleKeepsARevokedAuthorizationRevoked(t *testing.T) {
+	revoked := scopedAuthorization("grant-revoked", time.Now(), nil)
+	revoked.Status.Phase = appv1.PermissionPhaseRevoked
+
+	r, fakeClient := newReconciler(t, newGroup(1, 1), newSession(testGroupUID, "Ready"), revoked)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: revoked.Name},
+	}); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	after := &appv1.AgentPermission{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: revoked.Name}, after); err != nil {
+		t.Fatalf("cannot read the authorization back: %v", err)
+	}
+	if after.Status.Phase != appv1.PermissionPhaseRevoked {
+		t.Errorf("phase = %q, want %q to survive this pass", after.Status.Phase, appv1.PermissionPhaseRevoked)
 	}
 }
