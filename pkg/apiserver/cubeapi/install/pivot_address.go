@@ -45,8 +45,8 @@ import (
 // recorded value rather than deriving one keeps the command and the platform's
 // own record in agreement — and the derived value was wrong in the way that
 // matters, because the platform's client configuration points at the Service
-// ClusterIP (10.96.0.1 in this cluster), which no member outside the cluster can
-// dial.
+// ClusterIP (the apiserver's in-cluster address), which no member outside the
+// cluster can dial.
 func pivotAPIServerAddress(origin string) string {
 	// Read the pivot's own record: it is the address the platform itself uses
 	// when it deploys a member, so a command that names anything else disagrees

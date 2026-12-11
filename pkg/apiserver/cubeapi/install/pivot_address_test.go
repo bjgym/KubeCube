@@ -34,11 +34,11 @@ func TestIsConfiguredAddress(t *testing.T) {
 		{"the placeholder with a port is not an address", "x.x.x.x:30443", false},
 		{"uppercase placeholder is not an address", "X.X.X.X", false},
 		{"a placeholder with a scheme is not an address", "https://x.x.x.x:30443", false},
-		{"a real IPv4 address is an address", "10.211.55.5:30443", true},
-		{"a bare IPv4 address is an address", "10.211.55.5", true},
+		{"a real IPv4 address is an address", "192.0.2.10:30443", true},
+		{"a bare IPv4 address is an address", "192.0.2.10", true},
 		{"a hostname is an address", "pivot.corp:30443", true},
 		{"a hostname that starts with x is an address", "xray.corp", true},
-		{"a scheme is stripped before checking", "https://10.211.55.5:30443", true},
+		{"a scheme is stripped before checking", "https://192.0.2.10:30443", true},
 	}
 
 	for _, tt := range tests {
@@ -57,8 +57,8 @@ func TestIsConfiguredAddress(t *testing.T) {
 func TestPivotAddressPrefersTheConfiguredHost(t *testing.T) {
 	// A configured host wins over the origin, because it is what an operator
 	// set deliberately for exactly this purpose.
-	t.Setenv("PIVOT_CUBE_HOST", "10.211.55.5:30443")
-	if got := PivotAddress("https://console.corp:30444"); got != "10.211.55.5:30443" {
+	t.Setenv("PIVOT_CUBE_HOST", "192.0.2.10:30443")
+	if got := PivotAddress("https://console.corp:30444"); got != "192.0.2.10:30443" {
 		t.Errorf("PivotAddress = %q, want the configured pivot host", got)
 	}
 }
@@ -68,7 +68,7 @@ func TestPivotAddressPrefersTheConfiguredHost(t *testing.T) {
 // from where they are standing.
 func TestPivotAddressFallsBackToTheConsoleHost(t *testing.T) {
 	t.Setenv("PIVOT_CUBE_HOST", "x.x.x.x:30443")
-	if got := PivotAddress("https://10.211.55.5:30444"); got != "10.211.55.5:30443" {
+	if got := PivotAddress("https://192.0.2.10:30444"); got != "192.0.2.10:30443" {
 		t.Errorf("PivotAddress = %q, want the console host on the API NodePort", got)
 	}
 }
@@ -93,9 +93,9 @@ func TestHostOf(t *testing.T) {
 		origin string
 		want   string
 	}{
-		{"https://10.211.55.5:30444", "10.211.55.5"},
-		{"http://10.211.55.5:30080", "10.211.55.5"},
-		{"10.211.55.5:30444", "10.211.55.5"},
+		{"https://192.0.2.10:30444", "192.0.2.10"},
+		{"http://192.0.2.10:30080", "192.0.2.10"},
+		{"192.0.2.10:30444", "192.0.2.10"},
 		{"console.corp", "console.corp"},
 		{"  https://console.corp/  ", "console.corp"},
 		{"", ""},

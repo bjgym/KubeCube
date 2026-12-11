@@ -140,7 +140,7 @@ func TestCredentialUsesTheAddressTheCommandRecorded(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/cube/install/token",
 		strings.NewReader(`{"clusterName":"c1"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
-	c.Request.Header.Set("Origin", "https://10.211.55.5:30444")
+	c.Request.Header.Set("Origin", "https://192.0.2.10:30444")
 	c.Set(constants.UserName, "admin")
 	h.mintToken(c)
 	if w.Code != http.StatusOK {
@@ -153,7 +153,7 @@ func TestCredentialUsesTheAddressTheCommandRecorded(t *testing.T) {
 	}
 	// The placeholder must not have been published; the console's host is the
 	// address proven reachable from where the operator is standing.
-	if body.PivotAPI != "10.211.55.5:30443" {
+	if body.PivotAPI != "192.0.2.10:30443" {
 		t.Fatalf("the command names %q, want the console's host", body.PivotAPI)
 	}
 
