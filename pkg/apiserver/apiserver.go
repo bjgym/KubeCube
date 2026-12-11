@@ -126,6 +126,11 @@ func registerCubeAPI(cfg *Config) http.Handler {
 		k8sApiProxy.Any("/clusters/:cluster/*url", proxyHandler.ProxyHandle)
 	}
 
+	// The resource catalogue: the table the front end reads instead of
+	// carrying version facts. Conversion-aware, like the proxy it
+	// complements.
+	resourcemanage.AddCatalogApisTo(router, cfg.EnableVersionConversion)
+
 	k8sApiExtend := router.Group(constants.ApiPathRoot + "/extend")
 	{
 		extendHandler := resourcemanage.NewExtendHandler(cfg.NginxNamespace, cfg.NginxTcpServiceConfigMap, cfg.NginxUdpServiceConfigMap)
