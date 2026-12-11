@@ -33,7 +33,6 @@ import (
 	jobRes "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/resources/job"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
-	"github.com/kubecube-io/kubecube/pkg/conversion"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/filter"
 )
@@ -59,12 +58,14 @@ func handle(param resourcemanage.ExtendContext) (interface{}, *errcode.ErrorInfo
 	if kubernetes == nil {
 		return nil, errcode.ClusterNotFoundError(param.Cluster)
 	}
-	convertor, err := conversion.NewVersionConvertor(kubernetes.CacheDiscovery(), kubernetes.RESTMapper())
-	if err != nil {
-		return nil, errcode.BadRequest(err)
+	// The shared doorway replaces this handler's own private pair of wraps —
+	// same semantics, one place to fix, and the cache wrap it always had.
+	wrapped := resources.WrapWithVersionConvertor(kubernetes)
+	if wrapped == nil {
+		return nil, errcode.BadRequest(resources.ErrForWrapFailure(param.Cluster))
 	}
-	client := conversion.WrapClient(kubernetes.Direct(), convertor, true)
-	cache := conversion.WrapCache(kubernetes.Cache(), convertor)
+	client := wrapped.Direct()
+	cache := wrapped.Cache()
 	cronjob := NewCronJob(client, cache, param.Namespace, param.FilterCondition)
 	if param.ResourceName == "" {
 		return cronjob.getExtendCronJobs()

@@ -51,6 +51,10 @@ func handle(param resourcemanage.ExtendContext) (interface{}, *errcode.ErrorInfo
 	if kubernetes == nil {
 		return nil, errcode.ClusterNotFoundError(param.Cluster)
 	}
+	// The wrapped client converts on the way in and back on the way out, so
+	// this handler keeps its typed spellings while the cluster answers in
+	// whatever version the binding table and its own discovery serve.
+	kubernetes = resources.WrapWithVersionConvertor(kubernetes)
 	node := NewNode(kubernetes, param.FilterCondition)
 	return node.GetExtendNodes()
 }

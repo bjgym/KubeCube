@@ -55,6 +55,10 @@ func handle(extendCtx resourcemanage.ExtendContext) (interface{}, *errcode.Error
 	if cli == nil {
 		return nil, errcode.ClusterNotFoundError(extendCtx.Cluster)
 	}
+	// The wrapped client converts on the way in and back on the way out, so
+	// this handler keeps its typed spellings while the cluster answers in
+	// whatever version the binding table and its own discovery serve.
+	cli = resources.WrapWithVersionConvertor(cli)
 	ext := extenderPerReq{
 		client:     cli,
 		ginContext: extendCtx.GinContext,
@@ -163,6 +167,9 @@ func (e *extenderPerReq) processDelete() (_ interface{}, errInfo *errcode.ErrorI
 	if cli == nil {
 		return nil, errcode.ClusterNotFoundError(cluster)
 	}
+	// Same doorway as the create path: a delete is a write against the
+	// version the cluster serves, and its Get must read that version too.
+	cli = resources.WrapWithVersionConvertor(cli)
 
 	toDeleteCm := &v1.ConfigMap{}
 	err := cli.Direct().Get(ctx, types.NamespacedName{Name: cmName, Namespace: cmNamespace}, toDeleteCm)

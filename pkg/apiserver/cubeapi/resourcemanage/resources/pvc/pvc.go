@@ -50,6 +50,10 @@ func pvcHandle(param resourcemanage.ExtendContext) (interface{}, *errcode.ErrorI
 	if kubernetes == nil {
 		return nil, errcode.ClusterNotFoundError(param.Cluster)
 	}
+	// The wrapped client converts on the way in and back on the way out, so
+	// this handler keeps its typed spellings while the cluster answers in
+	// whatever version the binding table and its own discovery serve.
+	kubernetes = resources.WrapWithVersionConvertor(kubernetes)
 	pvc := NewPvc(kubernetes, param.Namespace, param.FilterCondition)
 	return pvc.getPvc()
 }
