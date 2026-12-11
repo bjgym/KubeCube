@@ -56,7 +56,14 @@ func handle(extendCtx resourcemanage.ExtendContext) (interface{}, *errcode.Error
 	if kubernetes == nil {
 		return nil, errcode.ClusterNotFoundError(extendCtx.Cluster)
 	}
-	deployment := NewDeployment(kubernetes, extendCtx.Namespace, extendCtx.FilterCondition)
+	// The wrapped client converts on the way in and back on the way out, so
+	// this handler keeps speaking its typed appsv1 while the cluster is
+	// served in whatever version its own discovery answered for.
+	wrapped := resources.WrapWithVersionConvertor(kubernetes)
+	if wrapped == nil {
+		return nil, errcode.BadRequest(resources.ErrForWrapFailure(extendCtx.Cluster))
+	}
+	deployment := NewDeployment(wrapped, extendCtx.Namespace, extendCtx.FilterCondition)
 	return deployment.getExtendDeployments()
 }
 
