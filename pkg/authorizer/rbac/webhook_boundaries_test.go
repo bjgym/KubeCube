@@ -184,6 +184,30 @@ func webhookViolations(configuration *admissionv1.ValidatingWebhookConfiguration
 			continue
 		}
 
+		// One more guard acts on core objects by design: the structural
+		// namespace check, which refuses a workload placed in a tenant's or a
+		// project's own namespace. Its conditions are the agent guard's — a
+		// failure to reach it must admit the pod rather than stop the member
+		// cluster, and it may not broaden past the operations its decision
+		// needs.
+		if isStructuralWorkload(webhook) {
+			if failurePolicyOf(webhook) != admissionv1.Ignore {
+				violations = append(violations, fmt.Sprintf(
+					"webhook %s refuses workloads, so it must be Ignore", webhook.Name))
+			}
+			for _, rule := range webhook.Rules {
+				for _, operation := range rule.Operations {
+					switch operation {
+					case admissionv1.Create, admissionv1.Update:
+					default:
+						violations = append(violations, fmt.Sprintf(
+							"webhook %s refuses workloads, so it may only see create and update", webhook.Name))
+					}
+				}
+			}
+			continue
+		}
+
 		if !isResourceQuota(webhook) {
 			violations = append(violations, fmt.Sprintf(
 				"webhook %s acts on a core object, and only the ResourceQuota one may", webhook.Name))
@@ -308,6 +332,14 @@ func isResourceQuota(webhook admissionv1.ValidatingWebhook) bool {
 		}
 	}
 	return false
+}
+
+// isStructuralWorkload names the member-side guard that refuses a workload in
+// a tenant's or a project's own namespace. It acts on core objects — pods and
+// the replication controllers above them — because those are the kinds a
+// workload hides under, and a request carries exactly one namespace.
+func isStructuralWorkload(webhook admissionv1.ValidatingWebhook) bool {
+	return webhook.Name == "vstructuralworkload.kb.io"
 }
 
 func selectsPlatformNamespaces(webhook admissionv1.ValidatingWebhook) bool {
