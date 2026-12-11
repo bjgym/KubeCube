@@ -108,6 +108,14 @@ func (r *Reporter) registerIfNeed(ctx context.Context) error {
 func (r *Reporter) report() bool {
 	w := scout.WardenInfo{Cluster: r.Cluster, ReportTime: time.Now()}
 
+	// The capability profile rides on the same beat: the heartbeat already
+	// proves the warden is alive, and the profile needs the same outbound
+	// channel. A nil profile means collection is off or this cluster has
+	// never answered discovery — the heartbeat itself stays valid.
+	if p := r.capabilityCollector.profile(); p != nil {
+		w.CapabilityProfile = p
+	}
+
 	resp, err := r.do(w)
 	if err != nil {
 		log.Debug("warden report failed: %v", err)

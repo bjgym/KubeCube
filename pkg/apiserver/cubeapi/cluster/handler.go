@@ -689,6 +689,15 @@ func (h *handler) addCluster(c *gin.Context) {
 		cluster.Spec.HarborAddr = d.HarborAddr
 	}
 
+	// The version window is checked from the kubeconfig the caller pasted —
+	// but a kubeconfig states an endpoint, not a version, so on this path the
+	// check has nothing to read until the warden's first heartbeat lands a
+	// live CapabilityProfile. Called anyway so the contract is in place; an
+	// empty version adds no note.
+	if note := checkVersionWindow(cluster, ""); note != "" {
+		clog.Info("onboarding %v: %v", d.ClusterName, note)
+	}
+
 	if access := access.AllowAccess(constants.LocalCluster, c.Request, constants.CreateVerb, cluster); !access {
 		response.FailReturn(c, errcode.ForbiddenErr)
 		return
@@ -738,6 +747,16 @@ func (h *handler) registerCluster(c *gin.Context) {
 	// a cluster that was onboarded, so it carries no mode.
 	if cluster.Spec.IsMemberCluster {
 		stampOnboardMode(cluster, onboardModeRegister)
+	}
+
+	// The registration carries the warden's collected profile when it has one;
+	// its git version is the honest input for the window check, and the profile
+	// itself is the cluster's first durable answer — persisted with the object
+	// rather than waiting for the first heartbeat to repeat it.
+	if git := registrationGitVersion(cluster); git != "" {
+		if note := checkVersionWindow(cluster, git); note != "" {
+			clog.Info("registering %v: %v", cluster.Name, note)
+		}
 	}
 
 	err = h.Direct().Create(c.Request.Context(), cluster)

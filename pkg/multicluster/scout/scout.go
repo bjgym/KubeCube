@@ -36,6 +36,13 @@ const (
 	defaultWaitTimeoutSeconds  = 10
 )
 
+// VersionChangeHook is what the parent package hands in so a heartbeat that
+// shows a changed GitVersion can turn the version converter cache over. The
+// scout cannot import pkg/multicluster — the parent imports this package — so
+// the arrow is wired at construction time instead. Nil is legal: a warden runs
+// scouts without any converter cache to invalidate.
+var VersionChangeHook func(cluster string)
+
 // Scout collects information from warden
 type Scout struct {
 	// LastHeartbeat record last heartbeat form warden reporter
@@ -73,6 +80,16 @@ type WardenInfo struct {
 
 	// ReportTime the time warden start to report
 	ReportTime time.Time `json:"reportTime"`
+
+	// CapabilityProfile is what this cluster's own discovery answered when the
+	// warden last sampled it. It is a snapshot carried by the heartbeat that
+	// proves it is current — a profile whose heartbeat has stopped is exactly
+	// as stale as the cluster state the heartbeat covers. Nil on a heartbeat
+	// whose warden could not collect one; nil is "no answer", never "empty
+	// answer".
+	//
+	// +optional
+	CapabilityProfile *v1.CapabilityProfile `json:"capabilityProfile,omitempty"`
 }
 
 func NewScout(cluster string, initialDelay, waitTimeoutSeconds int, cli client.Client, stopCh chan struct{}) *Scout {
@@ -140,17 +157,45 @@ func (s *Scout) healthWarden(ctx context.Context, info WardenInfo) {
 
 	s.LastHeartbeat = time.Now()
 
+	// The profile rides on the heartbeat, so this is where "the cluster
+	// answered something" becomes a durable record. Version versions change
+	// on member upgrades; recording the old and new versions side by side is
+	// what makes a converter cache something that can be invalidated by fact
+	// rather than by clock.
+	previousVersion := ""
+	if cluster.Status.CapabilityProfile != nil && cluster.Status.CapabilityProfile.ServerVersion != nil {
+		previousVersion = cluster.Status.CapabilityProfile.ServerVersion.GitVersion
+	}
+	currentVersion := ""
+	if info.CapabilityProfile != nil && info.CapabilityProfile.ServerVersion != nil {
+		currentVersion = info.CapabilityProfile.ServerVersion.GitVersion
+	}
+	versionChanged := currentVersion != "" && previousVersion != "" && currentVersion != previousVersion
+
 	updateFn := func(obj *v1.Cluster) {
 		state := v1.ClusterNormal
 		obj.Status.State = &state
 		obj.Status.Reason = fmt.Sprintf("receive heartbeat from cluster %s", s.Cluster)
 		obj.Status.LastHeartbeat = &metav1.Time{Time: s.LastHeartbeat}
+		if info.CapabilityProfile != nil {
+			obj.Status.CapabilityProfile = info.CapabilityProfile
+		}
 	}
 
 	err = utils.UpdateClusterStatus(ctx, s.client, cluster, updateFn)
 	if err != nil {
 		clog.Error(err.Error())
 		return
+	}
+
+	// Do it after the status is durable: a cache invalidated before a save
+	// that fails leaves the two out of order until the next beat.
+	if versionChanged {
+		clog.Info("cluster %v kubernetes version changed %v -> %v, invalidating the version converter cache",
+			s.Cluster, previousVersion, currentVersion)
+		if VersionChangeHook != nil {
+			VersionChangeHook(s.Cluster)
+		}
 	}
 
 	s.clusterState = v1.ClusterNormal

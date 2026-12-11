@@ -67,6 +67,12 @@ type Reporter struct {
 	// pivotHealthy the pivot cluster healthy status
 	pivotHealthy bool
 
+	// capabilityCollector samples this cluster's discovery and answers the
+	// profile each heartbeat carries. Nil when the local config could not be
+	// turned into a discovery client, which turns collection off without
+	// turning the heartbeat off.
+	capabilityCollector *collector
+
 	// http.Client used to reporting heartbeat
 	*http.Client
 }
@@ -86,6 +92,8 @@ func (r *Reporter) Initialize() error {
 	}
 
 	r.rawLocalKubeConfig = b
+
+	r.capabilityCollector = newCollector(b, DefaultCollectEvery)
 
 	return nil
 }

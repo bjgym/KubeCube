@@ -282,6 +282,12 @@ func (m *MultiClustersMgr) ScoutFor(ctx context.Context, cluster string) error {
 		return err
 	}
 
+	// The scout sees the version change first — its heartbeat carries the
+	// profile — but the converter cache lives here in the parent, which the
+	// scout cannot import. Hand the arrow in once: the hook is a package var
+	// because every scout shares the one cache.
+	scout.VersionChangeHook = InvalidateVersionConverter
+
 	// internal cluster without scout will do nothing
 	if c.Scout == nil {
 		return nil
