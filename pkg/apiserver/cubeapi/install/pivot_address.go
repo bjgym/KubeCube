@@ -1,0 +1,184 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package install
+
+import (
+	"context"
+	"strings"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
+	"github.com/kubecube-io/kubecube/pkg/clients"
+	mcclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
+)
+
+// pivotAPIServerAddress answers the address a member's warden dials to REGISTER:
+// the pivot's Kubernetes API server, as seen from outside.
+//
+// This is a different address from PivotAddress, and conflating the two is what
+// made the minted credential useless: registration is not the platform's HTTP
+// API, it is the warden creating a Cluster object on the pivot's apiserver
+// (pkg/warden/reporter/report.go). A ServiceAccount token is a Kubernetes
+// credential, so it has to be presented to the Kubernetes API server; presenting
+// it to cube's own HTTPS port answers 401, because that port authenticates the
+// console's JWT instead.
+//
+// The pivot already records this address for itself: `spec.kubernetesAPIEndpoint`
+// on the pivot's own Cluster object is `https://<nodeIP>:6443`. Reading the
+// recorded value rather than deriving one keeps the command and the platform's
+// own record in agreement — and the derived value was wrong in the way that
+// matters, because the platform's client configuration points at the Service
+// ClusterIP (10.96.0.1 in this cluster), which no member outside the cluster can
+// dial.
+func pivotAPIServerAddress(origin string) string {
+	// Read the pivot's own record: it is the address the platform itself uses
+	// when it deploys a member, so a command that names anything else disagrees
+	// with what the platform already knows.
+	//
+	// The client set is absent outside a running platform (a unit test, a bare
+	// binary), and asking for a cluster through it takes the process down rather
+	// than answering "no client". The wait below is that guard.
+	if cli := localClient(); cli != nil {
+		pivot := &clusterv1.Cluster{}
+		if err := cli.Direct().Get(context.Background(), client.ObjectKey{Name: constants.LocalCluster}, pivot); err == nil {
+			if pivot.Spec.KubernetesAPIEndpoint != "" {
+				return pivot.Spec.KubernetesAPIEndpoint
+			}
+		}
+	}
+
+	// No recorded endpoint — a pivot that has not finished starting. The host the
+	// operator reached the console at plus the apiserver's own port is the
+	// address a member can dial when the console's NodePort and the apiserver sit
+	// on the same node, which is what the chart installs.
+	if host := hostOf(origin); host != "" {
+		return "https://" + host + ":" + apiServerNodePort
+	}
+	return ""
+}
+
+// apiServerNodePort is the port the pivot's Kubernetes API server listens on. It
+// is a literal because every supported install publishes the apiserver on the
+// node's own 6443, and the warden's credential is for that server.
+const apiServerNodePort = "6443"
+
+// PivotAddress answers the address a member outside the cluster dials the pivot
+// at: `<host>:30443`, the NodePort the chart publishes the platform's API on.
+//
+// It is ONE function because three answers have to agree, and when they did not
+// a real install failed in a way no one could see: the console built the command
+// from the browser's host, the registration credential was built from
+// `PIVOT_CUBE_HOST`, and a chart left with its default `x.x.x.x` published a
+// command that looked right while carrying a credential for an address that
+// answers nothing. The symptom is "the member never appeared", which is the
+// symptom of a dozen unrelated problems.
+//
+// Precedence, and why:
+//
+//  1. `PIVOT_CUBE_HOST`, when it names a real address. It is what the chart
+//     gives every component for exactly this purpose, so it is the address an
+//     operator configured. A placeholder is not a real address (see
+//     isConfiguredAddress): an unconfigured pivot falls through rather than
+//     publishing `https://x.x.x.x:30443`.
+//  2. The host the operator reached the console at. That is the address proven
+//     reachable from where they are standing, which is the property the command
+//     needs: a pivot configured with an internal name is reachable from inside
+//     the platform's network and not from a laptop.
+//
+// There is deliberately no third fallback to the platform's own REST config
+// host. In a pod that host is the Service ClusterIP, which no member outside the
+// cluster can dial, so it would put a plausible-looking address where the honest
+// answer is "this pivot has not been told its own address". A local run outside a
+// chart does have a usable REST host, but it also has PIVOT_CUBE_HOST set, so
+// nothing is lost by refusing instead of guessing.
+//
+// The port is the chart's fixed one. When the chart makes that port a value, this
+// is the one place to read it from.
+func PivotAddress(origin string) string {
+	if host := env.PivotCubeHost(); isConfiguredAddress(host) {
+		return host
+	}
+	if host := hostOf(origin); host != "" {
+		return host + ":" + pivotNodePort
+	}
+	return ""
+}
+
+// pivotNodePort is the NodePort the chart publishes the platform's API on.
+const pivotNodePort = "30443"
+
+// isConfiguredAddress reports whether a value names an address rather than the
+// placeholder a chart renders when nobody set one.
+//
+// The chart's default is literally `x.x.x.x`, and `global.nodeIP` is documented
+// as "set this". Treating that default as an address is what turned a missing
+// setting into a command that could not work, so the check is on the shape of a
+// placeholder rather than on one spelling of it: a host made only of `x`, `.`
+// and whitespace carries no information.
+func isConfiguredAddress(host string) bool {
+	bare := hostOf(host)
+	if bare == "" {
+		return false
+	}
+	for _, r := range bare {
+		if r != 'x' && r != 'X' && r != '.' {
+			return true
+		}
+	}
+	return false
+}
+
+// hostOf strips the scheme and the port from a URL or an authority.
+func hostOf(origin string) string {
+	host := strings.TrimSpace(origin)
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.IndexAny(host, ":/"); i >= 0 {
+		host = host[:i]
+	}
+	return host
+}
+
+// pivotAddress is the command-level name for PivotAddress, kept because the
+// command is the caller that has the request's origin in hand.
+func pivotAddress(origin string) string {
+	return PivotAddress(origin)
+}
+
+// localClient answers the platform's own client, or nil when there is none.
+//
+// pkg/clients keeps its set in a package variable that a running platform
+// fills in at start-up. Outside that, the accessor returns a nil interface and
+// any method on it dereferences nil, so this is the one place that asks.
+func localClient() mcclient.Client {
+	set := clients.Interface()
+	if set == nil {
+		return nil
+	}
+	// The set exists as soon as the package is imported, but its manager does not
+	// until start-up. Calling through it before that dereferences a nil manager,
+	// which takes the process down instead of answering "no client yet" — and
+	// this runs in paths a unit test drives.
+	if !clients.Ready() {
+		return nil
+	}
+	return set.Kubernetes(constants.LocalCluster)
+}

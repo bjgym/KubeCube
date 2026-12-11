@@ -116,6 +116,25 @@ type Record struct {
 	// UsedAt is set the first time the token is redeemed. A zero value is an
 	// unused token; once this is set the token is dead whatever its expiry says.
 	UsedAt *time.Time `json:"usedAt,omitempty"`
+
+	// PivotAPI is the address the member registers against, decided ONCE when a
+	// person asked for the command and written down with the record.
+	//
+	// It is here because the address cannot be re-derived later: the console
+	// knows the host the operator reached it at, while the credential endpoint is
+	// called by a shell on another cluster and has no such request. Resolving it
+	// twice produced two answers — a command naming the real pivot and a
+	// credential naming the chart's placeholder — and the member's warden dialled
+	// an address that answered nothing. Recording it means the command and the
+	// credential it downloads cannot disagree.
+	PivotAPI string `json:"pivotApi,omitempty"`
+
+	// PivotAPIServer is the address the member registers against: the pivot's
+	// Kubernetes API server, not cube's HTTPS port. It is recorded alongside
+	// PivotAPI because they are different servers with different credentials —
+	// one takes a ServiceAccount token, the other takes the console's JWT — and
+	// deriving them separately is what produced a credential for the wrong one.
+	PivotAPIServer string `json:"pivotApiServer,omitempty"`
 }
 
 // Mint returns a new token and its record. The secret is generated here and the

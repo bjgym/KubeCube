@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"os"
+	"strings"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -48,7 +49,14 @@ import (
 // credential", and a wider interface invites the platform's own administrator
 // credential into a place it should never be.
 type CredentialMinter interface {
-	Mint(clusterName string) (string, error)
+	// Mint answers a credential for this cluster that dials this pivot address.
+	//
+	// The address is an argument rather than something this code re-derives,
+	// because the two callers know different things: the command was minted with
+	// the operator's console in hand, and the credential is fetched later by a
+	// shell on another cluster with no origin. Resolving it twice produced two
+	// answers, and the member dialled one that answered nothing.
+	Mint(clusterName, pivotAPI string) (string, error)
 }
 
 const (
@@ -79,7 +87,7 @@ func NewServiceAccountMinter() *ServiceAccountMinter {
 	return &ServiceAccountMinter{Namespace: env.CubeNamespace()}
 }
 
-func (m *ServiceAccountMinter) Mint(clusterName string) (string, error) {
+func (m *ServiceAccountMinter) Mint(clusterName, pivotAPI string) (string, error) {
 	ns := m.Namespace
 	if ns == "" {
 		ns = env.CubeNamespace()
@@ -124,7 +132,7 @@ func (m *ServiceAccountMinter) Mint(clusterName string) (string, error) {
 		return "", fmt.Errorf("cannot mint a token for %v/%v: %v", ns, onboardingServiceAccount, err)
 	}
 
-	return kubeConfigFor(internal.Config, granted.Status.Token, clusterName)
+	return kubeConfigFor(internal.Config, granted.Status.Token, clusterName, pivotAPI)
 }
 
 // requireServiceAccount reports whether the onboarding identity exists, and says
@@ -158,7 +166,7 @@ func (m *ServiceAccountMinter) requireServiceAccount(ns string) error {
 // InsecureSkipTLSVerify would accept whatever certificate the network handed it,
 // which turns the one credential a command carries into a credential for
 // anything listening on that address.
-func kubeConfigFor(restConfig *rest.Config, token, clusterName string) (string, error) {
+func kubeConfigFor(restConfig *rest.Config, token, clusterName, pivotAPI string) (string, error) {
 	cfg := api.NewConfig()
 
 	clusterEntryName := "pivot"
@@ -168,23 +176,33 @@ func kubeConfigFor(restConfig *rest.Config, token, clusterName string) (string, 
 	// cannot reach: the member is outside the cluster. The address that works from
 	// outside is the NodePort the chart publishes, and it is the one the operator's
 	// command already carries.
-	server := externalPivotAddress(restConfig, clusterName)
-	if server == "" {
-		return "", fmt.Errorf("this pivot does not know its own external address: set global.nodeIP and the NodePort, or give the console a Host it can use")
+	// The address the command already carries. It was decided while the console
+	// was in hand and written down with the token; resolving it here again would
+	// answer with a different value, because this request has no origin.
+	if pivotAPI == "" {
+		return "", fmt.Errorf("the onboarding command recorded no pivot address, so there is nothing for the member to dial; generate a new command")
+	}
+	server := pivotAPI
+	if !strings.HasPrefix(server, "http://") && !strings.HasPrefix(server, "https://") {
+		server = "https://" + server
 	}
 
-	ca := restConfig.CAData
-	if len(ca) == 0 && restConfig.CAFile != "" {
-		// Running in a pod, the REST config points at the mounted CA rather than
-		// carrying its bytes. A kubeconfig needs the bytes: a member has no such
-		// file, and without the CA the member would have to skip verification,
-		// which turns the one credential a command carries into a credential for
-		// whatever answers on that address.
-		body, err := os.ReadFile(restConfig.CAFile)
-		if err != nil {
-			return "", fmt.Errorf("cannot read the platform's CA at %v: %v", restConfig.CAFile, err)
-		}
-		ca = body
+	// The CA has to be the one that signed the certificate at THIS address.
+	//
+	// The server above is the pivot's Kubernetes API server (`<nodeIP>:6443`), so
+	// the CA is the cluster's own. Carrying the platform's serving certificate
+	// instead — the one `cube-tls-secret` holds for cube's HTTPS listener on 30443
+	// — made every redeemable credential fail with "certificate signed by unknown
+	// authority" against 6443. That was observed on a real pivot: substituting the
+	// cluster CA for the platform one turned the TLS failure into a 403, which is
+	// the authentication working and the token being read.
+	//
+	// A registration credential is a Kubernetes credential: the warden presents it
+	// to the API server to create its Cluster object, so it has to trust that
+	// server. Nothing on this path talks to cube's HTTPS port.
+	ca, err := apiServerCA(restConfig)
+	if err != nil {
+		return "", err
 	}
 
 	cfg.Clusters[clusterEntryName] = &api.Cluster{
@@ -205,27 +223,42 @@ func kubeConfigFor(restConfig *rest.Config, token, clusterName string) (string, 
 	return string(raw), nil
 }
 
-// externalPivotAddress answers the address a member outside the cluster dials.
-//
-// The platform's own REST config points at a ClusterIP, which only exists inside
-// the platform's network. `PIVOT_CUBE_HOST` is what the chart gives every
-// component for exactly this purpose — it is `<nodeIP>:30443`, the NodePort a
-// member's warden dials — so the credential uses it too. Falling back to the
-// REST config's host would hand a member an address it cannot resolve, which
-// reads as "the command worked and the cluster never appeared".
-func externalPivotAddress(restConfig *rest.Config, clusterName string) string {
-	if host := env.PivotCubeHost(); host != "" {
-		return "https://" + host
-	}
-	// No PivotCubeHost: a local run outside a chart. The REST config's host is
-	// then the only address there is, and it is reachable because the binary and
-	// the API server are on the same side.
-	if restConfig != nil && restConfig.Host != "" {
-		return restConfig.Host
-	}
-	return ""
-}
-
 func ptr[T any](v T) *T {
 	return &v
+}
+
+// apiServerCA answers the CA that signed the certificate at the pivot's
+// Kubernetes API server, which is the server the credential is for.
+//
+// The REST config is the platform's own client configuration for that server: in
+// a pod it points at the mounted CA file rather than carrying the bytes, and a
+// kubeconfig needs the bytes because the member has no such file. Reading the
+// file is therefore the ordinary path here, not a fallback.
+//
+// This deliberately does NOT read `cube-tls-secret`. That secret is the
+// certificate for cube's own HTTPS listener on 30443 — a different server, with
+// a different CA — and carrying it here produced a credential that failed to
+// verify against 6443 on a real pivot.
+func apiServerCA(restConfig *rest.Config) ([]byte, error) {
+	if len(restConfig.CAData) > 0 {
+		return restConfig.CAData, nil
+	}
+	if restConfig.CAFile != "" {
+		body, err := os.ReadFile(restConfig.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read the pivot's apiserver CA at %v: %v", restConfig.CAFile, err)
+		}
+		if len(body) == 0 {
+			return nil, fmt.Errorf("the pivot's apiserver CA at %v is empty", restConfig.CAFile)
+		}
+		return body, nil
+	}
+	if restConfig.Insecure {
+		// A pivot configured to skip verification has told us it has no CA to
+		// hand out. Carrying an empty one would produce a kubeconfig that trusts
+		// nothing, so this is an error rather than a silent downgrade: the fix
+		// is at the pivot, not in a credential it hands to a member.
+		return nil, fmt.Errorf("the pivot's client configuration skips TLS verification, so it has no CA to pin; configure its apiserver CA instead")
+	}
+	return nil, fmt.Errorf("the pivot's client configuration carries no apiserver CA, so a member cannot verify the API server it registers against")
 }

@@ -15,6 +15,18 @@ CHART_DIR ?= ../kubecube-chart
 # half of both.
 INSTALL_BUNDLE_STAGE ?= build/cube/install-bundle
 INSTALL_BUNDLE_DIR ?= /opt/kubecube/install
+
+# TAR_NO_MACOS_METADATA is how the bundle's archives are written so the files
+# inside them are the files that were copied and nothing else.
+#
+# A macOS checkout stores extended attributes on the scripts (com.apple.provenance
+# is the one seen here), and GNU tar — the tar a Linux pivot and a member's host
+# use — turns each of those into a `._name` AppleDouble entry beside the real file.
+# bsdtar on the build host does not show them, so a bundle built on macOS looked
+# correct there and unpacked into twice as many files on the member. Setting
+# COPYFILE_DISABLE=1 makes bsdtar leave the attributes out, which is what makes the
+# archive's contents identical whichever tar reads it.
+TAR_NO_MACOS_METADATA := COPYFILE_DISABLE=1 tar
 # Produce CRDs that work back to Kubernetes 1.11 (no version conversion)
 CRD_OPTIONS ?= "crd:trivialVersions=true,preserveUnknownFields=false"
 
@@ -146,8 +158,8 @@ install-bundle:
 	@cp "$(INSTALLER_DIR)/install.conf" "$(INSTALL_BUNDLE_STAGE)/manifests/"
 	@cp -a "$(INSTALLER_DIR)/cni" "$(INSTALL_BUNDLE_STAGE)/manifests/"
 	@cp "$(INSTALLER_DIR)/member-bootstrap.sh" "$(INSTALL_BUNDLE_STAGE)/member-bootstrap.sh"
-	@tar -C "$(INSTALL_BUNDLE_STAGE)/manifests" -czf "$(INSTALL_BUNDLE_STAGE)/manifests.tar.gz" .
-	@tar -C "$(CHART_DIR)/.." -czf "$(INSTALL_BUNDLE_STAGE)/kubecube-chart.tar.gz" "$(notdir $(CHART_DIR))"
+	@$(TAR_NO_MACOS_METADATA) -C "$(INSTALL_BUNDLE_STAGE)/manifests" -czf "$(INSTALL_BUNDLE_STAGE)/manifests.tar.gz" .
+	@$(TAR_NO_MACOS_METADATA) -C "$(CHART_DIR)/.." -czf "$(INSTALL_BUNDLE_STAGE)/kubecube-chart.tar.gz" "$(notdir $(CHART_DIR))"
 	@rm -rf "$(INSTALL_BUNDLE_STAGE)/manifests"
 	@echo "onboarding bundle: $$(ls -la $(INSTALL_BUNDLE_STAGE) | tail -n +2 | wc -l) files"
 

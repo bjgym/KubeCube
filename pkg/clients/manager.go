@@ -44,6 +44,16 @@ func Interface() Clients {
 	return genericClientSet
 }
 
+// Ready reports whether the set has been initialised.
+//
+// The accessor above answers a value from the moment the package is imported, so
+// a caller cannot use nil to tell "not started yet" from "started". A caller that
+// asks a cluster of an uninitialised set dereferences a nil manager inside it and
+// takes the process down; this is how it asks first.
+func Ready() bool {
+	return genericClientSet != nil && genericClientSet.k8s != nil
+}
+
 // Kubernetes get the indicate client for cluster, we log error instead of return it
 // for convenience, caller needs to determine whether the return value is nil
 func (c *cubeClientSet) Kubernetes(cluster string) client.Client {

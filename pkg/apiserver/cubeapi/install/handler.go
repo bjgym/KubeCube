@@ -110,8 +110,15 @@ type mintResponse struct {
 	// ExpiresAt bounds how long the command is good for.
 	ExpiresAt time.Time `json:"expiresAt"`
 
-	// PivotAPI is the address the member's warden reports to.
+	// PivotAPI is the address the member's warden REPORTS to: cube's own HTTPS
+	// port, `<nodeIP>:30443`. Its heartbeats go there.
 	PivotAPI string `json:"pivotApi"`
+
+	// PivotAPIServer is the address the member's warden REGISTERS against: the
+	// pivot's Kubernetes API server, `<nodeIP>:6443`. They are different servers
+	// with different credentials, and a command that named only one of them
+	// either registered and never reported, or reported and never registered.
+	PivotAPIServer string `json:"pivotApiServer"`
 
 	// ConsoleOrigin is where the operator's browser reached the console. The
 	// command's curl uses it, because that is the address the operator has
@@ -176,17 +183,50 @@ func (h *handler) mintToken(c *gin.Context) {
 
 	origin := consoleOrigin(c)
 
+	// The address is decided here, with the operator's own console in hand, and
+	// written down: the credential endpoint is called later by a shell on another
+	// cluster and cannot re-derive it. A pivot that cannot name its own address
+	// refuses here, before the operator copies a command that cannot work.
+	pivotAPI := pivotAddress(origin)
+	if pivotAPI == "" {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusServiceUnavailable,
+			"this pivot does not know its own external address: set global.nodeIP in the chart, or reach the console at the address members should dial"))
+		return
+	}
+	record.PivotAPI = pivotAPI
+	apiServer := pivotAPIServerAddress(origin)
+	if apiServer == "" {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusServiceUnavailable,
+			"this pivot cannot name its own Kubernetes API server, so a member has nowhere to register; check the pivot's Cluster object records spec.kubernetesAPIEndpoint"))
+		return
+	}
+	record.PivotAPIServer = apiServer
+	if err := h.store.Save(clusterName, record); err != nil {
+		clog.Error("cannot store the onboarding record for cluster %v: %v", clusterName, err)
+		response.FailReturn(c, errcode.CustomReturn(http.StatusInternalServerError,
+			"cannot store the onboarding record: %v", err))
+		return
+	}
+
 	response.SuccessReturn(c, mintResponse{
-		Token:         token.Secret,
-		ClusterName:   clusterName,
-		ExpiresAt:     token.ExpiresAt,
-		PivotAPI:      pivotAddress(origin),
-		ConsoleOrigin: origin,
-		Command:       commandFor(origin, token.Secret, clusterName, pivotAddress(origin)),
+		Token:          token.Secret,
+		ClusterName:    clusterName,
+		ExpiresAt:      token.ExpiresAt,
+		PivotAPI:       pivotAPI,
+		PivotAPIServer: apiServer,
+		ConsoleOrigin:  origin,
+		Command:        commandFor(origin, token.Secret, clusterName, pivotAPI, apiServer),
 	})
 }
 
-// getArtifact serves one file the bootstrap needs, after redeeming its token.
+// getArtifact serves one file the bootstrap needs, after checking its token.
+//
+// It CHECKS the token and does not spend it. One command downloads three files
+// and then the credential, and the credential is what spends the token: a token
+// spent here would refuse the second download and leave the operator holding a
+// command that cannot run. The files are the installer's own scripts and chart —
+// not secrets — so re-serving them to a live token costs nothing, while refusing
+// the second one would cost the whole feature.
 // @Summary Serve a bootstrap artifact
 // @Description serve the bootstrap script, the manifests and the chart a one-command member install downloads
 // @Tags install
@@ -199,15 +239,16 @@ func (h *handler) mintToken(c *gin.Context) {
 // @Failure 404 {object} errcode.ErrorInfo
 // @Router /api/v1/cube/install/bootstrap/{name}  [get]
 func (h *handler) getArtifact(c *gin.Context) {
-	// The artifact is looked up before the token is redeemed, so a bundle that
-	// is missing a file does not spend a token on a download that cannot happen.
+	// The artifact is looked up before the token is checked, so a bundle that is
+	// missing a file answers with what is missing rather than with a refusal,
+	// which is the answer an operator can act on.
 	artifact, path, err := Find(c.Param("name"))
 	if err != nil {
 		response.FailReturn(c, errcode.CustomReturn(http.StatusNotFound, err.Error()))
 		return
 	}
 
-	if _, ok := h.redeem(c); !ok {
+	if _, ok := h.precheckRedeem(c); !ok {
 		return
 	}
 
@@ -244,7 +285,11 @@ func (h *handler) getPivotKubeConfig(c *gin.Context) {
 		return
 	}
 
-	kubeconfig, err := h.credentials.Mint(record.ClusterName)
+	// The address comes from the record, which was written while the console was
+	// in hand. Re-deriving it here would answer with whatever this request
+	// happens to carry — and this request is a shell on another cluster, with no
+	// origin at all.
+	kubeconfig, err := h.credentials.Mint(record.ClusterName, record.PivotAPIServer)
 	if err != nil {
 		response.FailReturn(c, errcode.CustomReturn(http.StatusServiceUnavailable,
 			"this pivot cannot mint a registration credential: %v", err))
@@ -265,28 +310,11 @@ func (h *handler) getPivotKubeConfig(c *gin.Context) {
 	c.String(http.StatusOK, kubeconfig)
 }
 
-// redeem answers the record for a token-bearing request, marking it used when it
-// may be. It reports whether the caller may proceed.
-func (h *handler) redeem(c *gin.Context) (Record, bool) {
-	record, ok := h.precheckRedeem(c)
-	if !ok {
-		return record, false
-	}
-
-	// Marking used here rather than after the file is written: two requests that
-	// raced this far must not both write a file, and the second has to be
-	// refused. A file that fails to write after this leaves the token spent, which
-	// is the honest state — the command ran.
-	if err := h.store.MarkUsed(record.ClusterName, h.now()); err != nil {
-		clog.Error("cannot mark the onboarding token for cluster %v used: %v", record.ClusterName, err)
-		response.FailReturn(c, errcode.CustomReturn(http.StatusInternalServerError, err.Error()))
-		return record, false
-	}
-
-	return record, true
-}
-
 // precheckRedeem validates the token without spending it.
+//
+// Spending is the credential endpoint's job alone: it is the one response that
+// hands out access, so it is the one that ends the command's life. Every other
+// request on this path is a file download that has to work more than once.
 func (h *handler) precheckRedeem(c *gin.Context) (Record, bool) {
 	secret := c.Query("token")
 	clusterName := c.Query("cluster")
@@ -339,31 +367,22 @@ func consoleOrigin(c *gin.Context) string {
 	return scheme + "://" + host
 }
 
-// pivotAddress answers `<host>:30443` — the NodePort the chart publishes the
-// platform's API on and the address a member's warden dials.
+// pivotAddress answers the address the command tells the operator to dial.
 //
-// The host is taken from the console's own address so the two agree, and the
-// port is the chart's fixed one. It is a single function so that when the chart
-// makes that port a value, there is one place to read it from.
-func pivotAddress(origin string) string {
-	host := origin
-	if i := strings.Index(host, "://"); i >= 0 {
-		host = host[i+3:]
-	}
-	if i := strings.IndexAny(host, ":/"); i >= 0 {
-		host = host[:i]
-	}
-	return host + ":30443"
-}
+// It delegates to PivotAddress, which the registration credential also uses:
+// the command and the credential it downloads have to name the same pivot, and
+// they did not once — the command used the browser's host, the credential used
+// the chart's `PIVOT_CUBE_HOST`, and an unconfigured pivot published a command
+// carrying a credential for `x.x.x.x`.
 
 // commandFor answers the one line an operator pastes.
 //
 // It is built here rather than in the console so that the quoting is one
 // implementation's problem: a cluster name with a quote in it, an address with a
 // port, and a token with URL-safe characters all have to survive one round trip.
-func commandFor(origin, token, clusterName, pivotAPI string) string {
+func commandFor(origin, token, clusterName, pivotAPI, pivotAPIServer string) string {
 	scriptURL := fmt.Sprintf("%v%v/bootstrap/member-bootstrap.sh?token=%v&cluster=%v",
 		origin, constants.ApiPathRoot+subPath, token, clusterName)
-	return fmt.Sprintf("curl -fsSL %q | bash -s -- --pivot %q --cluster %q --token %q",
-		scriptURL, pivotAPI, clusterName, token)
+	return fmt.Sprintf("curl -fsSL %q | bash -s -- --pivot %q --api-server %q --cluster %q --token %q",
+		scriptURL, pivotAPI, pivotAPIServer, clusterName, token)
 }
