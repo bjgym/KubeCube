@@ -398,6 +398,127 @@ func TestSettleWritesOnlyWhatTheDecisionReads(t *testing.T) {
 // inForce is the decision side's own test for one record, answered through
 // permission's loader rather than through a copy of its rule: a copy would agree
 // with the code that wrote the phase and prove nothing.
+// A person who revokes a baseline has stopped the group's sessions from reading.
+//
+// The baseline is derived state, but the revocation is not: it is a decision
+// about the group, and a controller that recomputed the phase from "there is
+// still a session" would undo it on the next pass. The console offered a button
+// that answered 200 and a green message, and nothing changed - the record came
+// back Active within one reconcile.
+func TestRevokedBaselineIsNotRevivedByItsSessions(t *testing.T) {
+	r, fakeClient := newReconciler(t, newGroup(2, 1), newSession(testGroupUID, string(appv1.SessionPhaseReady)))
+	mustReconcile(t, r, BaselineName(testGroupName))
+
+	// the platform's own revocation endpoint writes exactly this
+	baseline := readBaseline(t, fakeClient)
+	PauseBaseline(baseline)
+	if err := fakeClient.Update(context.Background(), baseline); err != nil {
+		t.Fatalf("cannot revoke the baseline: %v", err)
+	}
+	if err := fakeClient.Status().Update(context.Background(), baseline); err != nil {
+		t.Fatalf("cannot write the revocation phase: %v", err)
+	}
+
+	// a Ready session still exists, which is what used to bring it back
+	mustReconcile(t, r, BaselineName(testGroupName))
+
+	if got := readBaseline(t, fakeClient); got.Status.Phase != appv1.PermissionPhaseRevoked {
+		t.Fatalf("phase = %q, want the revocation to survive: a person's decision over a derived field",
+			got.Status.Phase)
+	}
+}
+
+// The revocation is not a leak either: a group that gains a session later keeps
+// the revoked baseline until somebody restores it.
+func TestARevokedBaselineStaysRevokedWhenANewSessionArrives(t *testing.T) {
+	r, fakeClient := newReconciler(t, newGroup(2, 1), newSession(testGroupUID, string(appv1.SessionPhaseReady)))
+	mustReconcile(t, r, BaselineName(testGroupName))
+
+	baseline := readBaseline(t, fakeClient)
+	PauseBaseline(baseline)
+	if err := fakeClient.Update(context.Background(), baseline); err != nil {
+		t.Fatalf("cannot revoke the baseline: %v", err)
+	}
+	if err := fakeClient.Status().Update(context.Background(), baseline); err != nil {
+		t.Fatalf("cannot write the revocation phase: %v", err)
+	}
+
+	second := newSession(testGroupUID, string(appv1.SessionPhaseReady))
+	second.Name = "sess-second"
+	if err := fakeClient.Create(context.Background(), second); err != nil {
+		t.Fatalf("cannot create the second session: %v", err)
+	}
+
+	mustReconcile(t, r, BaselineName(testGroupName))
+
+	if got := readBaseline(t, fakeClient); got.Status.Phase != appv1.PermissionPhaseRevoked {
+		t.Errorf("phase = %q, want the revocation to hold when another session arrives", got.Status.Phase)
+	}
+}
+
+// A pause belongs to the group the record named when it was set. When the name
+// is reused by a new group, the record is adopted by that group and the pause is
+// not carried across: it was a decision about an object that no longer exists,
+// and applying it to the replacement would stop a group nobody paused.
+func TestAdoptionClearsAPauseFromTheGroupThatWasDeleted(t *testing.T) {
+	const newGroupUID = "another-group-uid"
+
+	r, fakeClient := newReconciler(t, newGroup(2, 1), newSession(testGroupUID, string(appv1.SessionPhaseReady)))
+	mustReconcile(t, r, BaselineName(testGroupName))
+
+	baseline := readBaseline(t, fakeClient)
+	PauseBaseline(baseline)
+	if err := fakeClient.Update(context.Background(), baseline); err != nil {
+		t.Fatalf("cannot revoke the baseline: %v", err)
+	}
+	if err := fakeClient.Status().Update(context.Background(), baseline); err != nil {
+		t.Fatalf("cannot write the revocation phase: %v", err)
+	}
+
+	recreated := newGroup(2, 1)
+	recreated.UID = types.UID(newGroupUID)
+	if err := fakeClient.Delete(context.Background(), readGroupObject(t, fakeClient)); err != nil {
+		t.Fatalf("cannot delete the group: %v", err)
+	}
+	if err := fakeClient.Create(context.Background(), recreated); err != nil {
+		t.Fatalf("cannot recreate the group: %v", err)
+	}
+
+	// The session follows the group it is bound to, which is what the session
+	// controller does when a group is replaced.
+	live := &appv1.AgentSession{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testSession}, live); err != nil {
+		t.Fatalf("cannot read the session back: %v", err)
+	}
+	live.Spec.GroupRef.UID = newGroupUID
+	if err := fakeClient.Update(context.Background(), live); err != nil {
+		t.Fatalf("cannot rebind the session: %v", err)
+	}
+
+	mustReconcile(t, r, BaselineName(testGroupName))
+
+	adopted := readBaseline(t, fakeClient)
+	if adopted.Annotations[PausedAnnotation] != "" {
+		t.Errorf("annotations = %v, want the pause cleared: it named the deleted group", adopted.Annotations)
+	}
+	if adopted.Spec.GroupRef.UID != newGroupUID {
+		t.Errorf("groupRef.uid = %q, want the new group's %q", adopted.Spec.GroupRef.UID, newGroupUID)
+	}
+	if adopted.Status.Phase != appv1.PermissionPhaseActive {
+		t.Errorf("phase = %q, want %q: the adopted group has a live session and is not paused",
+			adopted.Status.Phase, appv1.PermissionPhaseActive)
+	}
+}
+
+func readGroupObject(t *testing.T, c client.Client) *appv1.ResourceGroup {
+	t.Helper()
+	group := &appv1.ResourceGroup{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testGroupName}, group); err != nil {
+		t.Fatalf("cannot read the group back: %v", err)
+	}
+	return group
+}
+
 func inForce(grant *appv1.AgentPermission, session *appv1.AgentSession) bool {
 	_, ok := permission.GrantOf(grant, session, time.Now())
 	return ok

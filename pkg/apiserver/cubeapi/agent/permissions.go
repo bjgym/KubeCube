@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	agentpermission "github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentpermission"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -285,18 +286,93 @@ func (h *Handler) revokeAgentPermission(c *gin.Context) {
 		return
 	}
 
-	object.Status.Phase = appv1.PermissionPhaseRevoked
+	// The two kinds of authorization are retired differently, and the
+	// difference is what makes the button honest.
+	//
+	// A scoped authorization is somebody's own grant: its phase is the record of
+	// a decision, and nothing recomputes it. A baseline's phase is derived - it
+	// says whether any session still needs the group - so writing Revoked alone
+	// was undone by the very next reconcile, while the console had already shown
+	// a green "revoked". The decision is the annotation; PauseBaseline is the one
+	// writer of it, shared with the controller's own tests.
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
 		return
 	}
+
+	if object.Spec.Source == appv1.PermissionSourceBaseline {
+		agentpermission.PauseBaseline(object)
+		if err := cli.Direct().Update(c.Request.Context(), object); err != nil {
+			fail(c, http.StatusInternalServerError, "revoking the authorization: %s", err.Error())
+			return
+		}
+	}
+
+	object.Status.Phase = appv1.PermissionPhaseRevoked
 	if err := cli.Direct().Status().Update(c.Request.Context(), object); err != nil {
 		fail(c, http.StatusInternalServerError, "revoking the authorization: %s", err.Error())
 		return
 	}
 
 	c = audit.SetAuditInfo(c, audit.RevokeAgentPermission, name, nil)
+	succeed(c, object)
+}
+
+// restoreAgentPermission takes back a pause a person put on a group's baseline.
+//
+// Without it a pause would be a one-way door: the controller would keep the
+// revocation, which is what it is supposed to do with a decision, and nobody
+// could ever tell it the decision had changed. Restoring removes the mark and
+// leaves the phase alone - the next reconcile derives it from whether any
+// session still needs the group, which is the same rule that produced Active
+// before the pause.
+func (h *Handler) restoreAgentPermission(c *gin.Context) {
+	user, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+
+	object, found := readAgentPermission(c, namespace, name)
+	if !found {
+		return
+	}
+	cluster := object.Spec.Cluster
+	if cluster == "" {
+		cluster = constants.LocalCluster
+	}
+	if !authorizeNow(c, cluster, user, constants.UpdateVerb, namespace, "agentpermissions", "status") {
+		return
+	}
+
+	// Only a baseline can be paused, which means only a baseline can be
+	// restored. A scoped authorization is retired by its own phase and by
+	// nothing else; letting this route clear that phase would be a way to
+	// un-revoke somebody's grant through a second door.
+	if object.Spec.Source != appv1.PermissionSourceBaseline {
+		fail(c, http.StatusBadRequest,
+			"this authorization is not the group's baseline, so it carries no pause to restore; a grant of its own is retired by whoever wrote it")
+		return
+	}
+	if object.Annotations[agentpermission.PausedAnnotation] != "true" {
+		succeed(c, object)
+		return
+	}
+
+	agentpermission.RestoreBaseline(object)
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if err := cli.Direct().Update(c.Request.Context(), object); err != nil {
+		fail(c, http.StatusInternalServerError, "restoring the baseline: %s", err.Error())
+		return
+	}
+
+	c = audit.SetAuditInfo(c, audit.RestoreAgentPermission, name, nil)
 	succeed(c, object)
 }
 

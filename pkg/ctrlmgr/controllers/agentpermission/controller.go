@@ -58,6 +58,19 @@ const (
 	// create a Manual authorization with any name, including one that looks like
 	// a baseline, and this is what keeps the two apart.
 	BaselineLabel = "kubecube.io/agent-baseline"
+
+	// PausedAnnotation records that a person stopped a group's baseline.
+	//
+	// The baseline's phase is derived state: it says whether a session exists,
+	// not whether anybody decided anything. A revocation is the other way round.
+	// Keeping the decision on the object lets the controller keep deriving the
+	// phase for the cases that are its own (the group went away, the last
+	// session ended) while never writing over the one case that is not.
+	//
+	// It is an annotation rather than a status field because the schema is
+	// frozen and M0 forbids adding fields to it; the decision is metadata about
+	// the record, which is exactly what an annotation carries.
+	PausedAnnotation = "kubecube.io/agent-baseline-paused"
 )
 
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=agentpermissions,verbs=get;list;watch;create;update;patch;delete
@@ -153,6 +166,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.adopt(ctx, permission, group); err != nil {
 			return ctrl.Result{}, err
 		}
+
+		// The object in hand is the one from before the adoption, and adoption
+		// is what clears a pause a previous group's owner left on it. Reading it
+		// back keeps this pass from acting on the state it just replaced.
+		adopted := &appv1.AgentPermission{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(permission), adopted); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		permission = adopted
+	}
+
+	// A group a person paused stays paused until that person restores it. Its
+	// sessions are still there, so every other rule in this pass says "Active" -
+	// which is exactly why the decision has to be read before the derivation
+	// rather than after it.
+	//
+	// The revive case needs no branch: restoring removes the annotation, and the
+	// next pass derives Active from the same facts it always did.
+	if paused(permission) {
+		return ctrl.Result{}, r.writePhase(ctx, client.ObjectKeyFromObject(permission), appv1.PermissionPhaseRevoked, resolvedOf(group))
 	}
 
 	phase := appv1.PermissionPhaseRevoked
@@ -203,6 +236,10 @@ func (r *Reconciler) adopt(ctx context.Context, permission *appv1.AgentPermissio
 		latest.Spec.GroupRef = groupRefOf(group)
 		latest.Spec.Effect = appv1.PermissionEffectAllow
 		latest.Spec.Source = appv1.PermissionSourceBaseline
+		// The pause belonged to the group this record used to name. Carrying it
+		// across would let a decision about a deleted object stop its
+		// replacement, which is nobody's decision about the new group.
+		delete(latest.Annotations, PausedAnnotation)
 		return r.Update(ctx, latest)
 	})
 }
@@ -310,6 +347,35 @@ func refersToGroup(session *appv1.AgentSession, group *appv1.ResourceGroup) bool
 		return false
 	}
 	return true
+}
+
+// PauseBaseline records that a person stopped a group's baseline.
+//
+// It is the one writer of that decision, shared by the human API and its tests
+// so the two cannot drift: the annotation is what the next reconcile reads, and
+// the phase is written here as well because stopping an agent's reads is a
+// security action that must not wait for a reconcile to land.
+//
+// Only a baseline carries the mark. A scoped authorization is retired by its own
+// phase, which nobody recomputes.
+func PauseBaseline(permission *appv1.AgentPermission) {
+	if permission.Annotations == nil {
+		permission.Annotations = make(map[string]string, 1)
+	}
+	permission.Annotations[PausedAnnotation] = "true"
+	permission.Status.Phase = appv1.PermissionPhaseRevoked
+}
+
+// RestoreBaseline takes the pause off. The phase is left alone: the next
+// reconcile derives it from whether any session still needs the group, which is
+// the same rule that produced Active before anybody paused it.
+func RestoreBaseline(permission *appv1.AgentPermission) {
+	delete(permission.Annotations, PausedAnnotation)
+}
+
+// paused reports whether a person stopped this group's baseline.
+func paused(permission *appv1.AgentPermission) bool {
+	return permission.Annotations[PausedAnnotation] == "true"
 }
 
 // isDerived reports whether this authorization is the controller's own.

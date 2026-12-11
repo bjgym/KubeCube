@@ -96,6 +96,7 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.POST("/agentpermissions", h.createAgentPermission)
 	r.DELETE("/agentpermissions/:namespace/:name", h.deleteAgentPermission)
 	r.POST("/agentpermissions/:namespace/:name/revoke", h.revokeAgentPermission)
+	r.POST("/agentpermissions/:namespace/:name/restore", h.restoreAgentPermission)
 	r.GET("/agentpermissions/:namespace/:name/resolved", h.resolveAgentPermission)
 
 	// Permission requests are what a session submits and a person decides. The

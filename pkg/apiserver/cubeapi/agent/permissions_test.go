@@ -30,6 +30,7 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
+	agentpermission "github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentpermission"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
@@ -147,6 +148,118 @@ func TestRevokeAgentPermissionKeepsTheRecord(t *testing.T) {
 	stored := readPermission(t, testNamespace, "perm-manual")
 	if stored.Status.Phase != appv1.PermissionPhaseRevoked {
 		t.Errorf("phase = %q, want Revoked", stored.Status.Phase)
+	}
+}
+
+// Revoking a baseline is a person stopping the group's sessions from reading,
+// not a phase the controller will derive back on its next pass. The annotation
+// is the decision; the phase written beside it is only what the table shows
+// until the reconcile agrees.
+func TestRevokeBaselineRecordsThePause(t *testing.T) {
+	baseline := &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      agentpermission.BaselineName("shop-web"),
+			Namespace: testNamespace,
+			Labels:    map[string]string{agentpermission.BaselineLabel: "true"},
+		},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster:  testCluster,
+			GroupRef: &appv1.GroupRef{Name: "shop-web", UID: testGroupUID, Cluster: testCluster, Namespace: testNamespace},
+			Effect:   appv1.PermissionEffectAllow,
+			Source:   appv1.PermissionSourceBaseline,
+		},
+		Status: appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseActive},
+	}
+
+	startPlatform(t, []client.Object{baseline}, nil)
+	withAuthorize(t, allowAll)
+
+	name := agentpermission.BaselineName("shop-web")
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/agentpermissions/"+testNamespace+"/"+name+"/revoke", testUser, []byte(`{}`))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("revoke = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermission(t, testNamespace, name)
+	if stored.Annotations[agentpermission.PausedAnnotation] != "true" {
+		t.Errorf("annotations = %v, want the pause recorded: a phase alone is recomputed by the controller",
+			stored.Annotations)
+	}
+	if stored.Status.Phase != appv1.PermissionPhaseRevoked {
+		t.Errorf("phase = %q, want Revoked", stored.Status.Phase)
+	}
+}
+
+// A scoped authorization keeps its old shape: the pause is for a derived
+// baseline, and putting it on somebody's own grant would make the field mean
+// two things.
+func TestRevokeScopedAuthorizationRecordsNoPause(t *testing.T) {
+	startPlatform(t, []client.Object{manualPermission("perm-manual")}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/agentpermissions/"+testNamespace+"/perm-manual/revoke", testUser, []byte(`{}`))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("revoke = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermission(t, testNamespace, "perm-manual")
+	if stored.Annotations[agentpermission.PausedAnnotation] != "" {
+		t.Errorf("annotations = %v, want no pause on a scoped authorization", stored.Annotations)
+	}
+}
+
+// A pause that cannot be taken back is a trap: the controller keeps the
+// revocation, which is what it is supposed to do with a person's decision, so
+// the way out has to be an explicit one.
+func TestRestoringABaselineClearsThePause(t *testing.T) {
+	name := agentpermission.BaselineName("shop-web")
+	baseline := &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   testNamespace,
+			Labels:      map[string]string{agentpermission.BaselineLabel: "true"},
+			Annotations: map[string]string{agentpermission.PausedAnnotation: "true"},
+		},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster:  testCluster,
+			GroupRef: &appv1.GroupRef{Name: "shop-web", UID: testGroupUID, Cluster: testCluster, Namespace: testNamespace},
+			Effect:   appv1.PermissionEffectAllow,
+			Source:   appv1.PermissionSourceBaseline,
+		},
+		Status: appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseRevoked},
+	}
+
+	startPlatform(t, []client.Object{baseline}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/agentpermissions/"+testNamespace+"/"+name+"/restore", testUser, []byte(`{}`))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("restore = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermission(t, testNamespace, name)
+	if stored.Annotations[agentpermission.PausedAnnotation] != "" {
+		t.Errorf("annotations = %v, want the pause cleared", stored.Annotations)
+	}
+	// The phase is the controller's to derive, and this route does not guess it.
+	if stored.Status.Phase != appv1.PermissionPhaseRevoked {
+		t.Errorf("phase = %q, want the phase left for the controller to recompute", stored.Status.Phase)
+	}
+}
+
+// Restoring a scoped authorization would be a second way to un-revoke somebody's
+// grant, past the route that retired it.
+func TestRestoreRefusesAScopedAuthorization(t *testing.T) {
+	startPlatform(t, []client.Object{manualPermission("perm-manual")}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/agentpermissions/"+testNamespace+"/perm-manual/restore", testUser, []byte(`{}`))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("restore of a scoped authorization = %d, want 400: %s", recorder.Code, recorder.Body.String())
 	}
 }
 

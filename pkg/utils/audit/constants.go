@@ -87,9 +87,10 @@ var (
 	RevokeAgentSession = &EventInfo{"AgentSession.Revoke", "AgentSession.Revoke", "agentsession"}
 
 	// AgentPermission events (human API and the permission controller).
-	CreateAgentPermission = &EventInfo{"AgentPermission.Create", "AgentPermission.Create", "agentpermission"}
-	RevokeAgentPermission = &EventInfo{"AgentPermission.Revoke", "AgentPermission.Revoke", "agentpermission"}
-	AbsorbAgentPermission = &EventInfo{"AgentPermission.Absorb", "AgentPermission.Absorb", "agentpermission"}
+	CreateAgentPermission  = &EventInfo{"AgentPermission.Create", "AgentPermission.Create", "agentpermission"}
+	RevokeAgentPermission  = &EventInfo{"AgentPermission.Revoke", "AgentPermission.Revoke", "agentpermission"}
+	RestoreAgentPermission = &EventInfo{"AgentPermission.Restore", "AgentPermission.Restore", "agentpermission"}
+	AbsorbAgentPermission  = &EventInfo{"AgentPermission.Absorb", "AgentPermission.Absorb", "agentpermission"}
 
 	// PermissionRequest events (agent API and human API).
 	CreatePermissionRequest  = &EventInfo{"PermissionRequest.Create", "PermissionRequest.Create", "permissionrequest"}
