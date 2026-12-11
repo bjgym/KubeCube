@@ -24,8 +24,12 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/cli-runtime/pkg/resource"
+	"k8s.io/client-go/rest"
 	"k8s.io/kubectl/pkg/scheme"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -173,4 +177,27 @@ func createResource(cluster *multicluster.FuzzyCluster, mgrClient mgrclient.Clie
 		return err
 	}
 	return cli.Create(context.Background(), unstructuredObj, options...)
+}
+
+// NewRestClient answers the e2e suite's raw helper client for one gvk. It
+// builds the unstructured REST client the normal way — with the default
+// negotiated codec, NOT the WithoutConversion spelling the old copy carried,
+// which is how a manifest for a version the cluster does not serve ended up
+// sent verbatim. A caller that needs version adaptation goes through
+// ConvertObjectForCluster / the wrapped client; this is the escape hatch for
+// helpers that drive HTTP directly.
+func NewRestClient(config *rest.Config, gvk *schema.GroupVersionKind) (*rest.RESTClient, error) {
+	cfg := rest.CopyConfig(config)
+	cfg.APIPath = "/apis"
+	if gvk.Group == corev1.GroupName {
+		cfg.APIPath = "/api"
+	}
+	cfg.GroupVersion = &schema.GroupVersion{Group: gvk.Group, Version: gvk.Version}
+	cfg.NegotiatedSerializer = scheme.Codecs.WithoutConversion()
+	cfg.ContentConfig = resource.UnstructuredPlusDefaultContentConfig()
+	restClient, err := rest.RESTClientFor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return restClient, nil
 }
