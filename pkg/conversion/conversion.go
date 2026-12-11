@@ -217,6 +217,16 @@ func (c *VersionConverter) GvkGreeting(gvk *schema.GroupVersionKind) (greetBack 
 		pool = sameGroup
 	}
 
+	// The binding table is the recorded version fact for this resource, and
+	// the cluster's own minor is what it is checked against: a row whose span
+	// does not cover this minor is a version that was already removed (or did
+	// not yet exist) when this cluster was built, and discovery saying so is
+	// agreement, not coincidence. Discovery narrowing the table is fine; the
+	// table may never widen discovery.
+	if narrowed, ok := c.applyBindingTable(gvkCopy.Group, gvkCopy.Kind, pool); ok {
+		pool = narrowed
+	}
+
 	best := pickServed(pool, preferredVersions(groups))
 
 	return IsNeedConvert, gvk, &schema.GroupVersionKind{Group: best.group, Version: best.version, Kind: gvk.Kind}, nil
