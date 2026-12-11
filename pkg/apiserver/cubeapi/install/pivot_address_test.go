@@ -16,7 +16,22 @@ limitations under the License.
 
 package install
 
-import "testing"
+import (
+	"testing"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/metrics/pkg/client/clientset/versioned"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
+	mcclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+)
 
 // The chart's default `global.nodeIP` is `x.x.x.x`, and treating it as an
 // address is what published a command whose credential pointed at nothing. The
@@ -105,4 +120,107 @@ func TestHostOf(t *testing.T) {
 			t.Errorf("hostOf(%q) = %q, want %q", tt.origin, got, tt.want)
 		}
 	}
+}
+
+// The pivot's own Cluster object records the apiserver address the platform
+// itself uses, and that record — not the request's host — is what a
+// registration credential must carry.
+//
+// An earlier form of this read the object named `_local_cluster`, which is the
+// multicluster manager's in-memory key rather than an object on any apiserver,
+// so the read never answered and every mint silently fell through to the
+// request's host. Through a proxy or a domain that host is an address no member
+// can dial, and it is baked into a token that cannot be issued twice — the
+// operator discovers it only after the install has run. These cases pin the
+// read that actually finds the record.
+func TestPivotAPIServerAddress(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clusterv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("build scheme: %v", err)
+	}
+
+	// withClient swaps the platform's client for a fake one holding these
+	// Cluster objects, and restores the real one when the case ends.
+	withClient := func(t *testing.T, objects ...client.Object) {
+		t.Helper()
+		builder := fake.NewClientBuilder().WithScheme(scheme)
+		if len(objects) > 0 {
+			builder = builder.WithObjects(objects...)
+		}
+		prev := localClient
+		localClient = func() mcclient.Client { return stubClient{c: builder.Build()} }
+		t.Cleanup(func() { localClient = prev })
+	}
+
+	t.Run("the pivot's recorded endpoint wins over the request's host", func(t *testing.T) {
+		pivot := &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "pivot-cluster"},
+			Spec: clusterv1.ClusterSpec{
+				IsMemberCluster:       false,
+				KubernetesAPIEndpoint: "https://192.0.2.10:6443",
+			},
+		}
+		withClient(t, pivot)
+
+		// The operator reached the console through a domain, which is exactly the
+		// case the fallback answers wrong.
+		got := pivotAPIServerAddress("https://console.corp:30444")
+		if got != "https://192.0.2.10:6443" {
+			t.Errorf("pivotAPIServerAddress = %q, want the recorded endpoint", got)
+		}
+	})
+
+	t.Run("a member cluster does not stand in for the pivot's own", func(t *testing.T) {
+		// The pivot's own object has not registered yet (a pivot still starting);
+		// the member has. The member's endpoint must not be minted into a
+		// credential, whatever the fallback answers.
+		member := &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "member-1"},
+			Spec: clusterv1.ClusterSpec{
+				IsMemberCluster:       true,
+				KubernetesAPIEndpoint: "https://192.0.2.99:6443",
+			},
+		}
+		withClient(t, member)
+
+		got := pivotAPIServerAddress("https://192.0.2.10:30444")
+		if got != "https://192.0.2.10:6443" {
+			t.Errorf("pivotAPIServerAddress = %q, want the origin fallback rather than a member's endpoint", got)
+		}
+	})
+
+	t.Run("no record at all falls back to the request's host", func(t *testing.T) {
+		withClient(t) // an empty apiserver: no Cluster objects to read
+
+		got := pivotAPIServerAddress("https://192.0.2.10:30444")
+		if got != "https://192.0.2.10:6443" {
+			t.Errorf("pivotAPIServerAddress = %q, want the request's host on the apiserver port", got)
+		}
+	})
+}
+
+// stubClient wraps a controller-runtime client as the multicluster client the
+// address reader asks for; only Direct is on that path, and every other method
+// panics rather than return a half-working stand-in.
+type stubClient struct {
+	c client.Client
+}
+
+func (s stubClient) Direct() client.Client { return s.c }
+
+func (s stubClient) Cache() cache.Cache { panic("not on the address-reading path") }
+func (s stubClient) Metrics() versioned.Interface {
+	panic("not on the address-reading path")
+}
+func (s stubClient) ClientSet() kubernetes.Interface {
+	panic("not on the address-reading path")
+}
+func (s stubClient) Discovery() discovery.DiscoveryInterface {
+	panic("not on the address-reading path")
+}
+func (s stubClient) CacheDiscovery() discovery.CachedDiscoveryInterface {
+	panic("not on the address-reading path")
+}
+func (s stubClient) RESTMapper() meta.RESTMapper {
+	panic("not on the address-reading path")
 }

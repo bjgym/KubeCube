@@ -20,8 +20,6 @@ import (
 	"context"
 	"strings"
 
-	"sigs.k8s.io/controller-runtime/pkg/client"
-
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	mcclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
@@ -47,21 +45,19 @@ import (
 // matters, because the platform's client configuration points at the Service
 // ClusterIP (the apiserver's in-cluster address), which no member outside the
 // cluster can dial.
+//
+// Which object is the pivot's own is not a name: the chart lets an operator set
+// the pivot's cluster name (`warden.containers.warden.args.cluster`, whose
+// default renders `pivot-cluster`, and a renamed value would silently invalidate
+// any name hardcoded here). What does not vary is the membership flag — every
+// Cluster object a member creates about itself carries `isMemberCluster: true`
+// (pkg/warden/reporter/report.go and the push path in pkg/apiserver/cubeapi/
+// cluster/handler.go both set it), and the pivot's own warden registers with
+// `inMemberCluster=false`. One Cluster object per platform is not a member, and
+// that one is the record this function reads.
 func pivotAPIServerAddress(origin string) string {
-	// Read the pivot's own record: it is the address the platform itself uses
-	// when it deploys a member, so a command that names anything else disagrees
-	// with what the platform already knows.
-	//
-	// The client set is absent outside a running platform (a unit test, a bare
-	// binary), and asking for a cluster through it takes the process down rather
-	// than answering "no client". The wait below is that guard.
-	if cli := localClient(); cli != nil {
-		pivot := &clusterv1.Cluster{}
-		if err := cli.Direct().Get(context.Background(), client.ObjectKey{Name: constants.LocalCluster}, pivot); err == nil {
-			if pivot.Spec.KubernetesAPIEndpoint != "" {
-				return pivot.Spec.KubernetesAPIEndpoint
-			}
-		}
+	if endpoint := recordedPivotEndpoint(); endpoint != "" {
+		return endpoint
 	}
 
 	// No recorded endpoint — a pivot that has not finished starting. The host the
@@ -70,6 +66,38 @@ func pivotAPIServerAddress(origin string) string {
 	// on the same node, which is what the chart installs.
 	if host := hostOf(origin); host != "" {
 		return "https://" + host + ":" + apiServerNodePort
+	}
+	return ""
+}
+
+// recordedPivotEndpoint answers the apiserver address the pivot's own Cluster
+// object records, or "" when there is none to read.
+//
+// An earlier form of this read the object named `_local_cluster`. That name is
+// the multicluster manager's in-memory key (pkg/multicluster/manager.go), not an
+// object on any apiserver, so the read never answered and every command silently
+// took the request's host below — which names whatever the operator's browser
+// used, and through a proxy or a domain that is not the address a member can
+// dial. Reading by the membership flag is what makes the record actually found.
+//
+// The client set is absent outside a running platform (a unit test, a bare
+// binary), and asking through it takes the process down rather than answering
+// "no client"; localClient is that guard, and every error here is read as "no
+// record" so the caller falls back rather than fails.
+func recordedPivotEndpoint() string {
+	cli := localClient()
+	if cli == nil {
+		return ""
+	}
+
+	clusters := &clusterv1.ClusterList{}
+	if err := cli.Direct().List(context.Background(), clusters); err != nil {
+		return ""
+	}
+	for i := range clusters.Items {
+		if !clusters.Items[i].Spec.IsMemberCluster && clusters.Items[i].Spec.KubernetesAPIEndpoint != "" {
+			return clusters.Items[i].Spec.KubernetesAPIEndpoint
+		}
 	}
 	return ""
 }
@@ -168,7 +196,11 @@ func pivotAddress(origin string) string {
 // pkg/clients keeps its set in a package variable that a running platform
 // fills in at start-up. Outside that, the accessor returns a nil interface and
 // any method on it dereferences nil, so this is the one place that asks.
-func localClient() mcclient.Client {
+//
+// It is a variable so a test can stand in a fake client for the apiserver the
+// platform is not running against — the same pattern as the handler's store,
+// now and credentials.
+var localClient = func() mcclient.Client {
 	set := clients.Interface()
 	if set == nil {
 		return nil
