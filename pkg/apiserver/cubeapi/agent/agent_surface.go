@@ -175,6 +175,11 @@ type memberView struct {
 	Kind       string `json:"kind"`
 	Namespace  string `json:"namespace,omitempty"`
 	Name       string `json:"name"`
+	// DerivedFrom names the object a derived member was reached through. A
+	// declared member leaves it empty: "who brought this in" is a question with
+	// a human answer, and "why is this here" is the one a derived row has to
+	// answer itself.
+	DerivedFrom string `json:"derivedFrom,omitempty"`
 }
 
 func memberViews(refs []resourcegroup.Ref, class string) []memberView {

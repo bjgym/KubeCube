@@ -137,6 +137,17 @@ func withGroupObjects(t *testing.T, objects []*unstructured.Unstructured) {
 	t.Cleanup(func() { groupObjectsOf = previous })
 }
 
+// withMemberObjects replaces the enumeration a person's member list reads, the
+// same way `withGroupObjects` replaces the one a session's list reads.
+func withMemberObjects(t *testing.T, objects []*unstructured.Unstructured) {
+	t.Helper()
+	previous := memberObjectsFor
+	memberObjectsFor = func(context.Context, *appv1.ResourceGroup, string) ([]*unstructured.Unstructured, error) {
+		return objects, nil
+	}
+	t.Cleanup(func() { memberObjectsFor = previous })
+}
+
 // memberMapper is the mapper the member-cluster reads resolve their kinds with.
 func memberMapper() meta.RESTMapper {
 	mapper := meta.NewDefaultRESTMapper(nil)
@@ -386,6 +397,24 @@ func unstructuredObject(apiVersion, kind, namespace, name string, labels map[str
 		"kind":       kind,
 		"metadata":   metadata,
 	}}
+}
+
+// ownedBy builds an object reached through its owner's chain: it carries no
+// group label of its own, which is exactly why the membership walk needs it.
+func ownedBy(apiVersion, kind, namespace, name, ownerAPIVersion, ownerKind, ownerName string) *unstructured.Unstructured {
+	object := unstructuredObject(apiVersion, kind, namespace, name, nil)
+	reference := map[string]interface{}{
+		"apiVersion": ownerAPIVersion,
+		"kind":       ownerKind,
+		"name":       ownerName,
+		// The walk matches owners by name in this fixture; the UID is what a real
+		// cluster adds and what keeps a recreated owner from deriving anything.
+		"uid": ownerName + "-uid",
+	}
+	if err := unstructured.SetNestedSlice(object.Object, []interface{}{reference}, "metadata", "ownerReferences"); err != nil {
+		panic(err)
+	}
+	return object
 }
 
 func toInterfaceMap(values map[string]string) map[string]interface{} {
@@ -646,6 +675,74 @@ func TestDeclareMemberWritesTheGroupLabel(t *testing.T) {
 	}
 	if stored.GetLabels()["app"] != "shop-web" {
 		t.Errorf("declaring the member dropped its own labels: %v", stored.GetLabels())
+	}
+}
+
+// A group is a container a person fills, and the person has to be able to see
+// what is in it.
+//
+// The counts on the group's status answer "how many", not "which": a member
+// that lost its label and a member that was never declared look the same in a
+// total. This endpoint answers the list the counts cannot, in the same shape the
+// agent's `list_group_resources` already answers - one implementation, so a
+// person and a session cannot be told different things about the same group.
+func TestListMembersAnswersTheDeclaredAndTheDerived(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+	withMemberMapper(t, memberMapper())
+	withMemberObjects(t, []*unstructured.Unstructured{
+		unstructuredObject("apps/v1", "Deployment", testNamespace, "web",
+			map[string]string{resourcegroup.Label: testGroupUID}),
+		ownedBy("apps/v1", "ReplicaSet", testNamespace, "web-6d4f", "apps/v1", "Deployment", "web"),
+		ownedBy("v1", "Pod", testNamespace, "web-6d4f-x2k", "apps/v1", "ReplicaSet", "web-6d4f"),
+		// a member of nothing: it must not appear
+		unstructuredObject("apps/v1", "Deployment", testNamespace, "unrelated", nil),
+	})
+
+	recorder := perform(newManualRouter(), http.MethodGet,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/members", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET members = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var answer struct {
+		Group    string `json:"group"`
+		GroupUID string `json:"groupUID"`
+		Declared []struct {
+			Class string `json:"class"`
+			Kind  string `json:"kind"`
+			Name  string `json:"name"`
+		} `json:"declared"`
+		Derived []struct {
+			Class       string `json:"class"`
+			Kind        string `json:"kind"`
+			Name        string `json:"name"`
+			DerivedFrom string `json:"derivedFrom"`
+		} `json:"derived"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("the answer is not JSON: %v: %s", err, recorder.Body.String())
+	}
+
+	if answer.Group != testGroupName || answer.GroupUID != testGroupUID {
+		t.Errorf("group = %q/%q, want %q/%q", answer.Group, answer.GroupUID, testGroupName, testGroupUID)
+	}
+	if len(answer.Declared) != 1 || answer.Declared[0].Name != "web" || answer.Declared[0].Kind != "Deployment" {
+		t.Errorf("declared = %+v, want the one Deployment web", answer.Declared)
+	}
+	if len(answer.Derived) != 2 {
+		t.Errorf("derived = %d entries, want the ReplicaSet and the Pod: %+v", len(answer.Derived), answer.Derived)
+	}
+	for _, derived := range answer.Derived {
+		if derived.Name == "unrelated" {
+			t.Errorf("an object that belongs to no group was listed as a member")
+		}
+		// A derived member is reached through its owner, so the list has to say
+		// which object it came from: "these four appeared on their own" is the
+		// question this field answers.
+		if derived.DerivedFrom == "" {
+			t.Errorf("derived member %s/%s names no owner", derived.Kind, derived.Name)
+		}
 	}
 }
 

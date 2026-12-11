@@ -49,6 +49,10 @@ type Graph interface {
 // lets an authorization match a member.
 type OwnerGraph struct {
 	children map[Ref][]ownerEdge
+	// parents is the same graph read the other way: one child has at most one
+	// owner, and a reader asking "where did this object come from" needs the
+	// answer rather than the walk that found it.
+	parents  map[Ref]Ref
 	declared map[Ref]string
 	uids     map[Ref]string
 }
@@ -64,6 +68,7 @@ type ownerEdge struct {
 func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 	g := &OwnerGraph{
 		children: make(map[Ref][]ownerEdge, len(objs)),
+		parents:  make(map[Ref]Ref, len(objs)),
 		declared: make(map[Ref]string, len(objs)),
 		uids:     make(map[Ref]string, len(objs)),
 	}
@@ -92,6 +97,9 @@ func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 				ownerUID: string(owner.UID),
 				child:    child,
 			})
+			if _, seen := g.parents[child]; !seen {
+				g.parents[child] = parent
+			}
 		}
 	}
 
@@ -118,6 +126,17 @@ func (g *OwnerGraph) Owners(ref Ref) []Ref {
 		out = append(out, edge.child)
 	}
 	return out
+}
+
+// OwnerOf answers which object an object is reached through, if any.
+//
+// It is the reverse of Owners and exists for the same reader: a group's member
+// list has to say why an object nobody declared is in it, and "its owner" is
+// that answer. It reports only the first parent - Kubernetes permits one owner
+// for a controller-owned object and this is a display question, not a rule.
+func (g *OwnerGraph) OwnerOf(ref Ref) (Ref, bool) {
+	owner, ok := g.parents[ref]
+	return owner, ok
 }
 
 func (g *OwnerGraph) Group(ref Ref) (string, bool) {
