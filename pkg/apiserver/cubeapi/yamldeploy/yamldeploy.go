@@ -24,22 +24,17 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/cli-runtime/pkg/resource"
-	"k8s.io/client-go/rest"
 	"k8s.io/kubectl/pkg/scheme"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/resources"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/audit"
+	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
-	"github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/international"
@@ -89,12 +84,20 @@ func (h *Handler) Deploy(c *gin.Context) {
 		response.FailReturn(c, errcode.ClusterNotFoundError(clusterName))
 		return
 	}
+	// The full client, with its discovery and REST mapper, is what the
+	// version decision needs; FuzzyCopy's Client field is the plain
+	// controller-runtime handle and does not carry them.
+	mgrClient := clients.Interface().Kubernetes(clusterName)
+	if mgrClient == nil {
+		response.FailReturn(c, errcode.ClusterNotFoundError(clusterName))
+		return
+	}
 
 	var errs []error
 
 	for _, obj := range objs.Objects {
 		objCopy := obj.DeepCopy()
-		err := createResource(cluster, username, objCopy, dryRun)
+		err := createResource(cluster, mgrClient, username, objCopy, dryRun)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -140,71 +143,34 @@ func (h *Handler) sendDeployedAuditEvent(c *gin.Context, obj *unstructured.Unstr
 	go h.auditHandler.SendEvent(c, event, &audit.Options{Translate: false})
 }
 
-func createResource(cluster *multicluster.FuzzyCluster, username string, obj ctrlclient.Object, dryRun string) error {
+func createResource(cluster *multicluster.FuzzyCluster, mgrClient mgrclient.Client, username string, obj ctrlclient.Object, dryRun string) error {
 	unstructuredObj := obj.(*unstructured.Unstructured)
-	gvk := unstructuredObj.GroupVersionKind()
 
-	// new rest client for gvk
-	restClient, err := NewRestClient(cluster.Config, &gvk)
-	if err != nil {
+	// The conversion doorway, not a bare rest client. The old path built a
+	// per-gvk client whose codec factory was spelled "WithoutConversion" —
+	// the one place in the platform that stated its intent to NOT adapt — so
+	// a YAML deployed to a cluster whose discovery serves a different
+	// spelling of that gvk failed at the server with a 404 an operator could
+	// only read as "the cluster is broken". The write goes out rewritten to
+	// the version the cluster serves (binding table narrowing discovery),
+	// and the object the audit event records is what was actually sent.
+	if err := resources.ConvertObjectForCluster(mgrClient.Direct(), mgrClient.CacheDiscovery(), mgrClient.RESTMapper(), unstructuredObj); err != nil {
 		return err
 	}
 
-	// get rest mapper form cache
-	restMapping, err := initRestMapper(cluster.Client, &gvk)
-	if err != nil {
-		return err
-	}
+	// Impersonation moves from an HTTP header the rest client carried to the
+	// config the client is built from: same effect, one mechanism, and it
+	// works with the controller-runtime client the doorway wraps.
+	cfg := resources.ImpersonatedConfig(cluster.Config, username)
 
-	if err := createByRestClient(restClient, restMapping, unstructuredObj.GetNamespace(), dryRun, unstructuredObj, username); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func createByRestClient(restClient *rest.RESTClient, mapping *meta.RESTMapping, namespace string, dryRun string, obj runtime.Object, username string) error {
-	options := &metav1.CreateOptions{}
+	options := []ctrlclient.CreateOption{}
 	if dryRun == "true" {
-		options.DryRun = []string{metav1.DryRunAll}
+		options = append(options, ctrlclient.DryRunAll)
 	}
-	return restClient.Post().
-		SetHeader(constants.ImpersonateUserKey, username).
-		NamespaceIfScoped(namespace, mapping.Scope.Name() == meta.RESTScopeNameNamespace).
-		Resource(mapping.Resource.Resource).
-		VersionedParams(options, metav1.ParameterCodec).
-		Body(obj).
-		Do(context.TODO()).
-		Into(obj)
-}
 
-func NewRestClient(config *rest.Config, gvk *schema.GroupVersionKind) (*rest.RESTClient, error) {
-
-	config.APIPath = "/apis"
-	if gvk.Group == corev1.GroupName {
-		config.APIPath = "/api"
-	}
-	if config.NegotiatedSerializer == nil {
-		// This codec factory ensures the resources are not converted. Therefore, resources
-		// will not be round-tripped through internal versions. Defaulting does not happen
-		// on the client.
-		config.NegotiatedSerializer = scheme.Codecs.WithoutConversion()
-	}
-	config.ContentConfig = resource.UnstructuredPlusDefaultContentConfig()
-	config.GroupVersion = &schema.GroupVersion{Group: gvk.Group, Version: gvk.Version}
-	restClient, err := rest.RESTClientFor(config)
+	cli, err := ctrlclient.New(cfg, ctrlclient.Options{Scheme: scheme.Scheme})
 	if err != nil {
-		clog.Warn("create rest client fail, %v", err)
-		return nil, err
+		return err
 	}
-	return restClient, nil
-}
-
-func initRestMapper(client client.Client, gvk *schema.GroupVersionKind) (*meta.RESTMapping, error) {
-	mapping, err := client.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return nil, err
-	}
-
-	return mapping, nil
+	return cli.Create(context.Background(), unstructuredObj, options...)
 }

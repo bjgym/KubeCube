@@ -18,16 +18,20 @@ package resources
 
 import (
 	"fmt"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/discovery"
 	kubernetesclient "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	metricsversioned "k8s.io/metrics/pkg/client/clientset/versioned"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/conversion"
 	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 // WrapWithVersionConvertor is the one doorway a typed resource handler walks
@@ -54,14 +58,12 @@ func WrapWithVersionConvertor(kubernetes mgrclient.Client) mgrclient.Client {
 	}
 
 	return &versionConvertedClient{
-		wrapped:    conversion.WrapClient(kubernetes.Direct(), convertor, true),
-		cache:      conversion.WrapCache(kubernetes.Cache(), convertor),
 		underlying: kubernetes,
 		convertor:  convertor,
 	}
 }
 
-// errForWrapFailure is the message a handler reports when its cluster cannot
+// ErrForWrapFailure is the message a handler reports when its cluster cannot
 // back a version converter. It names the cluster because the fix is about
 // that cluster's answer, not about the request.
 func ErrForWrapFailure(cluster string) error {
@@ -76,18 +78,16 @@ func ErrForWrapFailure(cluster string) error {
 // passes to the cluster's own client untouched: those surfaces speak
 // unversioned metrics and raw HTTP, not typed objects.
 type versionConvertedClient struct {
-	wrapped    client.Client
-	cache      cache.Cache
 	underlying mgrclient.Client
 	convertor  *conversion.VersionConverter
 }
 
 func (c *versionConvertedClient) Cache() cache.Cache {
-	return c.cache
+	return conversion.WrapCache(c.underlying.Cache(), c.convertor)
 }
 
 func (c *versionConvertedClient) Direct() client.Client {
-	return c.wrapped
+	return conversion.WrapClient(c.underlying.Direct(), c.convertor, true)
 }
 
 func (c *versionConvertedClient) Metrics() metricsversioned.Interface {
@@ -108,4 +108,62 @@ func (c *versionConvertedClient) CacheDiscovery() discovery.CachedDiscoveryInter
 
 func (c *versionConvertedClient) RESTMapper() meta.RESTMapper {
 	return c.underlying.RESTMapper()
+}
+
+// ConvertObjectForCluster answers the user's object rewritten to the version
+// the cluster serves: the resolver's greeting decides pass-through, removal
+// or rewrite, and the rewriting goes through the same scheme and codecs the
+// proxy path uses. It is the write-side companion to the wrapped client —
+// for callers (yaml deploy) that hold an object and a client rather than a
+// long-lived handler. The discovery and REST mapper come from the same
+// cluster client the wrapped handlers use; a nil mapper request is answered
+// by the default mapper the converter builds.
+func ConvertObjectForCluster(cli client.Client, cacheDiscovery discovery.CachedDiscoveryInterface, restMapper meta.RESTMapper, obj client.Object) error {
+	unstructuredObj, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return fmt.Errorf("object %T is not an unstructured object; yaml deploy speaks unstructured only", obj)
+	}
+
+	convertor, err := conversion.NewVersionConvertor(cacheDiscovery, restMapper)
+	if err != nil {
+		return err
+	}
+
+	greetBack, _, recommend, err := convertor.ObjectGreeting(unstructuredObj)
+	if err != nil {
+		return err
+	}
+	if greetBack != conversion.IsNeedConvert || recommend == nil {
+		// Pass-through or explicit not-support: pass-through lets the server
+		// answer in its own words; not-support surfaces as a create failure
+		// naming the gvk rather than a silent rewrite.
+		return nil
+	}
+
+	out, err := convertor.Convert(unstructuredObj.DeepCopyObject(), nil, recommend.GroupVersion())
+	if err != nil {
+		return err
+	}
+	*unstructuredObj = *out.(*unstructured.Unstructured)
+	return nil
+}
+
+// ImpersonatedConfig answers the cluster's rest config carrying one user's
+// identity, so a write made outside a gin request (or through a client that
+// does not pass headers) lands as that user. CopyConfig is the only safe way
+// to vary one field: the platform's cached config is shared by every reader.
+func ImpersonatedConfig(cfg *rest.Config, username string) *rest.Config {
+	if strings.TrimSpace(username) == "" {
+		return cfg
+	}
+	out := rest.CopyConfig(cfg)
+	out.Impersonate = rest.ImpersonationConfig{UserName: username}
+	return out
+}
+
+// ImpersonationHeaderName is the header an HTTP-level write carries when it
+// speaks for a user. It lives next to the config helper so both impersonation
+// paths name the same thing.
+func ImpersonationHeaderName() string {
+	return constants.ImpersonateUserKey
 }

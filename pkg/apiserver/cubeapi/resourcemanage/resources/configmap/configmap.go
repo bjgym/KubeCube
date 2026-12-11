@@ -24,13 +24,14 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	resourcemanage "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/handle"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/resources"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/resources/enum"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/utils"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 )
 
@@ -121,23 +122,21 @@ func (e *extenderPerReq) processUpdate() (_ interface{}, errInfo *errcode.ErrorI
 
 	var uid types.UID
 
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		newCm := &v1.ConfigMap{}
-		err := cli.Direct().Get(ctx, types.NamespacedName{Name: toUpdateCm.Name, Namespace: toUpdateCm.Namespace}, newCm)
-		if err != nil {
-			return err
-		}
+	// The fetch-fresh-write loop lives in pkg/utils with the other update
+	// helpers, so this handler never imports client-go for conflict plumbing
+	// — the wrapper's converting client is what performs both the read and
+	// the write, which is the point of having wrapped it.
+	newCm := &v1.ConfigMap{}
+	err = utils.RetryConflictUpdate(ctx, cli.Direct(), types.NamespacedName{Name: toUpdateCm.Name, Namespace: toUpdateCm.Namespace}, newCm, func(obj client.Object) {
+		fresh := obj.(*v1.ConfigMap)
+		uid = fresh.UID
 
-		uid = newCm.UID
-
-		newCm.Labels = toUpdateCm.Labels
-		newCm.Annotations = toUpdateCm.Annotations
-		newCm.Data = toUpdateCm.Data
-		newCm.Finalizers = toUpdateCm.Finalizers
-		newCm.BinaryData = toUpdateCm.BinaryData
-		newCm.Immutable = toUpdateCm.Immutable
-
-		return cli.Direct().Update(ctx, newCm)
+		fresh.Labels = toUpdateCm.Labels
+		fresh.Annotations = toUpdateCm.Annotations
+		fresh.Data = toUpdateCm.Data
+		fresh.Finalizers = toUpdateCm.Finalizers
+		fresh.BinaryData = toUpdateCm.BinaryData
+		fresh.Immutable = toUpdateCm.Immutable
 	})
 	if err != nil {
 		return nil, errcode.BadRequest(err)

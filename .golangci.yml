@@ -31,6 +31,66 @@ linters-settings:
     check-unreachable: true
     check-rangeloops: true
     check-copylocks: true
+  depguard:
+    # The version boundary, enforced rather than documented: the platform's
+    # business surface — the resourcemanage handlers and their resources
+    # subpackages, yamldeploy, requestregistry, ownership, belongs — may not
+    # import the Kubernetes client libraries or the compiled-in API types
+    # directly. They go through pkg/conversion, whose resolver and binding
+    # table are the only place version knowledge lives; a handler that imports
+    # client-go again reintroduces the pinned-minor assumption the table
+    # exists to remove, one import at a time.
+    #
+    # What may still import these, and why the list is explicit: the machinery
+    # that talks to clusters on the platform's behalf (multicluster,
+    # conversion, clients, ctrlmgr, warden, the API type definitions, the
+    # apiserver's wiring root and its per-surface handlers that predate the
+    # boundary — agent, scout, install, cluster, authorization, user, tenant,
+    # hotplug, extension, key, healthz, middlewares — each recorded rather
+    # than silently excused). New business packages start outside the list;
+    # joining it is a decision the diff has to argue for.
+    list-type: blacklist
+    packages:
+      # client-go is where the versioned server conversation lives — the
+      # typed clients, discovery and RESTMapper that speak one minor's
+      # protocol. This is the boundary that matters today. The pure-data
+      # k8s.io/api type structs and the apimachinery utilities (sets, labels,
+      # types, errors) stay allowed until P3 removes the typed path; the
+      # versioned conversation is what the table exists to route, so that is
+      # what is denied.
+      - k8s.io/client-go
+    ignore-file-rules:
+      - "**/pkg/conversion/**"
+      - "**/resources/wrap.go"  # the conversion doorway itself
+      - "**/pkg/multicluster/**"
+      - "**/pkg/clients/**"
+      - "**/pkg/ctrlmgr/**"
+      - "**/pkg/warden/**"
+      - "**/pkg/apis/**"
+      - "**/pkg/apiserver/apiserver.go"
+      - "**/pkg/apiserver/cubeapi/resourcemanage/handle/**"  # the unstructured proxy surface itself
+      - "**/pkg/apiserver/cubeapi/agent/**"
+      - "**/pkg/apiserver/middlewares/**"
+      - "**/pkg/authorizer/**"
+      - "**/pkg/quota/**"
+      - "**/pkg/permission/**"
+      - "**/pkg/authentication/**"
+      - "**/pkg/utils/**"
+      - "**/pkg/resourcegroup/**"
+      - "**/pkg/sandbox/**"
+      - "**/pkg/apiserver/cubeapi/scout/**"
+      - "**/pkg/apiserver/cubeapi/install/**"
+      - "**/pkg/apiserver/cubeapi/cluster/**"
+      - "**/pkg/apiserver/cubeapi/authorization/**"
+      - "**/pkg/apiserver/cubeapi/user/**"
+      - "**/pkg/apiserver/cubeapi/tenant/**"
+      - "**/pkg/apiserver/cubeapi/hotplug/**"
+      - "**/pkg/apiserver/cubeapi/extension/**"
+      - "**/pkg/apiserver/cubeapi/key/**"
+      - "**/pkg/apiserver/cubeapi/healthz/**"
+      - "**/test/**"
+      - "**/cmd/**"
+      - "**/pkg/mcp/**"
 
 issues:
   exclude-use-default: false

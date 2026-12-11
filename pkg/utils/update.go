@@ -56,3 +56,29 @@ func UpdateClusterStatusByState(ctx context.Context, cli client.Client, cluster 
 
 	return UpdateClusterStatus(ctx, cli, cluster, updateFn)
 }
+
+// RetryConflictUpdate is the general form of the per-object retry helpers
+// above: fetch fresh, hand the fresh copy to the caller's mutation, write it
+// back, and do it again when the server answers the write with a conflict.
+//
+// It exists because a business handler needed this shape and reached for
+// client-go/util/retry directly — which put the version-carrying dependency
+// on the wrong side of pkg/conversion's boundary. The fetch-fresh-write loop
+// is conflict plumbing, not a version decision, so it belongs here, next to
+// the other update helpers; the handler supplies only what the mutation
+// needs to see: the fresh object.
+//
+// The mutator runs on the copy that will be written, so mutations that read
+// the object's live state (its UID, its current data) stay correct across
+// retries instead of against the request's stale snapshot.
+func RetryConflictUpdate(ctx context.Context, cli client.Client, key types.NamespacedName, newObj client.Object, mutate func(obj client.Object)) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := cli.Get(ctx, key, newObj); err != nil {
+			return err
+		}
+
+		mutate(newObj)
+
+		return cli.Update(ctx, newObj)
+	})
+}
