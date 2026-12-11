@@ -62,7 +62,10 @@ var Bindings = []ResourceBinding{
 	{Group: "", Kind: "Event", Plural: "events", Namespaced: true,
 		Bindings: []Binding{{Version: "v1"}}},
 
-	// ---- apps: apps/v1 stable since 1.9, the beta forms gone by 1.16 ----
+	// ---- apps: apps/v1 stable from 1.9, the beta forms gone by 1.16. The
+	// platform does not carry an extensions-group alternate here: 1.8
+	// predates every apps row, and inventing an older spelling the proxy
+	// never asked for would put a guess in the record.
 	{Group: "apps", Kind: "Deployment", Plural: "deployments", Namespaced: true,
 		Bindings: []Binding{{Version: "v1", MinServer: 9}}},
 	{Group: "apps", Kind: "ReplicaSet", Plural: "replicasets", Namespaced: true,
@@ -81,18 +84,23 @@ var Bindings = []ResourceBinding{
 	{Group: "batch", Kind: "Job", Plural: "jobs", Namespaced: true,
 		Bindings: []Binding{{Version: "v1"}}},
 
-	// ---- networking: one minor where both spellings served ----
+	// ---- networking: one minor where both spellings served. The
+	// networking.k8s.io group landed in 1.7; that is the beta's birth within
+	// this group, and the only one the platform's records vouch for.
 	{Group: "networking.k8s.io", Kind: "Ingress", Plural: "ingresses", Namespaced: true,
 		Bindings: []Binding{
 			{Version: "v1", MinServer: 19},
-			{Version: "v1beta1", MinServer: 4, MaxServer: 21},
+			{Version: "v1beta1", MinServer: 7, MaxServer: 21},
 		}},
 
-	// ---- policy: the beta outlived the stable by four minors ----
+	// ---- policy: the beta outlived the stable by four minors. The policy
+	// group landed in 1.11 (the beta moved there from extensions); that is
+	// the birth the platform's own records can vouch for, so it is the one
+	// recorded — a birth before the group existed would be a guess.
 	{Group: "policy", Kind: "PodDisruptionBudget", Plural: "poddisruptionbudgets", Namespaced: true,
 		Bindings: []Binding{
 			{Version: "v1", MinServer: 21},
-			{Version: "v1beta1", MinServer: 1, MaxServer: 24},
+			{Version: "v1beta1", MinServer: 11, MaxServer: 24},
 		}},
 }
 

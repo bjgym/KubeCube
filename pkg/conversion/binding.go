@@ -202,6 +202,21 @@ func SortBindings(bindings []Binding) {
 	})
 }
 
+// OldestBirth answers the earliest minor this row's spans reach: the smallest
+// MinServer recorded, or the window's own floor when every span reaches back
+// forever. It is how a walker asks "where does this row start claiming" —
+// a minor before the answer is a minor the row does not claim.
+func (rb ResourceBinding) OldestBirth() int {
+	w := DefaultVersionWindow
+	floor := w.AnchoredMinor - w.Behind
+	for _, b := range rb.Bindings {
+		if b.MinServer != 0 && b.MinServer < floor {
+			floor = b.MinServer
+		}
+	}
+	return floor
+}
+
 // applyBindingTable narrows a discovery-derived candidate pool by the recorded
 // version facts for one resource on one cluster.
 //
