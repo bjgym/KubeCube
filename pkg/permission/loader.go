@@ -18,6 +18,7 @@ package permission
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -35,6 +36,16 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
+// GroupObjectsFunc is the enumeration a full-membership baseline reads: every
+// listable namespaced object of the group's namespace, from which the
+// inventory computes the declared members and the closure behind them.
+//
+// It is a function type rather than an interface because its one answer is a
+// list: a caller supplies either the platform's walk or a test's fixture, and
+// a nil field selects the label-only membership the loader answered with
+// before the closure existed.
+type GroupObjectsFunc func(ctx context.Context, session *appv1.AgentSession) ([]*unstructured.Unstructured, error)
+
 // Loader assembles the authorization state of one session.
 //
 // It reads the authorizations on the pivot and answers membership from the
@@ -45,6 +56,17 @@ import (
 type Loader struct {
 	// Now is the clock TTLs are compared against. A nil one means time.Now.
 	Now func() time.Time
+
+	// Objects is where a full-membership baseline reads the group's namespace.
+	// A nil one keeps the label-only answer, which is narrower than the group's
+	// membership and never wider — the safe default when no enumeration is
+	// configured.
+	Objects GroupObjectsFunc
+
+	// Authorizations reads the authorization objects on the pivot. A nil one
+	// reads the platform's own client, which is what production runs with; a
+	// test supplies a fake so the decision's shape does not need a cluster.
+	Authorizations func(ctx context.Context, namespace string) ([]appv1.AgentPermission, error)
 }
 
 // Resolve builds the resolver for one session.
@@ -58,9 +80,17 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 	}
 
 	list := &appv1.AgentPermissionList{}
-	pivot := clients.Interface().Kubernetes(constants.LocalCluster).Direct()
-	if err := pivot.List(ctx, list, client.InNamespace(session.Namespace)); err != nil {
-		return nil, err
+	if l.Authorizations != nil {
+		items, err := l.Authorizations(ctx, session.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		list.Items = items
+	} else {
+		pivot := clients.Interface().Kubernetes(constants.LocalCluster).Direct()
+		if err := pivot.List(ctx, list, client.InNamespace(session.Namespace)); err != nil {
+			return nil, err
+		}
 	}
 
 	now := time.Now()
@@ -77,10 +107,68 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 		grants = append(grants, grant)
 	}
 
+	members, err := l.membershipOf(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+
 	return Set{
 		Grants:  grants,
-		Members: clusterMembership{session: session},
+		Members: members,
 	}, nil
+}
+
+// membershipOf answers where a baseline's reach comes from.
+//
+// With an enumeration configured, the answer is the group's full membership —
+// the declared members and the closure behind them — computed once per request
+// from the same walk the agent's list and the human member list read. One
+// computation is what keeps a person, a session and a decision from being told
+// three different things about one group. A failed enumeration is refused, not
+// read as an empty group: a group the platform cannot see is not a group that
+// holds nothing.
+//
+// Without one, the answer is the label-only read, which checks the target's
+// own label. It is narrower than the group's membership and never wider — the
+// safe default when no enumeration is configured — and a derived object, which
+// carries no label, stays outside it.
+func (l Loader) membershipOf(ctx context.Context, session *appv1.AgentSession) (Membership, error) {
+	if l.Objects == nil {
+		return clusterMembership{session: session}, nil
+	}
+
+	groupUID := session.Spec.GroupRef.UID
+	if groupUID == "" {
+		return nil, fmt.Errorf("the session names no group UID, so its baseline cannot be evaluated")
+	}
+	objects, err := l.Objects(ctx, session)
+	if err != nil {
+		return nil, fmt.Errorf("reading the group's members: %w", err)
+	}
+
+	inventory := resourcegroup.TakeInventory(objects, groupUID)
+	members := make(map[resourcegroup.Ref]bool, len(inventory.Declared)+len(inventory.Derived))
+	for _, ref := range inventory.Members() {
+		members[ref] = true
+	}
+	return closureMembership{members: members}, nil
+}
+
+// closureMembership is the membership the group's own rules computed: the
+// declared members and everything their owner chains reached, as one lookup.
+// The walk happened once when the set was assembled, so a decision costs a map
+// read rather than a cluster round trip.
+type closureMembership struct {
+	members map[resourcegroup.Ref]bool
+}
+
+func (m closureMembership) Contains(_ context.Context, _ string, target Target) bool {
+	return m.members[resourcegroup.Ref{
+		APIVersion: apiVersionOf(target.GVK),
+		Kind:       target.GVK.Kind,
+		Namespace:  target.Namespace,
+		Name:       target.Name,
+	}]
 }
 
 // GrantOf is the decision side's test for one authorization, exported so that a
@@ -193,6 +281,16 @@ func dynamicClientFor(cluster string) (dynamic.Interface, error) {
 		return nil, err
 	}
 	return dynamic.NewForConfig(internal.Config)
+}
+
+// apiVersionOf writes a GVK's group and version back into the apiVersion
+// string a reference carries: the two names are one fact, and a membership
+// check that compares them in two shapes would match objects it should refuse.
+func apiVersionOf(gvk schema.GroupVersionKind) string {
+	if gvk.Group == "" {
+		return gvk.Version
+	}
+	return gvk.Group + "/" + gvk.Version
 }
 
 // gvkOf reads an object's type back from the apiVersion/kind it carries, which

@@ -56,12 +56,18 @@ const (
 
 // AgentAuth verifies a session token and establishes the session of one request.
 //
+// The objects argument is where a baseline's full membership is read from; the
+// handler package supplies its walk, and it arrives as a parameter because the
+// package that owns the walk imports this one's context keys — a middleware
+// that imported the surface back would be a cycle. A nil argument keeps the
+// label-only membership, which is narrower than the group and never wider.
+//
 // Every failure is an authentication failure: an unreadable token, a session
 // the platform does not have, a token that is no longer the session's current
 // one, and a session that is not ready are all answered the same way, because
 // the caller has no way to act on the difference and an answer that named it
 // would tell an attacker which half of the credential was wrong.
-func AgentAuth() gin.HandlerFunc {
+func AgentAuth(objects permission.GroupObjectsFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token, err := mcp.BearerToken(c.Request)
 		if err != nil {
@@ -88,7 +94,13 @@ func AgentAuth() gin.HandlerFunc {
 			return
 		}
 
-		resolver, err := (permission.Loader{}).Resolve(c.Request.Context(), session)
+		// The membership a baseline is judged against is the group's full
+		// membership — declared members and the closure behind them — read from
+		// the same walk the agent's list and the human member list use. One
+		// source is what keeps a person, a session and a decision from being
+		// told three different things about one group; the label-only default
+		// listed what the group held while refusing to read half of it.
+		resolver, err := (permission.Loader{Objects: objects}).Resolve(c.Request.Context(), session)
 		if err != nil {
 			// The authorizations could not be read. Refusing is the only safe
 			// answer: an empty set would look like "nothing was granted", which

@@ -201,6 +201,22 @@ func memberViews(refs []resourcegroup.Ref, class string) []memberView {
 // cluster to enumerate.
 var groupObjectsOf = listGroupObjects
 
+// GroupObjects is the enumeration the decision side reads a group's full
+// membership from: the same walk, the same impersonated identity and the same
+// bound as `list_group_resources`. One source is what keeps the list a person
+// sees, the list a session sees and the membership a decision consults from
+// being three answers to one question.
+//
+// It sits here rather than in pkg/permission because the walk needs the
+// impersonated member client this package owns, and pkg/permission cannot
+// import the surface that serves through it.
+func GroupObjects(ctx context.Context, session *appv1.AgentSession) ([]*unstructured.Unstructured, error) {
+	if session == nil {
+		return nil, fmt.Errorf("no session was given, so there is no group to read")
+	}
+	return listGroupObjects(ctx, *session)
+}
+
 // listGroupObjects reads every listable namespaced object of the group's
 // namespace and lets the membership rules pick the members out of them.
 //

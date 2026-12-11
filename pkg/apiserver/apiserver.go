@@ -187,8 +187,11 @@ func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler) {
 	// The agent surface answers with its own credential: a session token rather
 	// than a person's, verified against the agent signing key. It is registered
 	// before the middlewares because the console's auth would otherwise read that
-	// token and refuse every request.
-	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(), agentmw.Audit(auditHandler), recovery.Recovery())
+	// token and refuse every request. The walk handed to AgentAuth is where a
+	// baseline's full membership is read from — the same enumeration the
+	// surface's own list answers — and it is wired here because this is the one
+	// function that sees both packages without importing one from the other.
+	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(cubeagent.GroupObjects), agentmw.Audit(auditHandler), recovery.Recovery())
 	cubeagent.AddAgentApisTo(agentGroup)
 
 	scout.AddApisTo(root)
