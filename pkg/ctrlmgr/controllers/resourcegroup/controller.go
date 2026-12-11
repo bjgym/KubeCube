@@ -104,6 +104,11 @@ type Reconciler struct {
 	// cluster, and its objects live there.
 	Members MemberLister
 
+	// Namespaces reads where the group sits: the labels of its namespace, its
+	// project and its cluster. Without it the environment stays whatever was
+	// recorded last, because a threshold is not something to guess at.
+	Namespaces LocationReader
+
 	// Recorder carries the warning a stripped membership produces.
 	Recorder record.EventRecorder
 }
@@ -162,6 +167,12 @@ func (r *Reconciler) observe(ctx context.Context, group *appv1.ResourceGroup) (c
 		Declared:           len(inventory.Declared),
 		Derived:            len(inventory.Derived),
 		UnlabelledWarnings: len(stripped),
+	}
+	// Where the group sits decides every approval threshold in the platform, so
+	// it is recorded here rather than derived again by each reader. An
+	// unanswered read keeps the last answer instead of asserting production.
+	if environment, answered := r.environmentOf(ctx, group); answered {
+		status.Environment = environment
 	}
 	status.Phase = phaseOf(inventory, len(stripped))
 	r.setMembershipCondition(group, &status, stripped)
@@ -419,9 +430,10 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, key types.NamespacedNa
 // SetupWithManager sets up the controller with the Manager.
 func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
 	r := &Reconciler{
-		Client:   mgr.GetClient(),
-		Members:  ClusterLister{Clients: clients.Interface()},
-		Recorder: mgr.GetEventRecorderFor("resourcegroup-controller"),
+		Client:     mgr.GetClient(),
+		Members:    ClusterLister{Clients: clients.Interface()},
+		Namespaces: ClusterLocationReader{Clients: clients.Interface()},
+		Recorder:   mgr.GetEventRecorderFor("resourcegroup-controller"),
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).

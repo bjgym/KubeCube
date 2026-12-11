@@ -63,6 +63,16 @@ const (
 	// abandonedMessage is what a requester reads when the session that asked is
 	// gone: a request nobody can act on is expired rather than pending forever.
 	abandonedMessage = "the session that asked no longer exists, so the request cannot be granted"
+
+	// unobservedGroupRequeue is how long a request waits for its group's
+	// environment to be observed before looking again. Nothing else enqueues a
+	// request when a group's status changes, so the wait has to be its own.
+	unobservedGroupRequeue = 10 * time.Second
+
+	// unobservedGroupMessage is what a reviewer reads while the group's
+	// environment is not recorded yet. It says the bar is not decided rather
+	// than saying it is zero.
+	unobservedGroupMessage = "资源组的环境尚未被观测到，审批人数无法确定；组控制器记录后会重新评估"
 )
 
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=permissionrequests,verbs=get;list;watch;update;patch
@@ -111,7 +121,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	group := r.groupOf(ctx, session)
-	approval := resourcegroup.ApprovalFor(groupEnvironment(group))
+	environment, observed := groupEnvironment(group)
+
+	// The bar is what a reviewer is asked for. A group whose environment has not
+	// been observed yet is not a production group: the bar derived from it would
+	// be a guess, and a dev request held at production's two reviewers is one
+	// nobody will ever approve, because dev asks for nobody and so no approval
+	// will ever come to move it. The record waits rather than deciding on a
+	// guess, and the wait is bounded because the group controller writes that
+	// field on its own resync.
+	if !observed {
+		// Pending with an explicit reason rather than an empty bar: a reviewer
+		// reading zero approvers would take it for "nobody has to approve this",
+		// which is the opposite of what an unobserved group means.
+		if err := r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
+			status.Requester = session.Spec.Owner.User
+			status.Phase = appv1.PermissionRequestPhasePending
+			status.Message = unobservedGroupMessage
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: unobservedGroupRequeue}, nil
+	}
+
+	approval := resourcegroup.ApprovalFor(environment)
 
 	now := r.now()
 
@@ -230,13 +263,18 @@ func (r *Reconciler) groupOf(ctx context.Context, session *appv1.AgentSession) *
 	return group
 }
 
-// groupEnvironment reads where a group sits. It is what raises the approval bar;
-// a group that could not be read is answered as production.
-func groupEnvironment(group *appv1.ResourceGroup) appv1.Environment {
+// groupEnvironment reads where a group sits. It is what raises the approval bar.
+//
+// Its second answer says whether the group recorded one. A group that could not
+// be read, or one whose controller has not observed it yet, is not answered as
+// production: the caller waits instead. Production's bar is the strictest one,
+// so asserting it is never unsafe - but a dev request decided at it is never
+// approved either, and an approval is the only event that moves a request.
+func groupEnvironment(group *appv1.ResourceGroup) (appv1.Environment, bool) {
 	if group == nil || group.Status.Environment == "" {
-		return appv1.EnvironmentProd
+		return "", false
 	}
-	return group.Status.Environment
+	return group.Status.Environment, true
 }
 
 // coveredBy answers the authorization already in force that covers this request,

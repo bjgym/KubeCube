@@ -35,6 +35,7 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	rg "github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 const (
@@ -345,4 +346,90 @@ func nextEvent(recorder *record.FakeRecorder) string {
 	default:
 		return ""
 	}
+}
+
+// A group's environment is where its namespace, project and cluster say it
+// sits, and it is written down: every approval threshold in the platform reads
+// this field, so a group that never recorded one would make every change and
+// every request look like production.
+func TestReconcileRecordsTheEnvironmentOfTheNamespace(t *testing.T) {
+	viewer := &fakeNamespaceViewer{
+		namespaceLabels: map[string]string{constants.EnvironmentLabel: "staging"},
+	}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	r, fakeClient, _ := newReconciler(t, lister)
+	r.Namespaces = viewer
+
+	mustReconcile(t, r)
+
+	group := readGroup(t, fakeClient)
+	if group.Status.Environment != appv1.EnvironmentStaging {
+		t.Errorf("status.environment = %q, want %q: the namespace records one",
+			group.Status.Environment, appv1.EnvironmentStaging)
+	}
+}
+
+// Nothing labels a location, so the answer is production. Recording the default
+// is what the field is for: an empty value is not "unknown", it is a threshold
+// nobody can derive, and every reader treats a missing value as the strictest
+// rule.
+func TestReconcileRecordsProductionWhenNothingIsLabelled(t *testing.T) {
+	viewer := &fakeNamespaceViewer{}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	r, fakeClient, _ := newReconciler(t, lister)
+	r.Namespaces = viewer
+
+	mustReconcile(t, r)
+
+	group := readGroup(t, fakeClient)
+	if group.Status.Environment != appv1.EnvironmentProd {
+		t.Errorf("status.environment = %q, want %q as the default",
+			group.Status.Environment, appv1.EnvironmentProd)
+	}
+}
+
+// A namespace that cannot be read does not discard the last recorded answer:
+// the field is an observation, and a failed read is not an observation of
+// "production".
+func TestReconcileKeepsTheLastEnvironmentWhenTheNamespaceCannotBeRead(t *testing.T) {
+	viewer := &fakeNamespaceViewer{err: context.DeadlineExceeded}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	r, fakeClient, _ := newReconciler(t, lister)
+	r.Namespaces = viewer
+
+	group := readGroup(t, fakeClient)
+	group.Status.Environment = appv1.EnvironmentDev
+	if err := fakeClient.Status().Update(context.Background(), group); err != nil {
+		t.Fatalf("cannot seed the recorded environment: %v", err)
+	}
+
+	mustReconcile(t, r)
+
+	if got := readGroup(t, fakeClient); got.Status.Environment != appv1.EnvironmentDev {
+		t.Errorf("status.environment = %q, want the recorded %q kept",
+			got.Status.Environment, appv1.EnvironmentDev)
+	}
+}
+
+// fakeNamespaceViewer is the platform's own cluster, handed over directly.
+type fakeNamespaceViewer struct {
+	namespaceLabels map[string]string
+	projectLabels   map[string]string
+	clusterLabels   map[string]string
+	err             error
+
+	projectName string
+	clusterName string
+}
+
+func (f *fakeNamespaceViewer) NamespaceLabels(_ context.Context, _, _ string) (map[string]string, error) {
+	return f.namespaceLabels, f.err
+}
+
+func (f *fakeNamespaceViewer) ProjectLabels(_ context.Context, _ string) (map[string]string, error) {
+	return f.projectLabels, f.err
+}
+
+func (f *fakeNamespaceViewer) ClusterLabels(_ context.Context, _ string) (map[string]string, error) {
+	return f.clusterLabels, f.err
 }

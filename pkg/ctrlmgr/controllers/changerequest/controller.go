@@ -28,6 +28,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -60,6 +61,12 @@ const (
 
 	// LandedCondition records that a person landed the change.
 	LandedCondition = "Landed"
+
+	// unobservedGroupRequeue is how long a change waits for its group's
+	// environment to be observed before looking again. The group controller
+	// writes that field on its own resync, and nothing enqueues a change when a
+	// group's status changes, so the wait has to be the change's own.
+	unobservedGroupRequeue = 10 * time.Second
 )
 
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=changerequests,verbs=get;list;watch;update;patch
@@ -82,13 +89,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// delete, so nothing has to be cleaned up before it goes.
 		return ctrl.Result{}, nil
 	}
-	return ctrl.Result{}, r.observe(ctx, change)
+	return r.observe(ctx, change)
 }
 
 // observe decides whether the record may move, and writes the answer.
-func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) error {
+func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (ctrl.Result, error) {
 	if terminal(change.Status.Phase) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 
 	status := change.Status
@@ -100,12 +107,12 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) e
 		"EvidenceBound", "the evidence names the change set it was gathered for")
 
 	if change.Status.Phase == appv1.ChangeRequestPhaseAccepted && change.Status.LandedBy != "" {
-		return r.writeStatus(ctx, client.ObjectKeyFromObject(change), r.land(&status, change))
+		return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(change), r.land(&status, change))
 	}
 
 	environment, reason, err := r.environmentOf(ctx, change)
 	if err != nil {
-		return err
+		return ctrl.Result{}, err
 	}
 	if environment == "" {
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
@@ -116,7 +123,14 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) e
 			ObservedGeneration: change.Generation,
 		})
 		meta.RemoveStatusCondition(&status.Conditions, ApprovalsSatisfiedCondition)
-		return r.writeStatus(ctx, client.ObjectKeyFromObject(change), status)
+		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(change), status); err != nil {
+			return ctrl.Result{}, err
+		}
+		// The threshold is unknowable for a moment rather than for good: the
+		// group controller records the environment on its own resync, and a
+		// change that stopped here would stay Pending forever because nothing
+		// else enqueues it.
+		return ctrl.Result{RequeueAfter: unobservedGroupRequeue}, nil
 	}
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 
@@ -147,7 +161,7 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) e
 		}
 	}
 
-	return r.writeStatus(ctx, client.ObjectKeyFromObject(change), status)
+	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(change), status)
 }
 
 // land moves an accepted change to Applied once somebody recorded landing it.

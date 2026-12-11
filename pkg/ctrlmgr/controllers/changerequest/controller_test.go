@@ -119,6 +119,17 @@ func mustReconcile(t *testing.T, r *Reconciler, name string) {
 	}
 }
 
+func mustReconcileResult(t *testing.T, r *Reconciler, name string) ctrl.Result {
+	t.Helper()
+	result, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: name},
+	})
+	if err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	return result
+}
+
 func readChange(t *testing.T, c client.Client) *appv1.ChangeRequest {
 	t.Helper()
 	change := &appv1.ChangeRequest{}
@@ -268,6 +279,62 @@ func TestChangeStaysPendingWhenItsGroupIsGone(t *testing.T) {
 	}
 	if condition := conditionOf(got, GroupUnavailableCondition); condition == nil || condition.Status != metav1.ConditionTrue {
 		t.Errorf("the group condition = %+v, want it true", condition)
+	}
+}
+
+// A group whose environment was not observed yet is not a group that has none:
+// the threshold is unknowable for a moment, and the record has to be looked at
+// again once the observation lands. A pass that writes GroupUnavailable and
+// stops would leave the change Pending forever, because nothing else enqueues
+// it: the condition is written by this controller and read by nobody.
+func TestChangeIsReconsideredWhenTheGroupIsNotObservedYet(t *testing.T) {
+	change := newChange()
+	group := newGroup("")
+	r, fakeClient := newReconciler(t, group, change)
+
+	result := mustReconcileResult(t, r, testChange)
+
+	if result.RequeueAfter <= 0 {
+		t.Errorf("a change over an unobserved group was left with no requeue: %+v", result)
+	}
+
+	got := readChange(t, fakeClient)
+	if got.Status.Phase != appv1.ChangeRequestPhasePending {
+		t.Errorf("phase = %q, want %q", got.Status.Phase, appv1.ChangeRequestPhasePending)
+	}
+	if condition := conditionOf(got, GroupUnavailableCondition); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Errorf("the group condition = %+v, want it true", condition)
+	}
+}
+
+// Once the group records where it sits, the same record moves without anybody
+// touching it: this is what the requeue above is for.
+func TestChangeIsAcceptedWhenTheGroupRecordsItsEnvironment(t *testing.T) {
+	change := newChange()
+	group := newGroup("")
+	r, fakeClient := newReconciler(t, group, change)
+
+	mustReconcile(t, r, testChange)
+
+	// the group controller writes the environment
+	stored := &appv1.ResourceGroup{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testGroupName}, stored); err != nil {
+		t.Fatalf("cannot read the group back: %v", err)
+	}
+	stored.Status.Environment = appv1.EnvironmentDev
+	if err := fakeClient.Status().Update(context.Background(), stored); err != nil {
+		t.Fatalf("cannot record the environment: %v", err)
+	}
+
+	approve(t, fakeClient, readChange(t, fakeClient), "reviewer-a")
+	mustReconcile(t, r, testChange)
+
+	got := readChange(t, fakeClient)
+	if got.Status.Phase != appv1.ChangeRequestPhaseAccepted {
+		t.Fatalf("phase = %q, want %q: %v", got.Status.Phase, appv1.ChangeRequestPhaseAccepted, got.Status.Conditions)
+	}
+	if condition := conditionOf(got, GroupUnavailableCondition); condition != nil && condition.Status == metav1.ConditionTrue {
+		t.Errorf("the group condition is still true after the environment was recorded")
 	}
 }
 

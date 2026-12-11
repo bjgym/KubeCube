@@ -367,6 +367,69 @@ func TestTerminalRequestIsLeftAlone(t *testing.T) {
 }
 
 // isReadTool reports whether a tool may appear in an authorization.
+// A group whose environment has not been observed yet is not a production
+// group. The bar recorded from it is a guess, and a dev request held at
+// production's two reviewers would never be approved by anybody: dev asks for
+// nobody, so no approval event will ever come to move it.
+func TestRequestOverAnUnobservedGroupIsReconsidered(t *testing.T) {
+	group := testGroupObject("")
+	r, _ := testReconciler(t, group, testSessionObject(time.Hour), testRequestObject("pr-1"))
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: "pr-1"},
+	})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if result.RequeueAfter <= 0 {
+		t.Errorf("a request over an unobserved group was left with no requeue: %+v", result)
+	}
+}
+
+// Once the group records dev, the request is approved with nobody having to
+// approve it: that is what the requeue above exists for.
+func TestRequestIsApprovedOnceItsGroupRecordsDev(t *testing.T) {
+	group := testGroupObject("")
+	r, fakeClient := testReconciler(t, group, testSessionObject(time.Hour), testRequestObject("pr-1"))
+
+	reconcileRequest(t, r, "pr-1")
+
+	stored := &appv1.ResourceGroup{}
+	if err := fakeClient.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: testGroup}, stored); err != nil {
+		t.Fatalf("reading the group back: %v", err)
+	}
+	stored.Status.Environment = appv1.EnvironmentDev
+	if err := fakeClient.Status().Update(context.Background(), stored); err != nil {
+		t.Fatalf("recording the environment: %v", err)
+	}
+
+	after := reconcileRequest(t, r, "pr-1")
+	if after.Status.Phase != appv1.PermissionRequestPhaseApproved {
+		t.Fatalf("phase = %q, want Approved: a dev request needs nobody", after.Status.Phase)
+	}
+	if after.Status.GrantRef.Name == "" {
+		t.Errorf("the approved request names no authorization")
+	}
+}
+
+// A group that exists but has no environment yet must not be answered as
+// production by the request path either. The number a reviewer reads on the
+// request is what the platform will ask of them, so writing production's two
+// there would tell them to find two people for a change that needs nobody.
+func TestPendingRequestOverAnUnobservedGroupClaimsNoBar(t *testing.T) {
+	group := testGroupObject("")
+	r, _ := testReconciler(t, group, testSessionObject(time.Hour), testRequestObject("pr-1"))
+
+	stored := reconcileRequest(t, r, "pr-1")
+	if stored.Status.RequiredApprovers != 0 {
+		t.Errorf("requiredApprovers = %d, want nothing claimed while the group is unobserved",
+			stored.Status.RequiredApprovers)
+	}
+	if stored.Status.Phase == appv1.PermissionRequestPhaseApproved {
+		t.Errorf("an unobserved group was read as an environment and the request approved on it")
+	}
+}
+
 func isReadTool(tool appv1.ToolName) bool {
 	switch tool {
 	case appv1.ToolGetResource, appv1.ToolGetEvents, appv1.ToolGetLogs,
