@@ -32,7 +32,7 @@ assert_eq "200" "$CODE" "the group exists"
 assert_has "rg-acceptance" "$BODY" "the group answers with its name"
 
 call POST "/api/v1/cube/resourcegroups/$KUBECUBE_NAMESPACE/rg-acceptance/members" "$ADMIN_TOKEN" \
-  "$(jq -nc --arg ns "$SPACE" '{namespace:$ns,objects:[{apiVersion:"apps/v1",kind:"Deployment",name:"web"}]}')"
+  "$(member_body apps/v1 Deployment web)"
 assert_eq "200" "$CODE" "a member can be declared"
 
 # The group's status is what the read surface consults; a member that never
@@ -45,7 +45,7 @@ for _ in $(seq 1 30); do
 done
 assert_eq "Ready" "$phase" "the group is Ready after its members are observed"
 
-call POST "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE" "$ADMIN_TOKEN" \
+call POST "$(session_create_path "$KUBECUBE_NAMESPACE" rg-acceptance)" "$ADMIN_TOKEN" \
   "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg g "rg-acceptance" --arg user "$OWNER_USER" \
     '{metadata:{name:"sess-readonly-acceptance",namespace:$ns},spec:{groupRef:{name:$g},owner:{user:$user},mode:"readonly",tools:["list_group_resources","get_resource","get_events","get_logs","render_member","validate_change","list_chart_versions"]}}')"
 assert_eq "202" "$CODE" "creating a session answers 202"
@@ -62,7 +62,8 @@ assert_eq "Ready" "$phase" "the readonly session becomes Ready without a sandbox
 call POST "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-readonly-acceptance/token" "$ADMIN_TOKEN" '{}'
 assert_eq "200" "$CODE" "a Ready session issues a token"
 SESSION_TOKEN=$(jget '.token' "$BODY")
-assert_has "mcp_" "$SESSION_TOKEN" "the token is an MCP token"
+assert_eq "3" "$(printf '%s' "$SESSION_TOKEN" | awk -F. '{print NF}')" \
+  "the token is a signed JWT (three dot-separated parts)"
 
 call GET "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-readonly-acceptance" "$ADMIN_TOKEN"
 assert_has "tokenJTI" "$BODY" "the session records the token's jti"
@@ -99,3 +100,11 @@ esac
 
 save_state m1_session "sess-readonly-acceptance"
 save_state m1_token "$SESSION_TOKEN"
+
+# The audit stage searches by the session's UID, so it has to survive this
+# stage. Reading it from the object keeps the id the platform actually assigned
+# rather than one reconstructed from the name.
+call GET "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-readonly-acceptance" "$ADMIN_TOKEN"
+SESSION_UID=$(jget '.metadata.uid' "$BODY")
+[ -n "$SESSION_UID" ] || fail "the session was read back without a UID"
+save_state m1_session_uid "$SESSION_UID"

@@ -22,7 +22,7 @@ say "M2: sandbox write path"
 login_token "$LOGIN_USER" "$LOGIN_PASS"
 ADMIN_TOKEN="$LOGIN_TOKEN"
 
-call POST "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE" "$ADMIN_TOKEN" \
+call POST "$(session_create_path "$KUBECUBE_NAMESPACE" rg-acceptance)" "$ADMIN_TOKEN" \
   "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg user "$OWNER_USER" \
     '{metadata:{name:"sess-sandbox-acceptance",namespace:$ns},spec:{groupRef:{name:"rg-acceptance"},owner:{user:$user},mode:"sandbox",tools:["list_group_resources","get_resource","render_member","validate_change","list_chart_versions","sandbox_apply","sandbox_rollback","run_smoke_test","destroy_sandbox","propose_change"],sandbox:{ttl:"1h"}}}')"
 assert_eq "202" "$CODE" "creating a sandbox session answers 202"
@@ -53,27 +53,33 @@ call POST "/api/v1/cube/agentsessions/$KUBECUBE_NAMESPACE/sess-sandbox-acceptanc
 assert_eq "200" "$CODE" "a Ready sandbox session issues a token"
 SANDBOX_TOKEN=$(jget '.token' "$BODY")
 
-manifests='[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"checkpoint"},"data":{"note":"acceptance"}}]'
+# `manifests` is a list of YAML documents, not of parsed objects: the platform
+# reads each one through its own decoder, and a JSON object in a string field is
+# refused before anything reaches the cluster.
+manifest=$(printf '%s\n' apiVersion: v1 kind: ConfigMap metadata: '  name: checkpoint' data: '  note: acceptance')
 
+# The apply answers the recorded change set, not a request receipt: the write has
+# already happened by the time it answers, so there is nothing to poll.
 call POST "/api/v1/cube/agent/sandbox/changesets" "$SANDBOX_TOKEN" \
-  "$(jq -nc --argjson m "$manifests" '{manifests:$m,idempotencyKey:"acceptance-apply-1"}')"
-assert_eq "202" "$CODE" "applying a manifest is accepted"
-CHANGESET=$(jget '.requestId' "$BODY")
-for _ in $(seq 1 30); do
-  call GET "/api/v1/cube/agent/requests/$CHANGESET" "$SANDBOX_TOKEN"
-  [ "$(jget '.phase' "$BODY")" = "Applied" ] && break
-  sleep 1
-done
+  "$(jq -nc --arg m "$manifest" '{manifests:[$m],idempotencyKey:"acceptance-apply-1"}')"
+assert_eq "200" "$CODE" "applying a manifest answers the recorded change set"
 assert_eq "Applied" "$(jget '.phase' "$BODY")" "the change set reaches Applied"
+CHANGESET=$(jget '.name' "$BODY")
 kubectl --kubeconfig "$MEMBER_KUBECONFIG" -n "$SANDBOX_NS" get configmap checkpoint >/dev/null 2>&1 &&
   pass "the object exists in the sandbox" || fail "the object is missing from the sandbox"
 
 # A manifest that cannot be applied leaves a Failed record rather than silence.
+broken=$(printf '%s\n' apiVersion: v1 kind: ConfigMap metadata: '  name: broken' '  namespace: another-namespace')
 call POST "/api/v1/cube/agent/sandbox/changesets" "$SANDBOX_TOKEN" \
-  '{"manifests":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"broken","namespace":"another-namespace"},"data":{}}],"idempotencyKey":"acceptance-apply-2"}'
+  "$(jq -nc --arg m "$broken" '{manifests:[$m],idempotencyKey:"acceptance-apply-2"}')"
 case "$CODE" in
-202 | 400)
-  pass "a manifest for another namespace is refused or recorded as failed ($CODE)"
+400 | 403)
+  pass "a manifest for another namespace is refused ($CODE)"
+  ;;
+500)
+  # A failure that reached the cluster leaves a Failed record; the answer is the
+  # 500 that carries the per-object result, not a success.
+  assert_eq "Failed" "$(jget '.phase' "$BODY")" "a failed apply is recorded as Failed"
   ;;
 *) fail "a manifest for another namespace answered $CODE" ;;
 esac

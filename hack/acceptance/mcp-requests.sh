@@ -27,7 +27,7 @@ SESSION_TOKEN=$(load_state m1_token)
 SESSION=$(load_state m1_session)
 
 payload=$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg s "$SESSION" \
-  '{metadata:{name:"pr-idem",namespace:$ns},spec:{sessionRef:{name:$s,uid:""},namespaces:["shop-staging"],target:{kinds:["v1/ConfigMap"]},tools:["get_resource"],reason:"idempotency check",ttl:"1h",idempotencyKey:"idem-1",argsDigest:"sha256:idem-1"}}')
+  '{namespaces:["shop-staging"],target:{kinds:["v1/ConfigMap"]},tools:["get_resource"],reason:"idempotency check",ttl:"1h",idempotencyKey:"idem-1"}')
 
 call POST "/api/v1/cube/agent/permission-requests" "$SESSION_TOKEN" "$payload"
 assert_eq "202" "$CODE" "a request is created"
@@ -78,7 +78,7 @@ wait || true
 assert_eq "429" "$CODE" "a second concurrent wait from one session is refused"
 
 call POST "/api/v1/cube/agent/requests/$FIRST_ID/cancel" "$SESSION_TOKEN" '{}'
-assert_eq "202" "$CODE" "a pending request can be withdrawn"
+assert_eq "200" "$CODE" "a pending request can be withdrawn"
 assert_eq "Cancelled" "$(jget '.phase' "$BODY")" "the withdrawal is recorded"
 
 call GET "/api/v1/cube/agent/requests" "$SESSION_TOKEN"

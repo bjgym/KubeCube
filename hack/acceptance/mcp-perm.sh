@@ -26,15 +26,14 @@ SESSION_TOKEN=$(load_state m1_token)
 }
 SESSION=$(load_state m1_session)
 
-request_scope() { # name
+request_scope() { # name idempotency-key
   call POST "/api/v1/cube/agent/permission-requests" "$SESSION_TOKEN" \
-    "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg s "$SESSION" \
-      --arg key "$1" --arg space "$SPACE" \
-      '{metadata:{name:"pr-'"$1"'",namespace:$ns},spec:{sessionRef:{name:$s,uid:""},namespaces:[$space],target:{kinds:["apps/v1/Deployment"]},tools:["get_resource","get_logs"],reason:"read the other deployment",ttl:"1h",idempotencyKey:$key,argsDigest:"sha256:'"$1"'"}}')"
+    "$(jq -nc --arg key "$2" --arg space "$SPACE" \
+      '{namespaces:[$space],target:{kinds:["apps/v1/Deployment"]},tools:["get_resource","get_logs"],reason:"read the other deployment",ttl:"1h",idempotencyKey:$key}')"
 }
 
-PR_PAYLOAD=$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg s "$SESSION" \
-  '{metadata:{name:"pr-acceptance",namespace:$ns},spec:{sessionRef:{name:$s,uid:""},namespaces:["shop-staging"],target:{kinds:["apps/v1/Deployment"]},tools:["get_resource","get_logs"],reason:"read the other deployment",ttl:"1h",idempotencyKey:"acceptance-1",argsDigest:"sha256:acceptance-1"}}')
+PR_PAYLOAD=$(jq -nc \
+  '{namespaces:["shop-staging"],target:{kinds:["apps/v1/Deployment"]},tools:["get_resource","get_logs"],reason:"read the other deployment",ttl:"1h",idempotencyKey:"acceptance-1"}')
 save_state pr_payload "$PR_PAYLOAD"
 call POST "/api/v1/cube/agent/permission-requests" "$SESSION_TOKEN" "$PR_PAYLOAD"
 assert_eq "202" "$CODE" "asking for scope answers 202 with a receipt"
@@ -88,8 +87,8 @@ assert_has "$GRANT" "$BODY" "the new authorization is in the list"
 
 # A write tool may not be requested: approval widens what a session reads.
 call POST "/api/v1/cube/agent/permission-requests" "$SESSION_TOKEN" \
-  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg s "$SESSION" --arg space "$SPACE" \
-    '{metadata:{name:"pr-write-tool",namespace:$ns},spec:{sessionRef:{name:$s,uid:""},namespaces:[$space],target:{},tools:["sandbox_apply"],reason:"apply",ttl:"1h",idempotencyKey:"write-tool",argsDigest:"sha256:write"}}')"
+  "$(jq -nc --arg space "$SPACE" \
+    '{namespaces:[$space],target:{},tools:["sandbox_apply"],reason:"apply",ttl:"1h",idempotencyKey:"write-tool"}')"
 assert_eq "400" "$CODE" "asking for a write tool is refused"
 
 save_state m1.5_grant "$GRANT"
