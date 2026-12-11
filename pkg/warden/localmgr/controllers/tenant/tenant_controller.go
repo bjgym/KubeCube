@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	v1 "github.com/kubecube-io/kubecube/pkg/apis/quota/v1"
@@ -194,5 +196,29 @@ func SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&tenantv1.Tenant{}).
+		// Deleting the namespace is the event this controller has to act on, and
+		// nothing else reports it: a namespace that disappears does not touch its
+		// Tenant, so without this watch the loss would be recorded only the next
+		// time somebody happened to edit the tenant — which may be never.
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.namespaceToTenant)).
 		Complete(r)
+}
+
+// namespaceToTenant maps a tenant's own namespace back to the tenant that owns
+// it, so a namespace event reaches the reconcile that cares about it.
+//
+// Only the namespace a tenant's tree is rooted at is mapped. Every other
+// namespace — a space, a project's own namespace, a system namespace, a sandbox
+// — belongs to something else, and enqueueing a tenant for it would make one
+// deletion reconcile every tenant in the cluster.
+func (r *TenantReconciler) namespaceToTenant(_ context.Context, obj client.Object) []reconcile.Request {
+	ns, ok := obj.(*corev1.Namespace)
+	if !ok {
+		return nil
+	}
+	tenant, ok := strings.CutPrefix(ns.GetName(), constants.TenantNsPrefix)
+	if !ok || tenant == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: tenant}}}
 }

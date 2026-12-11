@@ -21,6 +21,7 @@ import (
 	"fmt"
 	v1 "k8s.io/api/core/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -211,5 +213,29 @@ func SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&tenantv1.Project{}).
+		// Deleting the namespace is the event this controller has to act on, and
+		// nothing else reports it: a namespace that disappears does not touch its
+		// Project, so without this watch the loss would be recorded only the next
+		// time somebody happened to edit the project — which may be never.
+		Watches(&v1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.namespaceToProject)).
 		Complete(r)
+}
+
+// namespaceToProject maps a project's own namespace back to the project whose
+// tree is rooted at it, so a namespace event reaches the reconcile that cares.
+//
+// A space's namespace is deliberately not mapped: a space has no CR of its own,
+// so a space losing its namespace is not this controller's business, and
+// enqueueing the project for it would make every space deletion reconcile its
+// whole project.
+func (r *ProjectReconciler) namespaceToProject(_ context.Context, obj client.Object) []reconcile.Request {
+	ns, ok := obj.(*v1.Namespace)
+	if !ok {
+		return nil
+	}
+	project, ok := strings.CutPrefix(ns.GetName(), constants.ProjectNsPrefix)
+	if !ok || project == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: project}}}
 }

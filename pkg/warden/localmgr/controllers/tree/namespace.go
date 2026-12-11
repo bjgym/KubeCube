@@ -151,6 +151,19 @@ func rememberNamespaceBuilt(ctx context.Context, c client.Client, obj client.Obj
 	return patchAnnotation(ctx, c, obj, NamespaceCreatedAnnotation, &value)
 }
 
+// clearStaleDeleted drops only the deleted marker, leaving the build record.
+//
+// This is the pass that finds the namespace present again after a decision was
+// recorded against it — the answer to that decision has already been carried out,
+// so the marker describes a state that no longer holds. The build record stays:
+// it is what lets a later loss be recognised, and it is true.
+func clearStaleDeleted(ctx context.Context, c client.Client, obj client.Object) error {
+	if obj.GetAnnotations()[NamespaceDeletedAnnotation] == "" {
+		return nil
+	}
+	return patchAnnotation(ctx, c, obj, NamespaceDeletedAnnotation, nil)
+}
+
 // ClearDeleted removes both records, which is how a person answers "rebuild it".
 //
 // Both, not just the deleted one: StateOf treats either marker as a wait, so
@@ -197,6 +210,19 @@ func Reconcile(ctx context.Context, c client.Client, obj client.Object, namespac
 	existing := &corev1.Namespace{}
 	err := c.Get(ctx, types.NamespacedName{Name: namespace}, existing)
 	if err == nil {
+		// The namespace is there, so nothing is missing and nobody is waiting —
+		// whatever the annotations say. A deleted marker left on an object whose
+		// namespace exists is a stale one: the console reads it as "this needs a
+		// decision" and warns about a namespace that is in fact fine.
+		//
+		// Stale rather than exotic: two reconciles of the same object can overlap —
+		// one answering "rebuild it" creates the namespace while another, holding a
+		// copy it read a moment earlier, still sees it missing and records the loss.
+		// Observed on a live cluster, created and deleted written in the same second
+		// for a namespace that existed.
+		if err := clearStaleDeleted(ctx, c, obj); err != nil {
+			return NamespacePresent, err
+		}
 		if obj.GetAnnotations()[NamespaceCreatedAnnotation] == "" {
 			return NamespacePresent, rememberNamespaceBuilt(ctx, c, obj)
 		}
