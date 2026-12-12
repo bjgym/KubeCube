@@ -1025,7 +1025,13 @@ func (h *handler) onboardNamespace(c *gin.Context) {
 		return
 	}
 	if !userv1.IsPlatformAdmin(user) {
-		response.FailReturn(c, errcode.ForbiddenErr)
+		// The refusal names the rule rather than saying "Forbidden.": the console
+		// shows the server's sentence, and somebody who reached this dialog has
+		// to be told both which permission is missing and what they can do
+		// instead. Creating a space stays available to them; adopting one does
+		// not, because it hands existing data to a project's members.
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden,
+			"onboarding an existing namespace needs platform administrator rights, because it hands the namespace and everything already in it to the project's members. Ask a platform administrator, or create a new space instead"))
 		return
 	}
 
@@ -1217,7 +1223,11 @@ func (h *handler) offboardNamespace(c *gin.Context) {
 		return
 	}
 	if !userv1.IsPlatformAdmin(user) {
-		response.FailReturn(c, errcode.ForbiddenErr)
+		// The same sentence-shaped refusal as onboarding, inverted: a release
+		// takes the project's reach away from data that stays where it is, so it
+		// is a platform administrator's decision for the same reason.
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden,
+			"releasing a space from its project needs platform administrator rights, because it changes who may reach the namespace and what it holds. Ask a platform administrator"))
 		return
 	}
 

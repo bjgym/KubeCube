@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -221,6 +222,47 @@ func TestOnboardRefusesAQuotaInAnotherNamespace(t *testing.T) {
 	recorder := postOnboard(t, router, onboardBody(t, onboardSpace, quota))
 	if recorder.Code == http.StatusOK {
 		t.Fatalf("a quota outside the adopted namespace was accepted")
+	}
+}
+
+// Onboarding is a platform administrator's decision, and the refusal says so in
+// words rather than answering a bare "Forbidden.".
+//
+// The console shows the server's sentence in the dialog the operator is standing
+// in, so a refusal that names neither the missing permission nor the alternative
+// leaves them to guess. Creating a space stays available to the same caller,
+// which is what the message points at.
+func TestOnboardRequiresAPlatformAdministrator(t *testing.T) {
+	member := &userv1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: onboardUser},
+		Status:     userv1.UserStatus{PlatformAdmin: false, BelongTenants: []string{onboardTenant}},
+	}
+	startOnboardPlatform(t, append(
+		[]client.Object{member, platformObjects()[1], platformObjects()[2]},
+		unmanagedNamespace(onboardSpace),
+	)...)
+	router := onboardRouter(t)
+
+	recorder := postOnboard(t, router, onboardBody(t, onboardSpace, nil))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("onboarding by a tenant member answered %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+
+	body := recorder.Body.String()
+	for _, want := range []string{"platform administrator", "create a new space"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("the refusal does not mention %q, so it does not say which permission is missing or what to do instead: %s", want, body)
+		}
+	}
+
+	// The namespace is untouched: a refused adoption must not leave the labels
+	// half-written behind it.
+	ns := &corev1.Namespace{}
+	if err := memberClient().Get(context.Background(), types.NamespacedName{Name: onboardSpace}, ns); err != nil {
+		t.Fatalf("reading back the namespace: %v", err)
+	}
+	if _, _, owned := ownership.Of(ns); owned {
+		t.Fatalf("a refused adoption labelled the namespace as owned")
 	}
 }
 
