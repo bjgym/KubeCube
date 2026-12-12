@@ -42,6 +42,10 @@ KubeCube is an open source enterprise-level container platform that provides ent
 - **No vendor lock-in**
   - Any standard Kubernetes cluster can be imported to better support multi-cloud and hybrid-cloud
 
+- **AI session surface**
+
+  - An MCP endpoint in front of a read-and-propose surface: a session asks for scope it does not hold, a person approves, and the approval becomes an authorization. See [the agent surface](./docs/mcp.md) for what a session can do, how a decision is made, and which parts of the surface are deliberately absent.
+
 - **Others**
 
   - [Operation Audit](https://www.kubecube.io/docs/user-guide/administration/audit/)
@@ -92,9 +96,11 @@ Two of these components are not installed by default: network management and the
 
 3、[Quick Experience](https://www.kubecube.io/docs/quick-start/quick-experience/)
 
+The chart and the installer are documented in their own repositories: [kubecube-chart](https://github.com/kubecube-io/kubecube-chart) for the values that decide what an install contains, and [kubecube-installer](https://github.com/kubecube-io/kubecube-installer) for the all-in-one and offline paths.
+
 ## For Developers
 
-[Contribution](https://www.kubecube.io/docs/developer-guide/contributing/)
+[Contribution](https://www.kubecube.io/docs/developer-guide/contributing/) · [CONTRIBUTING.md](./CONTRIBUTING.md)
 
 ## Feedback & Contact
 

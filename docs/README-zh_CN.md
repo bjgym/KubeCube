@@ -1,5 +1,5 @@
 # KubeCube
-[![License](http://img.shields.io/badge/license-apache%20v2-blue.svg)](https://https://github.com/kubecube-io/kubecube/blob/main/LICENSE)
+[![License](http://img.shields.io/badge/license-apache%20v2-blue.svg)](https://github.com/kubecube-io/kubecube/blob/main/LICENSE)
 
 ![logo](./logo.png)
 
@@ -32,6 +32,8 @@ KubeCube 是一个开源的企业级容器平台，为企业提供 Kubernetes �
   - 兼容 Kubernetes 原生 API：无缝兼容现有 Kubernetes 工具链，如 kubectl
 - **无供应商锁定**
   - 可导入任意标准 Kubernetes 集群，更好的支持多云/混合云
+- **智能体会话面**
+  - MCP 端点背后是一套"只读 + 提案"的接口：会话申请自己没有的权限，由人审批，审批结果落成授权。会话能做什么、判定如何做出、哪些部分是有意不做的，见[智能体面说明](./mcp.md)。
 - **其他功能**
   - [操作审计](https://www.kubecube.io/docs/user-guide/administration/audit/)
   - 丰富的可观测性功能
@@ -79,9 +81,11 @@ KubeCube 是一个开源的企业级容器平台，为企业提供 Kubernetes �
 
 3、[快速体验](https://www.kubecube.io/docs/quick-start/quick-experience/)
 
+Helm chart 与安装器在各自仓库维护：[kubecube-chart](https://github.com/kubecube-io/kubecube-chart) 说明决定一次安装包含哪些组件的 values，[kubecube-installer](https://github.com/kubecube-io/kubecube-installer) 说明一键安装与离线安装。
+
 ## 参与开发
 
-[贡献](https://www.kubecube.io/docs/developer-guide/contributing/)
+[贡献](https://www.kubecube.io/docs/developer-guide/contributing/) · [CONTRIBUTING.md](../CONTRIBUTING.md)
 
 ## 讨论与反馈
 
