@@ -56,20 +56,18 @@ KubeCube 是一个开源的企业级容器平台，为企业提供 Kubernetes �
 
 ## 产品架构
 
-KubeCube 产品由 KubeCube Service、Warden、CloudShell 和 AuditLog Server 等组件组成，除了 Warden 部署在各个 Kubernetes 集群充当认证代理，其余组件均部署在管理集群。
+主集群运行 `cube` 控制面。主集群和每个成员集群都部署 Warden，向控制面上报心跳。控制台通过 cube 访问目标集群的 Kubernetes API。外部智能体通过 MCP 接入，cube 按会话、工具和目标资源检查权限。
 
-下图描述的 KubeCube 整体产品架构，包括与用户的交互，与 Kubernetes API Server 交互，Prometheus 监控和自研日志采集组件。
+[![KubeCube 平台总览，展示控制面、各集群 Warden 与智能体及网络服务的调用关系](./architecture.png)](./architecture.png)
 
-![architecture](./architecture.png)
+从下表打开专题图。绿色箭头表示成功或已受理，红色箭头表示失败或需要处理。琥珀色虚线框标出规划中的能力。
 
-总览图只画平台自身的组件与它们之间的关系。图中的能力由另外四张专题图展开，每张都从总览里对应的节点进入：
-
-| 专题 | 这张图回答的问题 |
-|---|---|
-| [多版本集群治理](./cluster-governance.png) | 一个跨版本的请求怎么被解析、转发和回报；纳管、心跳、版本窗口和转换缓存各自在链路的哪一环 |
-| [智能体申请中心](./agent-governance.png) | AI 客户端的会话怎么建立、工具调用在什么条件下被拒绝、拒绝怎么变成一张可审批的申请 |
-| [AI 环境运行](./agent-runtime.png) | 一份应用蓝图怎么变成可交付的环境：中间件、构建、部署、模型代理，以及失败时回滚到哪一步 |
-| [网络管理](./network-management.png) | 业务人员只读排障与运维人员写入复核各自看到什么；覆盖不全时为什么只给影响预览而不允许写入 |
+| 专题图 | 总览中的组件 | 关键流程 |
+|---|---|---|
+| [多版本集群治理](./cluster-governance.png) | Warden、cube 集群代理 | 跟踪心跳如何更新集群状态，以及跨版本请求如何返回资源、版本错误或权限拒绝。 |
+| [智能体申请中心与 MCP 门禁](./agent-governance.png) | kubecube-mcp、cube、申请中心 | 客户端收到权限提示后可显式申请授权，查询审批回执并在获批后重试。变更提案还需经过沙箱验证和人工评审。 |
+| [AI 环境运行与工具接入](./agent-runtime.png) | agentenv、LLM Proxy、环境 MCP Gateway | 控制台或 CI 按运行 ID 查询构建和部署状态。模型响应和工具结果分别返回原调用方。 |
+| [网络管理](./network-management.png) | 网络插件、netmgmt、cube 集群代理 | 业务人员只读排查连通性，运维人员预览策略影响并确认提交。服务端复核后写入，发生冲突时返回重新预览提示。 |
 
 网络管理和 AI 环境运行这两个组件默认不安装，分别由 `global.componentsEnable.netmgmt` 与 `global.componentsEnable.agentenv` 打开。
 

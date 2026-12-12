@@ -69,20 +69,18 @@ KubeCube is an open source enterprise-level container platform that provides ent
 
 ## Architecture
 
-The KubeCube is composed of components such as KubeCube Service, Warden, CloudShell, and AuditLog Server. Except for Warden, which is deployed in each Kubernetes cluster as an authentication agent, the rest of the components are deployed in the management cluster.
+The management cluster runs the cube control plane. Warden runs in the management cluster and every member cluster and reports heartbeats to cube. The console uses cube to reach the target Kubernetes API. External agents connect through MCP, and cube checks each call against the session, tool permissions and target resource.
 
-The architecture of KubeCube described in the figure below includes interaction with users, interaction with Kubernetes API Server, Prometheus monitoring and self-developed log collection components.
+[![KubeCube control plane, Warden instances, agent services and network management](./docs/architecture.png)](./docs/architecture.png)
 
-![architecture](./docs/architecture.png)
+Open a detailed diagram from the table below. The labels are in Chinese. Green arrows indicate success or acceptance, red arrows indicate errors or required action, and dashed amber boxes mark planned capabilities.
 
-The overview draws only the platform's own components and the relations between them. The capabilities it names are opened up by four topic figures, each entered from the matching node in the overview:
-
-| Topic | The question it answers |
-|---|---|
-| [Multi-version cluster governance](./docs/cluster-governance.png) | How one cross-version request is resolved, forwarded and reported back; where onboarding, heartbeats, the version window and the converter cache sit on that path |
-| [Agent application centre](./docs/agent-governance.png) | How an AI client's session is established, when a tool call is refused, and how a refusal becomes a request someone can approve |
-| [AI environment runtime](./docs/agent-runtime.png) | How an application blueprint becomes a deliverable environment — middleware, build, deploy, model proxy — and how far a failure rolls back |
-| [Network management](./docs/network-management.png) | What a business user troubleshooting read-only sees versus what an operator reviewing a write sees, and why incomplete coverage yields an impact preview instead of a permitted write |
+| Diagram | Components in the overview | Request and response flow |
+|---|---|---|
+| [Multi-version cluster governance](./docs/cluster-governance.png) | Warden, cube cluster proxy | Follow heartbeat updates to cluster status and trace a resource request through version selection to a result, an unsupported version error or an access denial. |
+| [Agent approvals and MCP access](./docs/agent-governance.png) | kubecube-mcp, cube, approval centre | When prompted, the client can request access, check the decision and retry after approval. Change proposals also require sandbox validation and human review. |
+| [AI environments and tool access](./docs/agent-runtime.png) | agentenv, LLM Proxy, environment MCP Gateway | The console or CI checks build and deployment status by run ID. Model responses and tool results return to the original caller. |
+| [Network management](./docs/network-management.png) | Network plugin, netmgmt, cube cluster proxy | Application teams diagnose connectivity with read-only access. Operators preview and confirm policy changes. The service rechecks each write and requests a new preview on conflict. |
 
 Two of these components are not installed by default: network management and the AI environment runtime are gated by `global.componentsEnable.netmgmt` and `global.componentsEnable.agentenv`.
 
