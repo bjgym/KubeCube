@@ -75,6 +75,17 @@ The architecture of KubeCube described in the figure below includes interaction 
 
 ![architecture](./docs/architecture.png)
 
+The overview draws only the platform's own components and the relations between them. The capabilities it names are opened up by four topic figures, each entered from the matching node in the overview:
+
+| Topic | The question it answers |
+|---|---|
+| [Multi-version cluster governance](./docs/cluster-governance.png) | How one cross-version request is resolved, forwarded and reported back; where onboarding, heartbeats, the version window and the converter cache sit on that path |
+| [Agent application centre](./docs/agent-governance.png) | How an AI client's session is established, when a tool call is refused, and how a refusal becomes a request someone can approve |
+| [AI environment runtime](./docs/agent-runtime.png) | How an application blueprint becomes a deliverable environment — middleware, build, deploy, model proxy — and how far a failure rolls back |
+| [Network management](./docs/network-management.png) | What a business user troubleshooting read-only sees versus what an operator reviewing a write sees, and why incomplete coverage yields an impact preview instead of a permitted write |
+
+Two of these components are not installed by default: network management and the AI environment runtime are gated by `global.componentsEnable.netmgmt` and `global.componentsEnable.agentenv`.
+
 ## Quick Start
 
 1、[Environment Requirements](https://www.kubecube.io/docs/installation-guide/requirement/)

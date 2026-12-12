@@ -62,6 +62,17 @@ KubeCube 产品由 KubeCube Service、Warden、CloudShell 和 AuditLog Server �
 
 ![architecture](./architecture.png)
 
+总览图只画平台自身的组件与它们之间的关系。图中的能力由另外四张专题图展开，每张都从总览里对应的节点进入：
+
+| 专题 | 这张图回答的问题 |
+|---|---|
+| [多版本集群治理](./cluster-governance.png) | 一个跨版本的请求怎么被解析、转发和回报；纳管、心跳、版本窗口和转换缓存各自在链路的哪一环 |
+| [智能体申请中心](./agent-governance.png) | AI 客户端的会话怎么建立、工具调用在什么条件下被拒绝、拒绝怎么变成一张可审批的申请 |
+| [AI 环境运行](./agent-runtime.png) | 一份应用蓝图怎么变成可交付的环境：中间件、构建、部署、模型代理，以及失败时回滚到哪一步 |
+| [网络管理](./network-management.png) | 业务人员只读排障与运维人员写入复核各自看到什么；覆盖不全时为什么只给影响预览而不允许写入 |
+
+网络管理和 AI 环境运行这两个组件默认不安装，分别由 `global.componentsEnable.netmgmt` 与 `global.componentsEnable.agentenv` 打开。
+
 ## 快速入门
 
 1、[部署环境要求](https://www.kubecube.io/docs/installation-guide/requirement/)
