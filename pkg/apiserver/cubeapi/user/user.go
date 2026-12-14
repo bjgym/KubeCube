@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
 	proxy "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/handle"
 	"github.com/kubecube-io/kubecube/pkg/authentication/authenticators/jwt"
@@ -586,6 +587,12 @@ func GetKubeConfig(c *gin.Context) {
 			Config:  cluster.Config,
 			User:    user,
 			Token:   token,
+		}
+		// A namespace-grain member's context pins to its managed namespace:
+		// the kubeconfig a shell downloads must not reach past the grain's
+		// grant, and kubectl defaults its namespace from the context.
+		if raw := cluster.RawCluster; raw != nil && raw.Spec.AccessScope == clusterv1.NamespaceScope {
+			cm.Namespace = raw.Spec.ManagedNamespace
 		}
 		// set auth proxy server address
 		// todo: make port settable

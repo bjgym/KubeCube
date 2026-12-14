@@ -123,13 +123,27 @@ type onboardCapabilities struct {
 	// DefaultMode is the path a cluster onboarded from the console takes when
 	// nobody says otherwise. It follows the platform's switch.
 	DefaultMode string `json:"defaultMode"`
+
+	// NamespaceGrainAvailable is whether this pivot accepts namespace-grain
+	// members. It is always true: the grain's preflight verifies each
+	// credential at admission, and the only platform state that would refuse
+	// one (register mode) is already reported through DefaultMode.
+	NamespaceGrainAvailable bool `json:"namespaceGrainAvailable"`
 }
 
 func capabilitiesOf() onboardCapabilities {
 	if pushOnboardAvailable() {
-		return onboardCapabilities{PushAvailable: true, DefaultMode: string(onboardModePush)}
+		return onboardCapabilities{
+			PushAvailable:           true,
+			DefaultMode:             string(onboardModePush),
+			NamespaceGrainAvailable: true,
+		}
 	}
-	return onboardCapabilities{PushAvailable: false, DefaultMode: string(onboardModeRegister)}
+	return onboardCapabilities{
+		PushAvailable:           false,
+		DefaultMode:             string(onboardModeRegister),
+		NamespaceGrainAvailable: true,
+	}
 }
 
 // transportMeta holds the connection facts a reader of the list needs and which
@@ -145,6 +159,16 @@ type transportMeta struct {
 	PushOnboardReady  bool            `json:"pushOnboardAvailable"`
 	CapabilityProfile *capabilityMeta `json:"capabilityProfile,omitempty"`
 	CapabilityNotes   []string        `json:"capabilityNotes,omitempty"`
+
+	// AccessScope and ManagedNamespace tell the console the membership grain:
+	// which cluster tabs exist at all, and which single namespace a
+	// namespace-grain member may operate on. Empty AccessScope is the
+	// cluster-grain default every console predating the field understands.
+	AccessScope      string `json:"accessScope,omitempty"`
+	ManagedNamespace string `json:"managedNamespace,omitempty"`
+	// VerifiedLevel is the namespace-grain capability ladder's lit layer;
+	// empty for cluster-grain members.
+	VerifiedLevel string `json:"verifiedLevel,omitempty"`
 }
 
 // capabilityMeta is the slice of the profile the console reads: the version
@@ -172,6 +196,9 @@ func metaOf(cluster clusterv1.Cluster) transportMeta {
 		StatusReason:     cluster.Status.Reason,
 		PushOnboardReady: pushOnboardAvailable(),
 		CapabilityNotes:  cluster.Status.CapabilityNotes,
+		AccessScope:      string(cluster.Spec.AccessScope),
+		ManagedNamespace: cluster.Spec.ManagedNamespace,
+		VerifiedLevel:    string(cluster.Status.VerifiedLevel),
 	}
 	if p := cluster.Status.CapabilityProfile; p != nil {
 		cp := &capabilityMeta{CollectedAt: "", Source: p.Source}

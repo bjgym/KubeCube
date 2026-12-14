@@ -18,6 +18,7 @@ package resourcemanage
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -73,6 +74,14 @@ func (e *ExtendHandler) ExtendHandle(c *gin.Context) {
 	resourceName := c.Param("resourceName")
 	condition := parseQueryParams(c)
 	httpMethod := c.Request.Method
+
+	// The namespace-grain guard: the extend URL always names a namespace, so
+	// the check is the managed-namespace match. The resourceType segment is
+	// folded in so a cluster-scoped read smuggled as a type still refuses.
+	if err := namespaceGrainGuard(cluster, strings.Join([]string{namespace, resourceType, resourceName}, "/")); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
+		return
+	}
 
 	// k8s client
 	client := clients.Interface().Kubernetes(cluster)

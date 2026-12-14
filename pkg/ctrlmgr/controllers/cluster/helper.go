@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -124,6 +125,25 @@ func (r *ClusterReconciler) deleteExternalResources(cluster clusterv1.Cluster, c
 	}
 
 	if !env.RetainMemberClusterResource() {
+		// A namespace-grain member installed its objects inside the user's
+		// namespace; deleting that namespace would destroy the user's
+		// workloads. Its cleanup removes exactly what the grain installed.
+		if cluster.Spec.AccessScope == clusterv1.NamespaceScope && cluster.Spec.ManagedNamespace != "" {
+			memberClient, memberErr := kubernetes.NewForConfig(internalCluster.Config)
+			if memberErr != nil {
+				clog.Warn("build client to clean namespace-grain member %v: %v", cluster.Name, memberErr)
+			} else {
+				if err := deleteNamespaceGrainResources(ctx, memberClient, cluster.Spec.ManagedNamespace); err != nil {
+					clog.Warn("clean namespace-grain member %v: %v", cluster.Name, err)
+				}
+			}
+			err := multicluster.Interface().Del(cluster.Name)
+			if err != nil {
+				clog.Warn("cluster %v not found in internal clusters, skip", err)
+			}
+			clog.Debug("delete namespace-grain resources of cluster %v success", cluster.Name)
+			return nil
+		}
 		mClient := internalCluster.Client
 		// delete kubecube-system of cluster
 		ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: env.CubeNamespace()}}

@@ -135,6 +135,15 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (r *ClusterReconciler) syncCluster(ctx context.Context, cluster clusterv1.Cluster) (ctrl.Result, error) {
+	// The grain decides the path before any state is written. A
+	// namespace-grain member owns one namespace of a cluster the platform does
+	// not manage; running the cluster-grain takeover against it would loop on
+	// Forbidden forever (that is the sit-98 failure this fork exists to
+	// prevent), so its capability ladder is a different function entirely.
+	if cluster.Spec.AccessScope == clusterv1.NamespaceScope {
+		return r.syncNamespaceGrain(ctx, &cluster)
+	}
+
 	// update cluster status to processing
 	err := utils.UpdateClusterStatusByState(ctx, r.Client, &cluster, clusterv1.ClusterProcessing)
 	if err != nil {

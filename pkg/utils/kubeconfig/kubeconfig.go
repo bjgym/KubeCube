@@ -75,6 +75,12 @@ type ConfigMeta struct {
 	Cluster string
 	User    string
 	Token   string
+	// Namespace pins the context to one namespace. Empty means
+	// cluster-wide — every context before namespace-grain membership. A
+	// namespace-grain member's shell, kubectl or any consumer of this
+	// kubeconfig must never see past the grain's grant, so its context
+	// always names the managed namespace.
+	Namespace string
 }
 
 // BuildKubeConfigForUser build kubeConfig for specified user, aggregate
@@ -100,8 +106,9 @@ func BuildKubeConfigForUser(cms []*ConfigMeta) ([]byte, error) {
 		}
 
 		apiConfig.Contexts[context] = &api.Context{
-			Cluster:  cluster,
-			AuthInfo: authInfo,
+			Cluster:   cluster,
+			AuthInfo:  authInfo,
+			Namespace: cm.Namespace,
 		}
 
 		apiConfig.CurrentContext = context

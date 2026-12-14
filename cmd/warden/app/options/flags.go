@@ -17,6 +17,7 @@ limitations under the License.
 package options
 
 import (
+	"github.com/kubecube-io/kubecube/pkg/warden"
 	"github.com/urfave/cli/v2"
 )
 
@@ -46,6 +47,15 @@ var (
 		&cli.StringFlag{
 			Name:        "cluster",
 			Destination: &WardenOpts.GenericWardenOpts.Cluster,
+		},
+		// AccessScope selects what this warden manages: "cluster" (the
+		// default, and every deployment before namespace-grain membership)
+		// runs the full member; "namespace" runs registration, heartbeat and
+		// capability collection only. See warden.Config.AccessScope.
+		&cli.StringFlag{
+			Name:        "access-scope",
+			Value:       warden.ClusterScopeValue,
+			Destination: &WardenOpts.GenericWardenOpts.AccessScope,
 		},
 		&cli.StringFlag{
 			Name:        "klog-level",

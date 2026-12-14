@@ -16,6 +16,8 @@ limitations under the License.
 
 package warden
 
+import "fmt"
+
 type Config struct {
 	// generic
 	Cluster                string
@@ -24,6 +26,17 @@ type Config struct {
 	LocalClusterKubeConfig string
 	PivotClusterKubeConfig string
 	KlogLevel              string
+
+	// AccessScope decides what this warden manages, mirroring the Cluster
+	// record's spec.accessScope. "cluster" (the empty value's meaning, and
+	// every deployment before namespace-grain membership) runs the full
+	// member: local controllers, webhooks, the sync manager. "namespace"
+	// runs registration, heartbeat and capability collection only — no
+	// webhook serving, no tenant/project sync, no namespace adoption —
+	// because its cluster-grain counterparts are cluster-grain behaviors by
+	// definition, and a namespace-grain credential holds no verbs outside
+	// the one namespace to run them with.
+	AccessScope string
 
 	// report
 	PivotCubeHost string
@@ -52,5 +65,25 @@ type Config struct {
 }
 
 func (c *Config) Validate() []error {
-	return nil
+	var errs []error
+	switch c.AccessScope {
+	case "", ClusterScopeValue, NamespaceScopeValue:
+	default:
+		errs = append(errs, fmt.Errorf("access-scope must be %q or %q, got %q", ClusterScopeValue, NamespaceScopeValue, c.AccessScope))
+	}
+	return errs
+}
+
+// ClusterScopeValue is the access-scope value for the full member warden.
+const ClusterScopeValue = "cluster"
+
+// NamespaceScopeValue is the access-scope value for a warden that manages one
+// namespace: registration, heartbeat and capability collection only.
+const NamespaceScopeValue = "namespace"
+
+// NamespaceScope reports whether this warden runs in namespace mode. The empty
+// AccessScope is cluster scope — every pre-existing deployment and chart value
+// means cluster — so the default reads as today's behavior, not as a new mode.
+func (c *Config) NamespaceScope() bool {
+	return c.AccessScope == NamespaceScopeValue
 }

@@ -78,6 +78,14 @@ func (h *Handler) Deploy(c *gin.Context) {
 		return
 	}
 
+	// A namespace-grain member may only receive objects inside its managed
+	// namespace; a YAML deploy that names any other namespace — or none at
+	// all — answers here with the grain, not with the member's raw Forbidden.
+	if err := namespaceGrainDeployGuard(clusterName, objs.Objects); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
+		return
+	}
+
 	clusters := multicluster.Interface().FuzzyCopy()
 	cluster, ok := clusters[clusterName]
 	if !ok {

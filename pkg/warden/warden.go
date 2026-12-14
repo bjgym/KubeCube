@@ -68,6 +68,20 @@ func NewWardenWithOpts(opts *Config) *Warden {
 		PivotClient:            pivotClient,
 	}
 
+	// Namespace scope gates every cluster-grain subsystem with the same
+	// launch-flag pattern the pivot's own warden uses (in-member-cluster=false):
+	// the subsystems stay mounted in the type, nil at runtime, so a namespace
+	// warden is a restricted run of the same binary rather than a dialect.
+	// Registration, heartbeat and capability collection live in the Reporter,
+	// which is the one subsystem a namespace-grain credential can drive.
+	if opts.NamespaceScope() {
+		clog.Info("warden runs in namespace mode: registration, heartbeat and capability collection only")
+		w.LocalCtrl = nil
+		w.SyncCtrl = nil
+		utils.Cluster = opts.Cluster
+		return w
+	}
+
 	w.LocalCtrl = &localmgr.LocalManager{
 		Cluster:                  opts.Cluster,
 		IsMemberCluster:          opts.InMemberCluster,
@@ -110,9 +124,10 @@ func (w Warden) Initialize() error {
 		return err
 	}
 
-	err = w.LocalCtrl.Initialize()
-	if err != nil {
-		return err
+	if w.LocalCtrl != nil {
+		if err = w.LocalCtrl.Initialize(); err != nil {
+			return err
+		}
 	}
 
 	err = w.Reporter.Initialize()
@@ -124,7 +139,9 @@ func (w Warden) Initialize() error {
 }
 
 func (w *Warden) Run(stop <-chan struct{}) {
-	go w.LocalCtrl.Run(stop)
+	if w.LocalCtrl != nil {
+		go w.LocalCtrl.Run(stop)
+	}
 
 	go w.Server.Run(stop)
 

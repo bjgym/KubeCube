@@ -594,6 +594,15 @@ type scriptData struct {
 	NetworkType        string `json:"networkType,omitempty"`
 	Description        string `json:"description,omitempty"`
 	HarborAddr         string `json:"harborAddr,omitempty"`
+	// AccessScope and ManagedNamespace select the membership grain. Empty
+	// AccessScope is "cluster": today's behavior, where the platform installs
+	// its own resources into the target cluster and the credential must be
+	// able to write cluster-scoped objects. "namespace" owns exactly one
+	// namespace of a cluster the platform does not manage, and the credential
+	// may hold no cluster-scoped verbs at all — admission verifies that with a
+	// dry-run of exactly the objects the grain will create.
+	AccessScope      string `json:"accessScope,omitempty"`
+	ManagedNamespace string `json:"managedNamespace,omitempty"`
 }
 
 // addCluster onboard a cluster by installing the platform's own resources into it
@@ -660,6 +669,43 @@ func (h *handler) addCluster(c *gin.Context) {
 		return
 	}
 
+	// The membership grain is decided here, at admission, because it is the
+	// one place a credential that cannot succeed can still be answered with a
+	// sentence. A cluster-grain member needs cluster-scoped verbs the moment
+	// the controller deploys its CRDs; a namespace-grain member needs exactly
+	// the namespace-scoped verbs its install set uses. Both are verified with
+	// dry-run creates against the submitted credential, so neither grain can
+	// enter the state where the record exists and the controller loops on
+	// Forbidden with the reason visible only in cube's logs.
+	var accessScope clusterv1.ClusterAccessScope
+	var anchor *clusterv1.MemberAnchor
+	switch clusterv1.ClusterAccessScope(d.AccessScope) {
+	case "", clusterv1.ClusterScope:
+		accessScope = clusterv1.ClusterScope
+		if d.ManagedNamespace != "" {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+				"managedNamespace only applies to a namespace-grain member (accessScope=%q); omit it for a cluster-grain onboarding", clusterv1.NamespaceScope))
+			return
+		}
+		if err := clusterGrainPreflight(c.Request.Context(), config); err != nil {
+			response.FailReturnData(c, errcode.CustomReturn(http.StatusForbidden, err.Error()),
+				map[string]interface{}{"accessScope": string(clusterv1.ClusterScope), "preflight": "failed"})
+			return
+		}
+	case clusterv1.NamespaceScope:
+		accessScope = clusterv1.NamespaceScope
+		anchor, err = namespaceGrainPreflight(c.Request.Context(), kubeConfig, d.ManagedNamespace)
+		if err != nil {
+			response.FailReturnData(c, errcode.CustomReturn(http.StatusForbidden, err.Error()),
+				map[string]interface{}{"accessScope": string(clusterv1.NamespaceScope), "managedNamespace": d.ManagedNamespace, "preflight": "failed"})
+			return
+		}
+	default:
+		response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+			"accessScope must be %q (the default) or %q, got %q", clusterv1.ClusterScope, clusterv1.NamespaceScope, d.AccessScope))
+		return
+	}
+
 	if len(d.K8sEndpoint) == 0 {
 		d.K8sEndpoint = config.Host
 	}
@@ -670,14 +716,21 @@ func (h *handler) addCluster(c *gin.Context) {
 			KubeConfig:            kubeConfig,
 			KubernetesAPIEndpoint: config.Host,
 			IsMemberCluster:       true,
+			AccessScope:           accessScope,
+			ManagedNamespace:      d.ManagedNamespace,
 			// The push path never set this, so every cluster it onboarded was
 			// reported as not writable and no workload was ever placed on it by
 			// anything that selects a writable cluster (the agent runtime's app
 			// registry is one such caller). A cluster the platform installs its
-			// own agent into is writable by definition.
+			// own agent into is writable by definition — and so is one the
+			// platform is handed full rights to one namespace of.
 			IsWritable:  true,
 			Description: d.Description,
 		},
+	}
+	if anchor != nil {
+		cluster.Status.Anchor = anchor
+		cluster.Status.VerifiedLevel = clusterv1.LevelRecorded
 	}
 	stampOnboardMode(cluster, onboardModePush)
 

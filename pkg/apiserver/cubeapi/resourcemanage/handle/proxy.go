@@ -142,6 +142,13 @@ func (h *ProxyHandler) ProxyHandle(c *gin.Context) {
 	// http request params
 	cluster := c.Param("cluster")
 	proxyUrl := c.Param("url")
+	// The namespace-grain guard runs before anything the member would see: a
+	// request outside a namespace-grain member's grant answers here, with the
+	// grain, instead of surfacing the member's raw Forbidden.
+	if err := namespaceGrainGuard(cluster, proxyUrl); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
+		return
+	}
 	username := c.GetString(constants.UserName)
 	if len(username) == 0 {
 		clog.Warn("username is empty")

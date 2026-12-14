@@ -296,6 +296,15 @@ func makeMetadataInfo(cluster clusterv1.Cluster) clusterMetaInfo {
 func makeLivedataInfo(ctx context.Context, cli mgrclient.Client, cluster string, opts clusterInfoOpts) (clusterLivedataInfo, error) {
 	info := clusterLivedataInfo{}
 
+	// A namespace-grain member hands the platform a credential that holds no
+	// verbs outside its one namespace: node metrics, node capacity and a
+	// cluster-wide namespace list are Forbidden there by design. The grain's
+	// livedata is the managed namespace's pod picture instead, and the
+	// cluster-level fields stay zero — absent, not erroneous.
+	if grain := namespaceGrainOf(cluster); grain != nil {
+		return nsGrainLivedata(ctx, cli, *grain)
+	}
+
 	// populate nodes used resources info by metrics api
 	metricListCtx, cancel := context.WithTimeout(ctx, time.Second)
 	nodesMc, err := cli.Metrics().MetricsV1beta1().NodeMetricses().List(metricListCtx, metav1.ListOptions{LabelSelector: opts.nodeLabelSelector.String()})
@@ -359,6 +368,54 @@ func makeLivedataInfo(ctx context.Context, cli mgrclient.Client, cluster string,
 			info.UsedMemRequest += convertUnit(memoryReq.String(), strproc.Mi) // 1024 Mi
 			info.UsedMemLimit += convertUnit(memoryLimit.String(), strproc.Mi) // 1024 Mi
 		}
+	}
+
+	return info, nil
+}
+
+// namespaceGrainOf answers the managed namespace when the named cluster is a
+// namespace-grain member, and nil for every other cluster — the livedata
+// collector's single decision point for which aggregation to run.
+func namespaceGrainOf(cluster string) *string {
+	internal, err := multicluster.Interface().Get(cluster)
+	if err != nil || internal.RawCluster == nil {
+		return nil
+	}
+	spec := internal.RawCluster.Spec
+	if spec.AccessScope != clusterv1.NamespaceScope || spec.ManagedNamespace == "" {
+		return nil
+	}
+	return &spec.ManagedNamespace
+}
+
+// nsGrainLivedata is the namespace-grain aggregation: pod and metrics facts
+// inside the managed namespace only. Node aggregates stay zero because the
+// member's credential cannot read nodes, and one node's absence is not an
+// error — it is the grain.
+func nsGrainLivedata(ctx context.Context, cli mgrclient.Client, managedNamespace string) (clusterLivedataInfo, error) {
+	info := clusterLivedataInfo{}
+
+	podList := &corev1.PodList{}
+	listOpts := &client.ListOptions{Namespace: managedNamespace}
+	err := cli.Cache().List(ctx, podList, listOpts)
+	if err != nil {
+		return info, fmt.Errorf("list pods in namespace %v failed: %v", managedNamespace, err)
+	}
+
+	info.NamespaceCount = 1 // the managed namespace is the member's whole world
+
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		req, limit := podRequestsAndLimits(pod)
+		cpuReq, cpuLimit := req[corev1.ResourceCPU], limit[corev1.ResourceCPU]
+		memoryReq, memoryLimit := req[corev1.ResourceMemory], limit[corev1.ResourceMemory]
+		info.UsedCPURequest += int(cpuReq.MilliValue())
+		info.UsedCPULimit += int(cpuLimit.MilliValue())
+		info.UsedMemRequest += convertUnit(memoryReq.String(), strproc.Mi)
+		info.UsedMemLimit += convertUnit(memoryLimit.String(), strproc.Mi)
 	}
 
 	return info, nil

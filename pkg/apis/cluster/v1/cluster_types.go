@@ -56,6 +56,22 @@ type ClusterSpec struct {
 	// cluster is member or not
 	IsMemberCluster bool `json:"isMemberCluster,omitempty"`
 
+	// AccessScope decides what this membership owns. "cluster" (the empty
+	// value's meaning, and today's only behavior) owns the whole cluster and
+	// its credential must be able to write cluster-scoped objects. "namespace"
+	// owns exactly one namespace of a cluster the platform does not manage:
+	// the credential may hold no cluster-scoped verbs at all, and every
+	// cluster-level operation is refused by design, not by failure.
+	// +optional
+	AccessScope ClusterAccessScope `json:"accessScope,omitempty"`
+
+	// ManagedNamespace is the one namespace this member owns when AccessScope
+	// is "namespace". It must exist on the member cluster and the credential
+	// must hold full rights inside it; both are verified before the record is
+	// accepted. Empty for every cluster-grain member.
+	// +optional
+	ManagedNamespace string `json:"managedNamespace,omitempty"`
+
 	// describe cluster
 	// +optional
 	Description string `json:"description,omitempty"`
@@ -106,6 +122,86 @@ type ClusterStatus struct {
 	//
 	// +optional
 	CapabilityNotes []string `json:"capabilityNotes,omitempty"`
+
+	// Anchor is the identity triple this membership is pinned to, read with
+	// the member's own credential so it is always observable. It is what makes
+	// one (cluster, namespace) pair distinct from every other: the same
+	// namespace name on another cluster, or the same name recreated in place,
+	// carries a different anchor. Namespace-grain members verify it on every
+	// heartbeat; cluster-grain members do not use it.
+	//
+	// +optional
+	Anchor *MemberAnchor `json:"anchor,omitempty"`
+
+	// VerifiedLevel records how far capability verification has gone for a
+	// namespace-grain member. "recorded" means the membership exists and the
+	// console may list it; "observed" means handshake, discovery and
+	// namespace-scoped reads through the stored credential have been verified;
+	// "operational" means the namespace-scoped agent is deployed and reporting.
+	// A member that stops below "operational" is working and restricted, not
+	// failed: restriction is expressed as an unlit layer, never as an error
+	// state. Empty for cluster-grain members, whose capability verification is
+	// the state machine above.
+	//
+	// +optional
+	VerifiedLevel CapabilityLevel `json:"verifiedLevel,omitempty"`
+}
+
+// ClusterAccessScope is what one membership owns on its target cluster.
+type ClusterAccessScope string
+
+const (
+	// ClusterScope is the whole cluster: the membership's credential must be
+	// able to write cluster-scoped objects, because taking the cluster over
+	// requires it.
+	ClusterScope ClusterAccessScope = "cluster"
+
+	// NamespaceScope is one namespace of a cluster the platform does not
+	// manage: the membership's credential is expected to hold no verbs at
+	// cluster scope, and the platform performs only namespace-scoped writes.
+	NamespaceScope ClusterAccessScope = "namespace"
+)
+
+// CapabilityLevel is how far a namespace-grain membership has been verified.
+type CapabilityLevel string
+
+const (
+	// LevelRecorded means the membership record exists and the console may
+	// list and select it. Nothing about the credential has been proven yet.
+	LevelRecorded CapabilityLevel = "recorded"
+
+	// LevelObserved means the anchor was verified against the live namespace
+	// and discovery answered, so capability profiling and namespace-scoped
+	// reads through the proxy work. No member-side installation has happened.
+	LevelObserved CapabilityLevel = "observed"
+
+	// LevelOperational means the namespace-scoped agent is deployed in the
+	// managed namespace and reporting heartbeats, so keep-alive, drift
+	// detection and exec/log/metrics relay are live.
+	LevelOperational CapabilityLevel = "operational"
+)
+
+// MemberAnchor is the identity a namespace-grain membership is pinned to.
+//
+// Every field is read with the member's own credential, which is why the
+// triple is always observable no matter how restricted the credential is: the
+// server URL comes from the kubeconfig itself, reading one's own namespace is
+// allowed to any authenticated identity, and the ServiceAccount token's
+// `kubernetes.io` claim names the namespace and the account uid.
+type MemberAnchor struct {
+	// ServerURL is the apiserver address the member's kubeconfig names.
+	ServerURL string `json:"serverURL"`
+
+	// NamespaceUID is the metadata.uid of the managed namespace. A namespace
+	// deleted and recreated changes its uid while keeping its name, so a
+	// heartbeat that reads a different uid than this one reports drift instead
+	// of silently operating against a different namespace.
+	NamespaceUID string `json:"namespaceUID"`
+
+	// ServiceAccountUID is the uid of the identity the credential names, from
+	// the token's `kubernetes.io` claim. A rotated credential keeps this
+	// stable; a credential minted for another account changes it.
+	ServiceAccountUID string `json:"serviceAccountUID"`
 }
 
 // CapabilityProfile is a snapshot of what one cluster's discovery answered.
