@@ -75,6 +75,14 @@ const (
 	// groups claiming one object means one declaration is wrong.
 	InventoryConflictedCondition = "InventoryConflicted"
 
+	// ReadyCondition is the standard-condition answer to "is this group
+	// usable": True once members are declared, False with a reason and a
+	// message naming the next action while they are not. The phase field stays
+	// for display, but the reason and message are what a reader — a person or a
+	// model — consults, because "Pending" alone is a word to guess at, not an
+	// instruction.
+	ReadyCondition = "Ready"
+
 	// resyncInterval is how often a group is looked at even when the group object
 	// did not change. An object losing its label changes no group field, so a
 	// label removal would otherwise only be noticed when something else moved.
@@ -177,6 +185,7 @@ func (r *Reconciler) observe(ctx context.Context, group *appv1.ResourceGroup) (c
 	status.Phase = phaseOf(inventory, len(stripped))
 	r.setMembershipCondition(group, &status, stripped)
 	setConflictedCondition(group, &status, inventory.Conflicts)
+	setReadyCondition(group, &status, len(inventory.Declared), len(stripped), len(inventory.Conflicts))
 
 	if err := r.persist(ctx, client.ObjectKeyFromObject(group), encodeDeclared(declared), status); err != nil {
 		return ctrl.Result{}, err
@@ -267,6 +276,52 @@ func (r *Reconciler) setMembershipCondition(group *appv1.ResourceGroup, status *
 		return
 	}
 	r.Recorder.Event(group, corev1.EventTypeWarning, MembershipStrippedCondition, message)
+}
+
+// setReadyCondition states whether the group is usable, in the K8s condition
+// shape a reader does not have to guess at.
+//
+// The phase field carries the same three answers as one word each, and the word
+// is where the reading went wrong: "Pending" reads like the Kubernetes kind,
+// one that moves on its own, while a group's pending state ends only when a
+// person declares a member. The condition says so — the reason names the state
+// and the message names the action — and the degraded case points at the
+// stripped and conflict conditions that carry the detail.
+func setReadyCondition(group *appv1.ResourceGroup, status *appv1.ResourceGroupStatus, declared, stripped, conflicts int) {
+	var reason, message string
+	conditionTrue := false
+
+	switch {
+	case stripped > 0 || conflicts > 0:
+		reason = "InventoryDegraded"
+		message = "the inventory is not trustworthy: a member lost its label or another group's member stopped the walk; see the membership-stripped and inventory-conflict conditions"
+	case declared == 0:
+		reason = "NoMembers"
+		message = "nothing has been declared into this group yet, so its members reach nothing: declare a member (a label on an existing object) and the group becomes ready"
+	default:
+		reason = "MembersDeclared"
+		message = fmt.Sprintf("%d declared member(s) and their owner chains are the group's reach", declared)
+		conditionTrue = true
+	}
+
+	previous := meta.FindStatusCondition(status.Conditions, ReadyCondition)
+	if previous != nil && previous.Status == conditionStatus(conditionTrue) && previous.Reason == reason && previous.Message == message {
+		return
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               ReadyCondition,
+		Status:             conditionStatus(conditionTrue),
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: group.Generation,
+	})
+}
+
+func conditionStatus(ready bool) metav1.ConditionStatus {
+	if ready {
+		return metav1.ConditionTrue
+	}
+	return metav1.ConditionFalse
 }
 
 // setConflictedCondition records walks that another group's member stopped.

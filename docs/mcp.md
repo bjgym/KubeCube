@@ -16,6 +16,18 @@ Five custom resources in the `app.kubecube.io/v1` group:
 | `PermissionRequest` | A session asking for scope it does not hold. Approval produces an `AgentPermission`. |
 | `ChangeRequest` | A validated change handed to a person to land. The platform applies nothing itself. |
 
+A group's usability is stated as a `Ready` condition, not as its phase word.
+A `Pending` phase does not move on its own: a group holds whatever people
+declare into it, so the ready condition is what a caller reads —
+
+- `Ready=True` (`MembersDeclared`): the declared members and their owner
+  chains are the group's reach.
+- `Ready=False, NoMembers`: nothing has been declared yet. Reads reach
+  nothing; the fix is a person declaring a member, not waiting.
+- `Ready=False, InventoryDegraded`: the inventory is untrustworthy — a member
+  lost its label or another group's member stopped the walk; the
+  `MembershipStripped` and `InventoryConflicted` conditions carry the detail.
+
 Nineteen MCP tools sit on top. They fall into four authorization classes and the
 class decides how a call is allowed:
 

@@ -285,6 +285,59 @@ func TestAgentSurfaceListsDeclaredMembers(t *testing.T) {
 	}
 }
 
+// describe_group carries the group's conditions beside the phase word, because
+// the word is where the reading went wrong: "Pending" reads like the
+// Kubernetes kind, one that moves on its own, while a group's pending state
+// ends only when a person declares a member. The ready condition's reason and
+// message are the instruction a caller acts on.
+func TestAgentSurfaceDescribesGroupCarriesConditions(t *testing.T) {
+	group := groupObject()
+	group.Status.Phase = appv1.GroupPhasePending
+	group.Status.Members = appv1.MemberSummary{}
+	group.Status.Conditions = []metav1.Condition{{
+		Type:               "Ready",
+		Status:             metav1.ConditionFalse,
+		Reason:             "NoMembers",
+		Message:            "nothing has been declared into this group yet",
+		ObservedGeneration: group.Generation,
+	}}
+	startPlatform(t, []client.Object{group}, nil)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic())
+	withGroupObjects(t, nil)
+
+	router := newSurfaceRouter(readySession(), stubResolver{decision: permission.Decision{Allowed: true}})
+	recorder := perform(router, http.MethodGet, agentapi.GroupDescription(), "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET group description = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var answer struct {
+		Phase      string             `json:"phase"`
+		Conditions []metav1.Condition `json:"conditions"`
+	}
+	decodeInto(t, recorder, &answer)
+	if answer.Phase != "Pending" {
+		t.Errorf("phase = %q, want the display summary to keep its value", answer.Phase)
+	}
+	found := false
+	for _, condition := range answer.Conditions {
+		if condition.Type != "Ready" {
+			continue
+		}
+		found = true
+		if condition.Reason != "NoMembers" {
+			t.Errorf("ready reason = %q, want NoMembers", condition.Reason)
+		}
+		if !strings.Contains(condition.Message, "declared") {
+			t.Errorf("ready message = %q, want it to name the action", condition.Message)
+		}
+	}
+	if !found {
+		t.Errorf("the answer carried no ready condition: %+v", answer.Conditions)
+	}
+}
+
 // The chart-version tool answers what this platform can know rather than
 // inventing repository data: no versions, an empty installed list, and a note
 // saying why.

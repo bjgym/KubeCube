@@ -324,6 +324,13 @@ func describeGroup(c *gin.Context) {
 		"phase":       group.Status.Phase,
 		"environment": group.Status.Environment,
 		"members":     group.Status.Members,
+		// The conditions are the reading, the phase is the summary: a
+		// `Pending` phase word reads like the Kubernetes kind, one that moves
+		// on its own, while a group's pending state ends only when a person
+		// declares a member. The ready condition carries that instruction in
+		// its reason and message, so a caller that consults it acts on what the
+		// group needs instead of waiting for a change nothing will make.
+		"conditions": group.Status.Conditions,
 		"session": gin.H{
 			"uid":       string(session.UID),
 			"phase":     session.Status.Phase,

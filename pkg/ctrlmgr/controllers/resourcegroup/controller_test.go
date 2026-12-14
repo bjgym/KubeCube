@@ -348,6 +348,61 @@ func nextEvent(recorder *record.FakeRecorder) string {
 	}
 }
 
+// Ready is a condition, not a phase word: the three facts a reader needs — is
+// the group usable, why not, what makes it usable — travel in the reason and
+// message the K8s condition shape carries. The phase field stays for display,
+// but the condition is what a reader consults, and the empty case is where the
+// phase word said least.
+func TestReconcileWritesAReadyConditionWithTheReason(t *testing.T) {
+	// An empty group is not a healthy one: the condition says False and names
+	// the one thing that makes it ready.
+	lister := &fakeMemberLister{}
+	r, fakeClient, _ := newReconciler(t, lister)
+	mustReconcile(t, r)
+
+	group := readGroup(t, fakeClient)
+	condition := conditionOf(group, ReadyCondition)
+	if condition == nil {
+		t.Fatal("an empty group carried no ready condition, so a reader has only the phase word to guess from")
+	}
+	if condition.Status != metav1.ConditionFalse {
+		t.Errorf("ready condition = %+v, want False for a group with nothing declared", condition)
+	}
+	if condition.Reason != "NoMembers" {
+		t.Errorf("reason = %q, want NoMembers", condition.Reason)
+	}
+	if !strings.Contains(condition.Message, "declared") {
+		t.Errorf("message = %q, want it to name the action that makes the group ready", condition.Message)
+	}
+
+	// Declaring a member flips it, and the message stops carrying the advice.
+	lister.objects = []*unstructured.Unstructured{labelled("web", "dep-uid")}
+	mustReconcile(t, r)
+
+	group = readGroup(t, fakeClient)
+	condition = conditionOf(group, ReadyCondition)
+	if condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Errorf("ready condition after a declaration = %+v, want True", condition)
+	}
+	if condition != nil && condition.Reason != "MembersDeclared" {
+		t.Errorf("reason = %q, want MembersDeclared", condition.Reason)
+	}
+
+	// A degraded inventory turns it False again, naming what broke: the
+	// condition carries the degradation rather than leaving it to a word.
+	lister.objects = []*unstructured.Unstructured{member("apps/v1", "Deployment", "web", "dep-uid", nil)}
+	mustReconcile(t, r)
+
+	group = readGroup(t, fakeClient)
+	condition = conditionOf(group, ReadyCondition)
+	if condition == nil || condition.Status != metav1.ConditionFalse {
+		t.Errorf("ready condition after a lost label = %+v, want False", condition)
+	}
+	if condition != nil && condition.Reason != "InventoryDegraded" {
+		t.Errorf("reason = %q, want InventoryDegraded: the detail is in the stripped and conflict conditions", condition.Reason)
+	}
+}
+
 // A group's environment is where its namespace, project and cluster say it
 // sits, and it is written down: every approval threshold in the platform reads
 // this field, so a group that never recorded one would make every change and
