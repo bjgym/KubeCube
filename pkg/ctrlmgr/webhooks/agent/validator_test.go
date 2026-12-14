@@ -46,18 +46,20 @@ func validPermission() *appv1.AgentPermission {
 }
 
 func TestValidateResourceGroup(t *testing.T) {
+	// A nil client keeps the namespace read out: these are the group's own
+	// rules, and the namespace's are the resourcegroup_namespace tests'.
 	valid := &appv1.ResourceGroup{Spec: appv1.ResourceGroupSpec{Cluster: "member-a", Agent: appv1.AgentPolicy{DefaultMode: appv1.SessionModeReadOnly}}}
-	if err := ValidateResourceGroup(valid); err != nil {
+	if err := ValidateResourceGroup(context.Background(), nil, valid, ""); err != nil {
 		t.Fatalf("ValidateResourceGroup: %v", err)
 	}
 
 	noCluster := &appv1.ResourceGroup{}
-	if err := ValidateResourceGroup(noCluster); err == nil {
+	if err := ValidateResourceGroup(context.Background(), nil, noCluster, ""); err == nil {
 		t.Error("a group with no cluster was accepted")
 	}
 
 	badMode := &appv1.ResourceGroup{Spec: appv1.ResourceGroupSpec{Cluster: "member-a", Agent: appv1.AgentPolicy{DefaultMode: "write"}}}
-	if err := ValidateResourceGroup(badMode); err == nil {
+	if err := ValidateResourceGroup(context.Background(), nil, badMode, ""); err == nil {
 		t.Error("a group with an unknown default mode was accepted")
 	}
 

@@ -29,6 +29,7 @@ import (
 	"net/http"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 )
 
@@ -85,7 +87,7 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 	switch v.Kind {
 	case KindResourceGroup:
 		return decodeAndValidate(req, v.decoder, func() *appv1.ResourceGroup { return &appv1.ResourceGroup{} }, func(object *appv1.ResourceGroup) error {
-			return ValidateResourceGroup(object)
+			return ValidateResourceGroup(ctx, v.Client, object, req.Namespace)
 		}, func(old, current *appv1.ResourceGroup) error {
 			return ValidateResourceGroupUpdate(old, current)
 		})
@@ -163,8 +165,19 @@ func decodeAndValidate[T runtime.Object](req admission.Request, decoder *admissi
 	}
 }
 
-// ValidateResourceGroup checks a group.
-func ValidateResourceGroup(group *appv1.ResourceGroup) error {
+// ValidateResourceGroup checks the group itself and where it would live.
+//
+// The place is the part that has no other check: a group enumerates its members
+// from the namespace it names, a session's sandbox inherits that namespace's
+// quota chain, and a member declaration labels objects there — so a namespace
+// the platform owns as a tree node (the tenant's or the project's own) cannot
+// carry a group, which is the same rule the member cluster's
+// structural-workload webhook states for workloads. The group is refused there
+// instead of being created to sit at Pending forever with no member it could
+// ever have. The level decides, never the name, and a namespace that cannot be
+// read does not refuse the group: denying on a cache miss would refuse valid
+// work.
+func ValidateResourceGroup(ctx context.Context, client client.Client, group *appv1.ResourceGroup, namespace string) error {
 	if group.Spec.Cluster == "" {
 		return fmt.Errorf("a resource group has to say which cluster its members live in")
 	}
@@ -176,7 +189,57 @@ func ValidateResourceGroup(group *appv1.ResourceGroup) error {
 	if group.Spec.Agent.MaxSessionTTL != nil && group.Spec.Agent.MaxSessionTTL.Duration <= 0 {
 		return fmt.Errorf("a maximum session TTL of %s would make every session expire at birth", group.Spec.Agent.MaxSessionTTL.Duration)
 	}
+	if namespace == "" {
+		namespace = group.Namespace
+	}
+	return checkGroupNamespace(ctx, client, namespace)
+}
+
+// checkGroupNamespace refuses a group in the tree's middle nodes. It reads the
+// namespace's level rather than its name, for the reason the structural
+// webhook's own note states: a name is a convention, a label is an authority.
+func checkGroupNamespace(ctx context.Context, client client.Client, namespace string) error {
+	if client == nil || namespace == "" {
+		return nil
+	}
+	ns := &corev1.Namespace{}
+	key := types.NamespacedName{Name: namespace}
+	if err := client.Get(ctx, key, ns); err != nil {
+		// A namespace that cannot be read is not one that is owned: the request
+		// itself, or the controller below, will surface a namespace that truly
+		// does not exist.
+		return nil
+	}
+	switch role, ok := treeNodeRoleOf(ns); {
+	case ok && role == "tenant":
+		return fmt.Errorf("%s is the tenant's own namespace, not a space: a group enumerates its members from the namespace it names, and a tree node carries no workloads for it to hold", namespace)
+	case ok && role == "project":
+		return fmt.Errorf("%s is the project's own namespace, not a space: put the group in a space under it, so its members and its sessions' sandboxes hang off the project's quota chain", namespace)
+	}
 	return nil
+}
+
+// treeNodeRoleOf reports which part of the tree a namespace is, and false for a
+// space, a sandbox, or a namespace nobody owns. It is the same judgement the
+// member cluster's structural-workload webhook makes; the two have to agree,
+// because one refusing a workload while the other admits a group that exists to
+// hold workloads would leave a rule with a door beside it.
+func treeNodeRoleOf(ns *corev1.Namespace) (string, bool) {
+	if ns == nil {
+		return "", false
+	}
+	level, ok := ownership.LevelOf(ns)
+	if !ok {
+		return "", false
+	}
+	switch level {
+	case ownership.LevelTenant:
+		return "tenant", true
+	case ownership.LevelProject:
+		return "project", true
+	default:
+		return "", false
+	}
 }
 
 // ValidateResourceGroupUpdate checks what may change on a group.
