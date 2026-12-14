@@ -139,20 +139,55 @@ func capabilitiesOf() onboardCapabilities {
 // It exists as its own type so clusterMetaInfo stays the shape the console already
 // reads; the fields are flattened into it in makeMetadataInfo.
 type transportMeta struct {
-	OnboardMode      string `json:"onboardMode,omitempty"`
-	CredentialKind   string `json:"credentialKind,omitempty"`
-	StatusReason     string `json:"statusReason,omitempty"`
-	PushOnboardReady bool   `json:"pushOnboardAvailable"`
+	OnboardMode       string          `json:"onboardMode,omitempty"`
+	CredentialKind    string          `json:"credentialKind,omitempty"`
+	StatusReason      string          `json:"statusReason,omitempty"`
+	PushOnboardReady  bool            `json:"pushOnboardAvailable"`
+	CapabilityProfile *capabilityMeta `json:"capabilityProfile,omitempty"`
+	CapabilityNotes   []string        `json:"capabilityNotes,omitempty"`
+}
+
+// capabilityMeta is the slice of the profile the console reads: the version
+// a resolver needs, the timestamp that says how fresh it is, and the source
+// that says how much to trust it. The full API surface stays on the CR — a
+// console that wants it reads the object — because shipping every group's
+// resource list on every page load is weight the page does not spend.
+type capabilityMeta struct {
+	ServerVersion *serverVersionMeta `json:"serverVersion,omitempty"`
+	CollectedAt   string             `json:"collectedAt,omitempty"`
+	Source        string             `json:"source,omitempty"`
+}
+
+type serverVersionMeta struct {
+	Major      string `json:"major,omitempty"`
+	Minor      string `json:"minor,omitempty"`
+	GitVersion string `json:"gitVersion,omitempty"`
 }
 
 func metaOf(cluster clusterv1.Cluster) transportMeta {
 	mode := onboardModeOf(cluster)
-	return transportMeta{
+	t := transportMeta{
 		OnboardMode:      string(mode),
 		CredentialKind:   credentialKindOf(mode),
 		StatusReason:     cluster.Status.Reason,
 		PushOnboardReady: pushOnboardAvailable(),
+		CapabilityNotes:  cluster.Status.CapabilityNotes,
 	}
+	if p := cluster.Status.CapabilityProfile; p != nil {
+		cp := &capabilityMeta{CollectedAt: "", Source: p.Source}
+		if p.CollectedAt != nil {
+			cp.CollectedAt = p.CollectedAt.Format("2006-01-02T15:04:05Z07:00")
+		}
+		if p.ServerVersion != nil {
+			cp.ServerVersion = &serverVersionMeta{
+				Major:      p.ServerVersion.Major,
+				Minor:      p.ServerVersion.Minor,
+				GitVersion: p.ServerVersion.GitVersion,
+			}
+		}
+		t.CapabilityProfile = cp
+	}
+	return t
 }
 
 // objectMetaWithDisplayName is the metadata a newly created Cluster carries: the
