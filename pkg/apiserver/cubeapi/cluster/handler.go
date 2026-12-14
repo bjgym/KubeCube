@@ -68,6 +68,8 @@ func (h *handler) AddApisTo(root *gin.Engine) {
 	r.GET("capabilities", h.getOnboardCapabilities)
 	r.POST("register", h.registerCluster)
 	r.POST("add", h.addCluster)
+	r.POST("/:cluster/retry", h.retryCluster)
+	r.DELETE("/:cluster", h.removeCluster)
 	r.POST("nsquota", h.createNsAndQuota)
 	r.POST("nsquota/onboard", h.onboardNamespace)
 	r.POST("nsquota/offboard", h.offboardNamespace)
