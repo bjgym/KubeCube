@@ -44,17 +44,23 @@ func TransBinding(labels map[string]string, sub rbacv1.Subject, ref rbacv1.RoleR
 	project := labels[constants.ProjectLabel]
 	platform := labels[constants.PlatformLabel]
 
-	if len(tenant) > 0 {
-		scopeType = constants.ClusterRoleTenant
-		scopeName = tenant
+	// A project member binding carries the parent tenant label as well as the
+	// project label (the console's payload and older bindings do). The project
+	// is the narrower scope and the one the role is granted in; checking the
+	// tenant first recorded every project grant as a tenant grant, so the
+	// member page could not list it under the project and warden spread the
+	// role across the whole tenant.
+	if len(project) > 0 {
+		scopeType = constants.ClusterRoleProject
+		scopeName = project
 		role = ref.Name
 		user = sub.Name
 		return
 	}
 
-	if len(project) > 0 {
-		scopeType = constants.ClusterRoleProject
-		scopeName = project
+	if len(tenant) > 0 {
+		scopeType = constants.ClusterRoleTenant
+		scopeName = tenant
 		role = ref.Name
 		user = sub.Name
 		return
