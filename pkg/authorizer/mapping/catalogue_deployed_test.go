@@ -77,6 +77,12 @@ func TestTheDeployedCatalogueParses(t *testing.T) {
 	if _, err := catalogue.Grant("crds.manage", LevelTenant); err == nil {
 		t.Error("crds.manage is grantable at the tenant level, and the catalogue says it is the platform's alone")
 	}
+	if _, err := catalogue.Grant("resourcegroups.scope", LevelPlatform); err != nil {
+		t.Errorf("resourcegroups.scope is not grantable at the platform level, so the platform administrator cannot declare members: %v", err)
+	}
+	if _, err := catalogue.Grant("agentpermissions.review", LevelPlatform); err == nil {
+		t.Error("agentpermissions.review is grantable at the platform level, and reviewing a request stays the tenant's and the project's")
+	}
 
 	// Every item the console offers has to be grantable somewhere, or it is a
 	// checkbox that can never be ticked.

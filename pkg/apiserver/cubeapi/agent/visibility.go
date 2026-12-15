@@ -102,12 +102,12 @@ func grantScopeOf(request *appv1.PermissionRequest) (permission.Scope, error) {
 //     the request reaches into: a tenant or project administrator of that scope,
 //     or a reviewer. A platform-administrator binding is not one of them - it
 //     administers the platform rather than the tenants inside it, which the
-//     authorization catalogue says by declaring the agent management items at
-//     tenant and project level only. Without this a platform administrator, who
-//     holds every verb on every agent object because that is how a break-glass
-//     operator runs the platform, would read as "may decide" everywhere and the
-//     approval would collapse back into "whoever can edit anything can approve
-//     anything".
+//     authorization catalogue says by declaring the approval item
+//     (agentpermissions.review) at tenant and project level only. Without this a
+//     platform administrator, who holds every verb on every agent object because
+//     that is how a break-glass operator runs the platform, would read as "may
+//     decide" everywhere and the approval would collapse back into "whoever can
+//     edit anything can approve anything".
 //   - the caller must pass the RBAC boundary of the operation a decision actually
 //     performs: writing the request's status. That boundary is what a reviewer
 //     holds and what an unrelated caller does not, so it is the one the ledger
@@ -167,9 +167,10 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 //
 // A *platform-administrator* binding is excluded. It administers the platform
 // rather than the tenants inside it, which the authorization catalogue says by
-// declaring the agent management items at tenant and project level only. The RBAC
-// fan-out gives a platform administrator every verb so that it can run the platform
-// at all, which is exactly why that permission cannot be the test here.
+// declaring the approval item (agentpermissions.review) at tenant and project
+// level only. The RBAC fan-out gives a platform administrator every verb so that
+// it can run the platform at all, which is exactly why that permission cannot be
+// the test here.
 //
 // A reviewer bound at *platform* scope is the one exception to "the binding names
 // the scope": the platform binds a reviewer there when that person decides the

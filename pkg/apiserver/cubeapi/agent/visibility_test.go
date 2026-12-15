@@ -50,8 +50,9 @@ func platformAdminUser() *userv1.User {
 
 // tenantAdminUser is a User that administers one tenant. Its binding is what
 // makes it able to grant a request reaching that tenant: the authorization
-// catalogue declares the agent management items at tenant and project level, so
-// a platform-wide operator permission is deliberately not one of them.
+// catalogue declares the approval item (agentpermissions.review) at tenant and
+// project level, so a platform-wide operator permission is deliberately not one
+// of them.
 func tenantAdminUser(name, tenant string) *userv1.User {
 	return &userv1.User{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -230,11 +231,11 @@ func reviewerOf(name string, scope userv1.BindingScopeType, scopeName string) *u
 }
 
 // A platform administrator holds every verb on every agent object - that is how a
-// break-glass operator runs the platform - but the catalogue declares the agent
-// management items at tenant and project level only. Deciding a request is
-// therefore not something that permission buys: without this, "may I edit it"
-// would answer "yes" everywhere and the approval would collapse into "whoever can
-// write anything may approve anything".
+// break-glass operator runs the platform - but the catalogue declares the
+// approval item (agentpermissions.review) at tenant and project level only.
+// Deciding a request is therefore not something that permission buys: without
+// this, "may I edit it" would answer "yes" everywhere and the approval would
+// collapse into "whoever can write anything may approve anything".
 func TestVisibilityPlatformAdminCannotDecideDespiteItsClusterWideVerbs(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	startPlatform(t, []client.Object{

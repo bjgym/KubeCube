@@ -105,6 +105,31 @@ func TestTheBuiltInRolesKeepClusterScopedWritesOut(t *testing.T) {
 	}
 }
 
+// TestThePlatformAdministratorCanMakeAGroupReady pins the authorization rule
+// that makes a resource group usable from the account that creates it.
+//
+// A platform administrator creates a group in a space, and the group stays
+// Ready=False / NoMembers until somebody declares a member. Declaring is the
+// human act that completes the group, and the console offers it to the same
+// account that created the group, so the aggregate role has to carry the
+// members subresource. The catalogue admits resourcegroups.scope at the platform
+// level for the same reason.
+func TestThePlatformAdministratorCanMakeAGroupReady(t *testing.T) {
+	path := os.Getenv("KUBECUBE_RENDERED_CHART")
+	if path == "" {
+		t.Skip("set KUBECUBE_RENDERED_CHART to the chart rendered by helm template")
+	}
+
+	roles := renderedClusterRoles(t, path)
+	platformAdmin, ok := roles["aggregate-to-platform-admin"]
+	if !ok {
+		t.Fatal("the chart no longer renders aggregate-to-platform-admin")
+	}
+	if !holds(platformAdmin, "resourcegroups/members", "create") {
+		t.Error("the platform administrator cannot declare a group member, so a group it creates stays Pending")
+	}
+}
+
 func isClusterScoped(resource string) bool {
 	for _, known := range clusterScoped {
 		if resource == known {
