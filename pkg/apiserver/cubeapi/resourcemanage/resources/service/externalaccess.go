@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -258,7 +259,13 @@ func (s *ExternalAccess) GetExternalAccessConfigMap() (tcpResultMap map[int]*Ext
 	//   5556: demo-ns2/demo-service2:7791
 
 	valuePrefix := fmt.Sprintf("%s/%s", s.namespace, s.name)
-	for k, v := range tcpcm.Data {
+	// ConfigMap iteration order is random. When a ConfigMap still holds two
+	// external ports for the same service port, the result map below keeps one
+	// of them; walking the keys in sorted order makes that choice deterministic
+	// (the higher external port wins) instead of changing from process to
+	// process.
+	for _, k := range sortedConfigMapKeys(tcpcm.Data) {
+		v := tcpcm.Data[k]
 		split := strings.Split(v, ":")
 		if len(split) != 2 {
 			continue
@@ -277,7 +284,8 @@ func (s *ExternalAccess) GetExternalAccessConfigMap() (tcpResultMap map[int]*Ext
 		}
 		tcpResultMap[servicePort] = &ExternalAccessInfo{ServicePort: servicePort, Protocol: protocol, ExternalPort: &externalPort}
 	}
-	for k, v := range udpcm.Data {
+	for _, k := range sortedConfigMapKeys(udpcm.Data) {
+		v := udpcm.Data[k]
 		split := strings.Split(v, ":")
 		if len(split) != 2 {
 			continue
@@ -297,6 +305,15 @@ func (s *ExternalAccess) GetExternalAccessConfigMap() (tcpResultMap map[int]*Ext
 		udpResultMap[servicePort] = &ExternalAccessInfo{ServicePort: servicePort, Protocol: protocol, ExternalPort: &externalPort}
 	}
 	return tcpResultMap, udpResultMap, nil
+}
+
+func sortedConfigMapKeys(data map[string]string) []string {
+	keys := make([]string, 0, len(data))
+	for key := range data {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // getExternalAccess get external info
