@@ -23,6 +23,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
@@ -104,9 +105,16 @@ func (r *Validator) DeleteWarnings(project *tenantv1.Project) (admission.Warning
 			continue
 		}
 		namespaceList := v1.NamespaceList{}
+		if !memberCanAnswer(cluster) {
+			// As with a tenant, a member that is not normal cannot answer; its
+			// cache would block the admission call until the 10s deadline and
+			// make the project impossible to delete.
+			continue
+		}
 		if err := cluster.Client.Cache().List(ctx, &namespaceList, &client.ListOptions{LabelSelector: lbSelector}); err != nil {
-			clog.Error("Can not list namespaces under this project: %v", err.Error())
-			return nil, fmt.Errorf("can not list namespaces under this project")
+			// The warning is advisory; warden cleans the spaces it can reach.
+			clog.Error("Can not list namespaces under this project on cluster %s: %v", cluster.Name, err.Error())
+			continue
 		}
 		if len(namespaceList.Items) > 0 {
 			return admission.Warnings{
@@ -115,4 +123,13 @@ func (r *Validator) DeleteWarnings(project *tenantv1.Project) (admission.Warning
 		}
 	}
 	return nil, nil
+}
+
+// memberCanAnswer reports whether a member cluster can be expected to answer a
+// cache list in the admission path. Only a normal cluster with a client is
+// consulted; a member that is failed, processing or deleting would block or
+// error inside the webhook's 10s deadline.
+func memberCanAnswer(cluster *multicluster.FuzzyCluster) bool {
+	return cluster != nil && cluster.Client != nil && cluster.RawCluster != nil &&
+		cluster.RawCluster.Status.State != nil && *cluster.RawCluster.Status.State == clusterv1.ClusterNormal
 }

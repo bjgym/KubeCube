@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
@@ -48,9 +49,21 @@ func DeleteWarnings(tenant *tenantv1.Tenant) (admission.Warnings, error) {
 			// credential cannot list projects cluster-wide.
 			continue
 		}
+		if !memberCanAnswer(cluster) {
+			// A member that is not normal (failed, still being taken over,
+			// deleting) or has no client cannot answer a list. Waiting on its
+			// cache used to make the admission call hit its 10s deadline, so
+			// every tenant deletion became a webhook timeout. The cascade can
+			// only reach the clusters that answer.
+			continue
+		}
 		if err := cluster.Client.Cache().List(ctx, &projectList, client.MatchingLabels{constants.TenantLabel: tenant.Name}); err != nil {
-			clog.Error("Can not list projects under this tenant: %v", err.Error())
-			return nil, fmt.Errorf("can not list projects under this tenant")
+			// The warning is advisory and the tenancy controller cascades to
+			// the projects it can reach. An unreachable member used to turn
+			// every tenant deletion into a 400 ("can not list projects under
+			// this tenant") even when the pivot itself held no projects.
+			clog.Error("Can not list projects under this tenant on cluster %s: %v", cluster.Name, err.Error())
+			continue
 		}
 		if len(projectList.Items) > 0 {
 			return admission.Warnings{
@@ -59,4 +72,13 @@ func DeleteWarnings(tenant *tenantv1.Tenant) (admission.Warnings, error) {
 		}
 	}
 	return nil, nil
+}
+
+// memberCanAnswer reports whether a member cluster can be expected to answer a
+// cache list in the admission path. Only a normal cluster with a client is
+// consulted; a member that is failed, processing or deleting would block or
+// error inside the webhook's 10s deadline.
+func memberCanAnswer(cluster *multicluster.FuzzyCluster) bool {
+	return cluster != nil && cluster.Client != nil && cluster.RawCluster != nil &&
+		cluster.RawCluster.Status.State != nil && *cluster.RawCluster.Status.State == clusterv1.ClusterNormal
 }
