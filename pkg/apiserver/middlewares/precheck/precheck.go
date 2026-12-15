@@ -28,8 +28,18 @@ import (
 
 // PreCheck do cluster health check, early return
 // if cluster if unhealthy
+//
+// The maintenance endpoints are exempt: retry and remove exist precisely for
+// clusters the multicluster manager does not know — an initFailed member never
+// entered the manager, and removing or re-running its takeover is the answer
+// — so a health check that reads the manager would refuse the two requests
+// whose whole purpose is that cluster. Authentication still applies to them;
+// only this health gate does not.
 func PreCheck() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if maintenancePath(c.FullPath()) {
+			return
+		}
 		cluster := fetchCluster(c)
 
 		clog.Debug("request path: %v, request cluster: %v", c.FullPath(), cluster)
@@ -43,6 +53,19 @@ func PreCheck() gin.HandlerFunc {
 			}
 		}
 	}
+}
+
+// maintenancePaths are the cluster-record maintenance endpoints served against
+// clusters that may not be in the manager. Matched on the route template gin
+// reports, so a query-string cluster name cannot slip past the gate.
+var maintenancePaths = map[string]bool{
+	"/api/v1/cube/clusters/:cluster/retry": true,
+	"/api/v1/cube/clusters/:cluster":       true,
+}
+
+// maintenancePath answers whether the request targets one of them.
+func maintenancePath(fullPath string) bool {
+	return maintenancePaths[fullPath]
 }
 
 // fetchCluster fetch cluster in request
