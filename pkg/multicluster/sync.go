@@ -150,6 +150,22 @@ func (m *SyncMgr) OnClusterDelete(obj interface{}) {
 func (m *SyncMgr) OnClusterUpdate(oldObj, newObj interface{}) {
 	oldCluster := oldObj.(*clusterv1.Cluster)
 	newCluster := newObj.(*clusterv1.Cluster)
+
+	// A namespace-grain member changes manager state with its capability level:
+	// L1 needs a client but no scout, while L2 attaches and starts one. The
+	// leader runs that transition; a subsidiary instance follows the level
+	// written on the record so its own manager makes the same L1/L2 choice.
+	if oldCluster.Spec.AccessScope == clusterv1.NamespaceScope || newCluster.Spec.AccessScope == clusterv1.NamespaceScope {
+		if oldCluster.Status.VerifiedLevel != newCluster.Status.VerifiedLevel {
+			key, err := ClusterWideKeyFunc(newObj)
+			if err != nil {
+				return
+			}
+			m.Worker.AddRateLimited(key)
+		}
+		return
+	}
+
 	initFailedState, ProcessingState := clusterv1.ClusterInitFailed, clusterv1.ClusterProcessing
 	if oldCluster.Status.State == &initFailedState &&
 		newCluster.Status.State == &ProcessingState {
@@ -182,6 +198,30 @@ func (m *SyncMgr) ReconcileCluster(key worker.QueueKey) error {
 			return nil
 		}
 		return err
+	}
+
+	// A namespace-grain member follows its capability level. Below L2 there is
+	// no warden to heartbeat, so attaching a scout would mark a working L1
+	// member abnormal after the wait timeout. L2 attaches the scout to the
+	// existing client (AddInternalClusterWithScoutOpts supports that transition)
+	// and starts it.
+	if cluster.Spec.AccessScope == clusterv1.NamespaceScope {
+		if cluster.Status.VerifiedLevel != clusterv1.LevelOperational || !m.isWithScout {
+			if err := AddInternalCluster(*cluster); err != nil {
+				clog.Error("add namespace-grain internal cluster %v failed: %v", cluster.Name, err)
+				return err
+			}
+			return nil
+		}
+		if err := AddInternalClusterWithScoutOpts(*cluster, m.ScoutInitialDelaySeconds, m.ScoutWaitTimeoutSeconds); err != nil {
+			clog.Error("add namespace-grain internal cluster %v failed: %v", cluster.Name, err)
+			return err
+		}
+		if err := ManagerImpl.ScoutFor(context.Background(), cluster.Name); err != nil {
+			clog.Error("scout for namespace-grain cluster %v failed: %v", cluster.Name, err)
+			return err
+		}
+		return nil
 	}
 
 	if m.isWithScout {

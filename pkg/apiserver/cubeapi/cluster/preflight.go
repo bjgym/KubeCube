@@ -18,8 +18,6 @@ package cluster
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -33,6 +31,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
+	"github.com/kubecube-io/kubecube/pkg/namespacegrain"
 	"github.com/kubecube-io/kubecube/pkg/utils/kubeconfig"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -45,11 +44,13 @@ type preflightObject struct {
 }
 
 // preflightProbes is the set of creates namespace-grain onboarding will perform
-// through the submitted credential. Each probe mirrors one step of the
-// namespace-scoped install set: a Role, a RoleBinding, and a Deployment. A
-// credential that cannot dry-run-create all three cannot complete onboarding,
-// and admission is the place that answer belongs — after it, the record would
-// land and the controller would loop on Forbidden forever (the sit-98 failure).
+// through the submitted credential. Each probe mirrors one kind of object the
+// namespace-scoped install set creates: a Role (with the exact rules the
+// controller will install), a RoleBinding, a ServiceAccount, a Secret and a
+// Deployment. A credential that cannot dry-run-create all of them cannot
+// complete onboarding, and admission is the place that answer belongs — after
+// it, the record would land and the controller would loop on Forbidden forever
+// (the sit-98 failure).
 //
 // The probes are deliberately NOT SelfSubjectAccessReviews. SSAR answers what
 // the authorizer would decide, and some authorizer chains answer it wrong: the
@@ -62,9 +63,7 @@ func preflightProbes(namespace string) []preflightObject {
 			name: "Role",
 			obj: &rbacv1.Role{
 				ObjectMeta: metav1.ObjectMeta{Name: "kubecube-preflight-role", Namespace: namespace},
-				Rules: []rbacv1.PolicyRule{{
-					APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"},
-				}},
+				Rules:      namespacegrain.RoleRules(),
 			},
 		},
 		{
@@ -75,6 +74,20 @@ func preflightProbes(namespace string) []preflightObject {
 				Subjects: []rbacv1.Subject{{
 					Kind: "ServiceAccount", Name: "default", Namespace: namespace,
 				}},
+			},
+		},
+		{
+			name: "ServiceAccount",
+			obj: &corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "kubecube-preflight-sa", Namespace: namespace},
+			},
+		},
+		{
+			name: "Secret",
+			obj: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "kubecube-preflight-secret", Namespace: namespace},
+				Type:       corev1.SecretTypeOpaque,
+				Data:       map[string][]byte{"probe": []byte("probe")},
 			},
 		},
 		{
@@ -118,61 +131,9 @@ func readAnchor(ctx context.Context, config *rest.Config, rawKubeConfig []byte, 
 	}
 	anchor.NamespaceUID = string(ns.UID)
 
-	anchor.ServiceAccountUID = serviceAccountUIDFromKubeConfig(rawKubeConfig, namespace)
+	anchor.ServiceAccountUID = kubeconfig.ServiceAccountUIDFromKubeConfig(rawKubeConfig, namespace)
 
 	return anchor, nil
-}
-
-// serviceAccountUIDFromKubeConfig extracts the identity uid from the credential
-// the kubeconfig carries. Bearer tokens for ServiceAccounts are JWTs whose
-// payload carries a `kubernetes.io` claim shaped like
-// {"namespace": ..., "serviceaccount": {"name": ..., "uid": ...}}; a credential
-// that is not a ServiceAccount token (a user certificate, for instance) has no
-// such claim and yields an empty uid, which is recorded as such: the anchor
-// keeps naming what it can see.
-func serviceAccountUIDFromKubeConfig(rawKubeConfig []byte, namespace string) string {
-	clientConfig, err := kubeconfig.LoadKubeConfigFromBytes(rawKubeConfig)
-	if err != nil {
-		return ""
-	}
-	token := ""
-	if clientConfig.BearerToken != "" {
-		token = clientConfig.BearerToken
-	} else if len(clientConfig.BearerTokenFile) > 0 {
-		return "" // a token file's contents are read on use, not here
-	}
-	if token == "" {
-		return ""
-	}
-	return serviceAccountUIDFromToken(token, namespace)
-}
-
-// serviceAccountUIDFromToken parses the ServiceAccount uid out of a JWT payload
-// when the token names the expected namespace. Any parse failure returns "".
-func serviceAccountUIDFromToken(token string, namespace string) string {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return ""
-	}
-	payload, err := decodeJWTSegment(parts[1])
-	if err != nil {
-		return ""
-	}
-	var claims struct {
-		KubernetesIO struct {
-			Namespace      string `json:"namespace"`
-			ServiceAccount struct {
-				UID string `json:"uid"`
-			} `json:"serviceaccount"`
-		} `json:"kubernetes.io"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return ""
-	}
-	if claims.KubernetesIO.Namespace != "" && namespace != "" && claims.KubernetesIO.Namespace != namespace {
-		return ""
-	}
-	return claims.KubernetesIO.ServiceAccount.UID
 }
 
 // clusterGrainPreflight verifies that the submitted credential can do what
@@ -287,6 +248,12 @@ func dryRunCreate(ctx context.Context, client kubernetes.Interface, obj interfac
 	case *rbacv1.RoleBinding:
 		_, err := client.RbacV1().RoleBindings(namespace).Create(ctx, o, dryRun)
 		return classifyPreflightErr("RoleBinding", err)
+	case *corev1.ServiceAccount:
+		_, err := client.CoreV1().ServiceAccounts(namespace).Create(ctx, o, dryRun)
+		return classifyPreflightErr("ServiceAccount", err)
+	case *corev1.Secret:
+		_, err := client.CoreV1().Secrets(namespace).Create(ctx, o, dryRun)
+		return classifyPreflightErr("Secret", err)
 	case *appsv1.Deployment:
 		_, err := client.AppsV1().Deployments(namespace).Create(ctx, o, dryRun)
 		return classifyPreflightErr("Deployment", err)
@@ -331,11 +298,6 @@ func namespaceUID(ctx context.Context, client kubernetes.Interface, namespace st
 		return "", err
 	}
 	return string(ns.UID), nil
-}
-
-// decodeJWTSegment decodes one base64url JWT segment without padding.
-func decodeJWTSegment(seg string) ([]byte, error) {
-	return base64.RawURLEncoding.DecodeString(seg)
 }
 
 // boolPtr is a small literal helper the CRD probe needs.

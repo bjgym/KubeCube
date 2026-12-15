@@ -21,6 +21,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/authorizer/rbac"
 	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/utils/access"
 	userinfo "k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 )
@@ -54,6 +55,12 @@ func NewAccess(clusterName string, userName string, operator string, apiGroup st
 }
 
 func (a *Access) AccessAllow(apiGroup string, resource string, operator string) bool {
+	// A namespace-grain member's credential cannot impersonate console users,
+	// so member RBAC cannot carry the user's identity. The pivot-side boundary
+	// is the platform administrator set; see access.NamespaceGrainUserAllowed.
+	if isNamespaceGrain, allowed := access.NamespaceGrainUserAllowed(a.Cluster, a.Name); isNamespaceGrain {
+		return allowed
+	}
 
 	auth := authorizer.AttributesRecord{
 		User:            &userinfo.DefaultInfo{Name: a.Name},

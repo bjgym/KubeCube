@@ -98,6 +98,11 @@ func (r *Validator) DeleteWarnings(project *tenantv1.Project) (admission.Warning
 	lbSelector := ownership.SpaceSelector(project.Name)
 
 	for _, cluster := range clusters {
+		if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster.Name); isNamespaceGrain {
+			// A namespace-grain member cannot list namespaces cluster-wide and
+			// its unowned namespace is not part of any project.
+			continue
+		}
 		namespaceList := v1.NamespaceList{}
 		if err := cluster.Client.Cache().List(ctx, &namespaceList, &client.ListOptions{LabelSelector: lbSelector}); err != nil {
 			clog.Error("Can not list namespaces under this project: %v", err.Error())

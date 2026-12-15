@@ -24,9 +24,15 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
+
+	"github.com/kubecube-io/kubecube/pkg/namespacegrain"
+	"github.com/kubecube-io/kubecube/pkg/utils/kubeconfig"
 )
 
 // forbiddenErr builds a real apierrors Forbidden so the classification is by
@@ -94,9 +100,9 @@ func TestServiceAccountUIDFromToken(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			got := serviceAccountUIDFromToken(tt.token, tt.namespace)
+			got := kubeconfig.ServiceAccountUIDFromToken(tt.token, tt.namespace)
 			if got != tt.want {
-				t.Errorf("serviceAccountUIDFromToken = %q, want %q", got, tt.want)
+				t.Errorf("ServiceAccountUIDFromToken = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -124,9 +130,9 @@ users:
   user:
     token: %s
 `, token)
-	got := serviceAccountUIDFromKubeConfig([]byte(kubeconfigYAML), "gym")
+	got := kubeconfig.ServiceAccountUIDFromKubeConfig([]byte(kubeconfigYAML), "gym")
 	if got != "02b4d575-ab74-4710-8a63-ea2bce4c275b" {
-		t.Errorf("serviceAccountUIDFromKubeConfig = %q, want the token's uid", got)
+		t.Errorf("ServiceAccountUIDFromKubeConfig = %q, want the token's uid", got)
 	}
 }
 
@@ -177,5 +183,45 @@ func TestClusterGrainPreflightNamesTheGrainOnForbidden(t *testing.T) {
 	err := clusterGrainPreflight(context.Background(), config)
 	if err == nil {
 		t.Fatal("clusterGrainPreflight() = nil, want a failure against an unreachable apiserver")
+	}
+}
+
+// TestNamespaceGrainPreflightProbesMatchTheInstallSet pins the probe set to
+// what the controller actually installs. The previous preflight probed a Role
+// with one ConfigMap rule while the controller installed a Role carrying a
+// non-resource-URL rule the API server refuses; admission accepted a grain the
+// controller could never finish. The Role probe now carries the exact rules the
+// controller builds, and every object kind the install set creates has a probe.
+func TestNamespaceGrainPreflightProbesMatchTheInstallSet(t *testing.T) {
+	probes := preflightProbes("gym")
+	seen := map[string]interface{}{}
+	for _, probe := range probes {
+		seen[probe.name] = probe.obj
+	}
+	for _, kind := range []string{"Role", "RoleBinding", "ServiceAccount", "Secret", "Deployment"} {
+		if _, ok := seen[kind]; !ok {
+			t.Errorf("namespace-grain preflight has no probe for %s, which the install set creates", kind)
+		}
+	}
+	role, ok := seen["Role"].(*rbacv1.Role)
+	if !ok {
+		t.Fatalf("Role probe has type %T", seen["Role"])
+	}
+	if len(role.Rules) != len(namespacegrain.RoleRules()) {
+		t.Fatalf("Role probe carries %d rules, install set carries %d", len(role.Rules), len(namespacegrain.RoleRules()))
+	}
+	for _, rule := range role.Rules {
+		if len(rule.NonResourceURLs) > 0 {
+			t.Errorf("Role probe carries non-resource URLs %q; a namespaced Role cannot apply to them", rule.NonResourceURLs)
+		}
+	}
+	if _, ok := seen["ServiceAccount"].(*corev1.ServiceAccount); !ok {
+		t.Errorf("ServiceAccount probe has type %T", seen["ServiceAccount"])
+	}
+	if _, ok := seen["Secret"].(*corev1.Secret); !ok {
+		t.Errorf("Secret probe has type %T", seen["Secret"])
+	}
+	if _, ok := seen["Deployment"].(*appsv1.Deployment); !ok {
+		t.Errorf("Deployment probe has type %T", seen["Deployment"])
 	}
 }

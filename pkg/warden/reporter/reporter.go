@@ -55,6 +55,12 @@ type Reporter struct {
 	// WaitSecond is readyz wait timeout
 	WaitSecond int
 
+	// SkipReadyWait tells the reporter to start reporting without waiting for
+	// local components to register a readiness check. A namespace-grain warden
+	// runs no local manager, webhook/auth server or sync manager, so nothing
+	// would register such a check; its readiness is the reporter being up.
+	SkipReadyWait bool
+
 	// LocalClusterKubeConfig is used for register cluster
 	LocalClusterKubeConfig string
 
@@ -100,18 +106,30 @@ func (r *Reporter) Initialize() error {
 
 // Run of reporter will block the goroutine util received stop signal
 func (r *Reporter) Run(stop <-chan struct{}) {
-	err := r.waitForReady()
-	if err != nil {
-		log.Fatal("warden start failed: %v", err)
+	if r.SkipReadyWait {
+		log.Info("namespace-grain warden: no local components to wait for")
+	} else {
+		err := r.waitForReady()
+		if err != nil {
+			log.Fatal("warden start failed: %v", err)
+		}
+		log.Info("all components ready, try to connect with pivot cluster")
 	}
 
-	log.Info("all components ready, try to connect with pivot cluster")
-
-	err = r.registerIfNeed(context.Background())
-	if err != nil {
-		log.Fatal("warden registerIfNeed failed: %v", err)
+	// A namespace-grain member is created on the pivot by the push onboarding
+	// path; its warden must not try to create the record again, and it does not
+	// receive a pivot credential at all (one in the managed namespace would be
+	// readable by the namespace owner). Heartbeats are the unauthenticated
+	// outbound channel and do not need the pivot client.
+	if r.PivotClient == nil {
+		log.Info("warden runs without a pivot client; cluster %v is registered by the pivot, skipping self-registration", r.Cluster)
+	} else {
+		err := r.registerIfNeed(context.Background())
+		if err != nil {
+			log.Fatal("warden registerIfNeed failed: %v", err)
+		}
+		log.Info("ensure cluster %v in control plane success", r.Cluster)
 	}
-	log.Info("ensure cluster %v in control plane success", r.Cluster)
 
 	r.reporting(stop)
 }

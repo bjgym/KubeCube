@@ -388,9 +388,14 @@ func AddInternalCluster(cluster clusterv1.Cluster) error {
 }
 
 func addInternalCluster(cluster clusterv1.Cluster, withScout bool, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds int) error {
-	_, err := ManagerImpl.Get(cluster.Name)
-	if err == nil {
-		// return Immediately if active internal cluster exist
+	if existing, err := ManagerImpl.Get(cluster.Name); err == nil {
+		// An existing cluster keeps its client; a later grain change may still
+		// ask for a scout it did not have, which is the L1 -> L2 transition of a
+		// namespace-grain member. Attach it rather than returning as if the
+		// request had been served by the original add.
+		if withScout && existing.Scout == nil {
+			return ManagerImpl.attachScout(cluster.Name, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds)
+		}
 		return nil
 	}
 
@@ -413,4 +418,51 @@ func addInternalCluster(cluster clusterv1.Cluster, withScout bool, scoutInitialD
 	}
 
 	return nil
+}
+
+// attachScout gives an existing internal cluster the scout it did not have.
+//
+// L1 of a namespace-grain member is recorded as the client being available;
+// asking for a scout is L2 and happens on a later reconcile, when the original
+// add has already returned. The lock is held across the check and the
+// assignment because readers take the same read lock through Get.
+func (m *MultiClustersMgr) attachScout(cluster string, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds int) error {
+	m.Lock()
+	defer m.Unlock()
+
+	c, ok := m.Clusters[cluster]
+	if !ok {
+		return fmt.Errorf("add: internal cluster %s does not exist", cluster)
+	}
+	if c.Scout != nil {
+		return nil
+	}
+	localCluster, ok := m.Clusters[constants.LocalCluster]
+	if !ok || localCluster.Client == nil {
+		return fmt.Errorf("add: the local cluster is not available for the scout of %s", cluster)
+	}
+	c.Scout = scout.NewScout(cluster, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds, localCluster.Client.Direct(), c.StopCh)
+	return nil
+}
+
+// NamespaceGrainOf names the managed namespace when the named cluster is a
+// namespace-grain member.
+//
+// It reads the membership record through the unfiltered cluster list on purpose:
+// the health check in Get would make a grain disappear from the guards and the
+// authorization maps the moment its heartbeat stops, which is exactly when a
+// request must still be refused at the pivot. An unknown cluster, or one with
+// the default cluster grain, answers false.
+func NamespaceGrainOf(cluster string) (string, bool) {
+	for _, internal := range Interface().ListClustersByType(AllCluster) {
+		if internal == nil || internal.Name != cluster || internal.RawCluster == nil {
+			continue
+		}
+		spec := internal.RawCluster.Spec
+		if spec.AccessScope != clusterv1.NamespaceScope || spec.ManagedNamespace == "" {
+			return "", false
+		}
+		return spec.ManagedNamespace, true
+	}
+	return "", false
 }

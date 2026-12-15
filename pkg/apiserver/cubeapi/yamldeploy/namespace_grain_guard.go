@@ -22,22 +22,29 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
+	"github.com/kubecube-io/kubecube/pkg/utils/access"
 )
 
 // namespaceGrainDeployGuard refuses a YAML deploy against a namespace-grain
-// member for any object the grain does not cover: an object naming another
-// namespace, and an object with no namespace at all (a cluster-scoped custom
-// resource, a Namespace object, a ClusterRole). The member's own RBAC would
-// refuse the same request; the guard answers with the grain before the member
-// is dialed, per object, so one bad object names itself instead of failing the
-// batch with a foreign 403.
-func namespaceGrainDeployGuard(clusterName string, objects []unstructured.Unstructured) error {
-	member, err := multicluster.Interface().Get(clusterName)
-	if err != nil || member.RawCluster == nil || member.RawCluster.Spec.AccessScope != "namespace" {
+// member for a caller or object the grain does not cover: a caller who is not a
+// platform administrator, an object naming another namespace, and an object
+// with no namespace at all (a cluster-scoped custom resource, a Namespace
+// object, a ClusterRole). The member's own credential cannot impersonate the
+// console user, so the caller check happens at the pivot; the object checks
+// answer with the grain before the member is dialed, per object, so one bad
+// object names itself instead of failing the batch with a foreign 403.
+func namespaceGrainDeployGuard(clusterName, username string, objects []unstructured.Unstructured) error {
+	managed, isNamespaceGrain := multicluster.NamespaceGrainOf(clusterName)
+	if !isNamespaceGrain {
 		// Unknown cluster, or a cluster-grain member: the normal paths answer.
 		return nil
 	}
-	managed := member.RawCluster.Spec.ManagedNamespace
+	if !access.IsPlatformAdminUser(username) {
+		return fmt.Errorf(
+			"namespace-grain member %q can only be operated from the console by a platform administrator: "+
+				"its credential holds namespace-only permissions and cannot impersonate console users",
+			clusterName)
+	}
 
 	for i := range objects {
 		obj := &objects[i]

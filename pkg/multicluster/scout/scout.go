@@ -248,7 +248,11 @@ func (s *Scout) illWarden(ctx context.Context) {
 // isDisconnected determines the health of the cluster
 // todo: consider use release do that
 func isDisconnected(cluster *v1.Cluster, waitTimeoutSecond int) bool {
-	clog.Debug("cluster %v, status: %v, time now: %v", cluster.Name, *cluster.Status.State, time.Now().String())
+	state := ""
+	if cluster.Status.State != nil {
+		state = string(*cluster.Status.State)
+	}
+	clog.Debug("cluster %v, status: %v, time now: %v", cluster.Name, state, time.Now().String())
 
 	// has no LastHeartbeat return directly
 	if cluster.Status.LastHeartbeat == nil {

@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	userinfo "k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
@@ -136,6 +137,20 @@ func NewHandler() *handler {
 	h.Interface = rbac.NewDefaultResolver(constants.LocalCluster)
 	h.Client = clients.Interface().Kubernetes(constants.LocalCluster)
 	return h
+}
+
+// rejectNamespaceGrainSpace refuses the tenancy space/quota endpoints for a
+// namespace-grain member. Its namespace is owned by the external credential,
+// not adopted into a KubeCube tenant/project, and the credential holds no
+// permission to create namespaces or quotas at cluster scope; a clear refusal
+// is better than a raw Forbidden from a cluster-wide cache list.
+func rejectNamespaceGrainSpace(c *gin.Context, cluster string) bool {
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); !isNamespaceGrain {
+		return false
+	}
+	response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+		"namespace-grain member %q is managed through its submitted namespace credential; space onboarding, release and quota management do not apply to it", cluster))
+	return true
 }
 
 // getClusterInfo get cluster details by cluster name
@@ -477,6 +492,45 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 
 	// search in every cluster
 	for _, cluster := range clusters {
+		if raw := cluster.RawCluster; raw != nil && raw.Spec.AccessScope == clusterv1.NamespaceScope {
+			// A namespace-grain credential cannot list namespaces or quotas
+			// cluster-wide, so the usual inventory calls would return Forbidden
+			// and take the entire namespace page down. The grain has exactly one
+			// namespace; read it directly. It is unowned, so like any unowned
+			// namespace it is shown only to platform administrators, who are the
+			// only callers allowed to operate the member.
+			if !userv1.IsPlatformAdmin(user) || len(tenantList) > 0 {
+				continue
+			}
+			managed := raw.Spec.ManagedNamespace
+			if managed == "" {
+				continue
+			}
+			if fuzzyName != "" && !strings.Contains(managed, fuzzyName) {
+				continue
+			}
+			clusterName := raw.Annotations[constants.CubeCnAnnotation]
+			if len(clusterName) == 0 {
+				clusterName = cluster.Name
+			}
+			ns := v1.Namespace{}
+			if err := cluster.Client.Direct().Get(ctx, types.NamespacedName{Name: managed}, &ns); err != nil {
+				clog.Warn("read managed namespace %v of namespace-grain cluster %v: %v", managed, cluster.Name, err)
+				continue
+			}
+			if !ns.DeletionTimestamp.IsZero() {
+				continue
+			}
+			items = append(items, respBody{
+				Namespace:     managed,
+				Cluster:       cluster.Name,
+				ClusterName:   clusterName,
+				Unmanaged:     true,
+				NamespaceBody: ns,
+			})
+			continue
+		}
+
 		cli := cluster.Client
 		nsList, err := listFunc(cli) // these namespaces contain project ns and ns under project
 		if err != nil {
@@ -484,7 +538,10 @@ func (h *handler) getSubNamespaces(c *gin.Context) {
 			return
 		}
 
-		clusterName := cluster.RawCluster.Annotations[constants.CubeCnAnnotation]
+		clusterName := cluster.Name
+		if cluster.RawCluster != nil {
+			clusterName = cluster.RawCluster.Annotations[constants.CubeCnAnnotation]
+		}
 		if len(clusterName) == 0 {
 			clusterName = cluster.Name
 		}
@@ -774,6 +831,28 @@ func (h *handler) addCluster(c *gin.Context) {
 		return
 	}
 
+	// The Cluster CRD has a status subresource: the anchor written on the
+	// object above is discarded by Create. Write it in a separate status update
+	// so the record carries the identity it was admitted against. The controller
+	// backfills the same triple if this update is lost to a race.
+	if anchor != nil {
+		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			fresh := &clusterv1.Cluster{}
+			if err := h.Direct().Get(c.Request.Context(), client.ObjectKey{Name: cluster.Name}, fresh); err != nil {
+				return err
+			}
+			if fresh.Status.Anchor != nil && fresh.Status.Anchor.NamespaceUID != "" {
+				return nil
+			}
+			fresh.Status.Anchor = anchor
+			fresh.Status.VerifiedLevel = clusterv1.LevelRecorded
+			return h.Direct().Status().Update(c.Request.Context(), fresh)
+		})
+		if err != nil {
+			clog.Warn("persist namespace-grain anchor for cluster %v failed (the controller will retry): %v", cluster.Name, err)
+		}
+	}
+
 	response.SuccessJsonReturn(c, "success")
 }
 
@@ -875,6 +954,10 @@ func (h *handler) createNsAndQuota(c *gin.Context) {
 	username := c.GetString(constants.UserName)
 	cli := clients.Interface().Kubernetes(data.Cluster)
 	ctx := c.Request.Context()
+
+	if rejectNamespaceGrainSpace(c, data.Cluster) {
+		return
+	}
 
 	if data.Space == nil {
 		response.FailReturn(c, errcode.InvalidBodyFormat)
@@ -1068,6 +1151,10 @@ func (h *handler) onboardNamespace(c *gin.Context) {
 
 	ctx := c.Request.Context()
 	username := c.GetString(constants.UserName)
+
+	if rejectNamespaceGrainSpace(c, data.Cluster) {
+		return
+	}
 
 	// Onboarding hands the namespace and everything already in it to the
 	// project's members. Creating a space only hands out a new one, which is why
@@ -1291,6 +1378,10 @@ func (h *handler) offboardNamespace(c *gin.Context) {
 		return
 	}
 
+	if rejectNamespaceGrainSpace(c, data.Cluster) {
+		return
+	}
+
 	cli := clients.Interface().Kubernetes(data.Cluster)
 	if cli == nil {
 		response.FailReturn(c, errcode.ClusterNotFoundError(data.Cluster))
@@ -1436,6 +1527,9 @@ func (h *handler) getCubeResourceQuota(c *gin.Context) {
 	if len(cs) == 0 {
 		clusters = multicluster.Interface().ListClustersNameByType(multicluster.AllCluster)
 	}
+	// Namespace-grain members hold no tenant/project quotas and their credential
+	// cannot list cluster-wide, so they are not part of this aggregation.
+	clusters = filterNamespaceGrainClusters(clusters)
 
 	if len(ts) == 0 {
 		tenants = nil

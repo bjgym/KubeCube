@@ -81,7 +81,7 @@ func (h *Handler) Deploy(c *gin.Context) {
 	// A namespace-grain member may only receive objects inside its managed
 	// namespace; a YAML deploy that names any other namespace — or none at
 	// all — answers here with the grain, not with the member's raw Forbidden.
-	if err := namespaceGrainDeployGuard(clusterName, objs.Objects); err != nil {
+	if err := namespaceGrainDeployGuard(clusterName, username, objs.Objects); err != nil {
 		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
 		return
 	}
@@ -168,8 +168,15 @@ func createResource(cluster *multicluster.FuzzyCluster, mgrClient mgrclient.Clie
 
 	// Impersonation moves from an HTTP header the rest client carried to the
 	// config the client is built from: same effect, one mechanism, and it
-	// works with the controller-runtime client the doorway wraps.
-	cfg := resources.ImpersonatedConfig(cluster.Config, username)
+	// works with the controller-runtime client the doorway wraps. A
+	// namespace-grain credential cannot impersonate users (the permission is
+	// cluster-scoped), so that grain writes as the stored credential instead;
+	// namespaceGrainDeployGuard already restricted the caller to a platform
+	// administrator.
+	cfg := cluster.Config
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster.Name); !isNamespaceGrain {
+		cfg = resources.ImpersonatedConfig(cluster.Config, username)
+	}
 
 	options := []ctrlclient.CreateOption{}
 	if dryRun == "true" {

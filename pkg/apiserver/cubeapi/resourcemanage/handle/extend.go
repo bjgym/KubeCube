@@ -78,7 +78,9 @@ func (e *ExtendHandler) ExtendHandle(c *gin.Context) {
 	// The namespace-grain guard: the extend URL always names a namespace, so
 	// the check is the managed-namespace match. The resourceType segment is
 	// folded in so a cluster-scoped read smuggled as a type still refuses.
-	if err := namespaceGrainGuard(cluster, strings.Join([]string{namespace, resourceType, resourceName}, "/")); err != nil {
+	username := c.GetString(constants.UserName)
+	guardURL := strings.Join([]string{"/api/v1/namespaces", namespace, resourceType, resourceName}, "/")
+	if err := namespaceGrainGuard(cluster, guardURL, username); err != nil {
 		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
 		return
 	}
@@ -89,9 +91,6 @@ func (e *ExtendHandler) ExtendHandle(c *gin.Context) {
 		response.FailReturn(c, errcode.ClusterNotFoundError(cluster))
 		return
 	}
-	// get user info
-	username := c.GetString(constants.UserName)
-
 	extendCtx := ExtendContext{
 		Cluster:                  cluster,
 		Namespace:                namespace,
@@ -128,6 +127,11 @@ func (e *ExtendHandler) ExtendHandle(c *gin.Context) {
 func GetPodContainerLog(c *gin.Context) {
 	cluster := c.Param("cluster")
 	namespace := c.Param("namespace")
+	username := c.GetString(constants.UserName)
+	if err := namespaceGrainGuard(cluster, "/api/v1/namespaces/"+namespace+"/pods/"+c.Param("resourceName"), username); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
+		return
+	}
 	condition := parseQueryParams(c)
 	// k8s client
 	client := clients.Interface().Kubernetes(cluster)
@@ -136,7 +140,6 @@ func GetPodContainerLog(c *gin.Context) {
 		return
 	}
 	// access
-	username := c.GetString(constants.UserName)
 	access := resources.NewSimpleAccess(cluster, username, namespace)
 	if allow := access.AccessAllow("", "pods", "list"); !allow {
 		response.FailReturn(c, errcode.ForbiddenErr)
@@ -150,6 +153,11 @@ func GetPodContainerLog(c *gin.Context) {
 func GetProxyPodContainerLog(c *gin.Context) {
 	cluster := c.Param("cluster")
 	namespace := c.Param("namespace")
+	username := c.GetString(constants.UserName)
+	if err := namespaceGrainGuard(cluster, "/api/v1/namespaces/"+namespace+"/pods/"+c.Param("resourceName"), username); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
+		return
+	}
 	condition := parseQueryParams(c)
 	// k8s client
 	client := clients.Interface().Kubernetes(cluster)
@@ -158,7 +166,6 @@ func GetProxyPodContainerLog(c *gin.Context) {
 		return
 	}
 	// access
-	username := c.GetString(constants.UserName)
 	access := resources.NewSimpleAccess(cluster, username, namespace)
 	if allow := access.AccessAllow("", "pods", "list"); !allow {
 		response.FailReturn(c, errcode.ForbiddenErr)

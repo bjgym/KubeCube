@@ -41,21 +41,7 @@ type Warden struct {
 }
 
 func NewWardenWithOpts(opts *Config) *Warden {
-	pivotClient, err := makePivotClient(opts)
-	if err != nil {
-		clog.Fatal("init pivot client failed: %v", err)
-	}
-
 	w := new(Warden)
-
-	w.Server = &server.Server{
-		JwtSecret:              opts.JwtSecret,
-		BindAddr:               opts.Addr,
-		Port:                   opts.Port,
-		TlsKey:                 opts.TlsKey,
-		TlsCert:                opts.TlsCert,
-		LocalClusterKubeConfig: opts.LocalClusterKubeConfig,
-	}
 
 	w.Reporter = &reporter.Reporter{
 		Cluster:                opts.Cluster,
@@ -65,21 +51,42 @@ func NewWardenWithOpts(opts *Config) *Warden {
 		PeriodSecond:           opts.PeriodSecond,
 		WaitSecond:             opts.WaitSecond,
 		LocalClusterKubeConfig: opts.LocalClusterKubeConfig,
-		PivotClient:            pivotClient,
 	}
 
 	// Namespace scope gates every cluster-grain subsystem with the same
 	// launch-flag pattern the pivot's own warden uses (in-member-cluster=false):
 	// the subsystems stay mounted in the type, nil at runtime, so a namespace
 	// warden is a restricted run of the same binary rather than a dialect.
-	// Registration, heartbeat and capability collection live in the Reporter,
-	// which is the one subsystem a namespace-grain credential can drive.
+	//
+	// The namespace-grain warden also runs no auth proxy, no TLS listener and
+	// no pivot client: its cluster record is created by the pivot's onboarding
+	// path, and its only traffic is the outbound heartbeat (with capability
+	// collection) handled by the Reporter. In particular, neither the pivot
+	// admin kubeconfig nor the platform JWT secret is placed in a namespace the
+	// grain's owner can read.
 	if opts.NamespaceScope() {
-		clog.Info("warden runs in namespace mode: registration, heartbeat and capability collection only")
+		clog.Info("warden runs in namespace mode: heartbeat and capability collection only")
+		w.Server = nil
 		w.LocalCtrl = nil
 		w.SyncCtrl = nil
+		w.Reporter.SkipReadyWait = true
 		utils.Cluster = opts.Cluster
 		return w
+	}
+
+	pivotClient, err := makePivotClient(opts)
+	if err != nil {
+		clog.Fatal("init pivot client failed: %v", err)
+	}
+	w.Reporter.PivotClient = pivotClient
+
+	w.Server = &server.Server{
+		JwtSecret:              opts.JwtSecret,
+		BindAddr:               opts.Addr,
+		Port:                   opts.Port,
+		TlsKey:                 opts.TlsKey,
+		TlsCert:                opts.TlsCert,
+		LocalClusterKubeConfig: opts.LocalClusterKubeConfig,
 	}
 
 	w.LocalCtrl = &localmgr.LocalManager{
@@ -119,9 +126,11 @@ func (w Warden) Initialize() error {
 		}
 	}
 
-	err = w.Server.Initialize()
-	if err != nil {
-		return err
+	if w.Server != nil {
+		err = w.Server.Initialize()
+		if err != nil {
+			return err
+		}
 	}
 
 	if w.LocalCtrl != nil {
@@ -143,7 +152,9 @@ func (w *Warden) Run(stop <-chan struct{}) {
 		go w.LocalCtrl.Run(stop)
 	}
 
-	go w.Server.Run(stop)
+	if w.Server != nil {
+		go w.Server.Run(stop)
+	}
 
 	if w.SyncCtrl != nil {
 		go w.SyncCtrl.Run(stop)

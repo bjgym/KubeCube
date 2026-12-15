@@ -142,20 +142,28 @@ func (h *ProxyHandler) ProxyHandle(c *gin.Context) {
 	// http request params
 	cluster := c.Param("cluster")
 	proxyUrl := c.Param("url")
-	// The namespace-grain guard runs before anything the member would see: a
-	// request outside a namespace-grain member's grant answers here, with the
-	// grain, instead of surfacing the member's raw Forbidden.
-	if err := namespaceGrainGuard(cluster, proxyUrl); err != nil {
-		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
-		return
-	}
 	username := c.GetString(constants.UserName)
 	if len(username) == 0 {
 		clog.Warn("username is empty")
 	}
+	// The namespace-grain guard runs before anything the member would see: a
+	// request outside a namespace-grain member's grant answers here, with the
+	// grain, instead of surfacing the member's raw Forbidden.
+	if err := namespaceGrainGuard(cluster, proxyUrl, username); err != nil {
+		response.FailReturn(c, errcode.CustomReturn(http.StatusForbidden, err.Error()))
+		return
+	}
+	_, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster)
 	condition := parseQueryParams(c)
 	converterContext := filter.ConverterContext{}
-	c.Request.Header.Set(constants.ImpersonateUserKey, username)
+	if isNamespaceGrain {
+		// A namespace-grain credential cannot impersonate users (the permission
+		// is cluster-scoped), so the request runs as the stored credential. The
+		// guard above restricted callers to platform administrators.
+		stripImpersonationHeaders(c.Request.Header)
+	} else {
+		c.Request.Header.Set(constants.ImpersonateUserKey, username)
+	}
 	internalCluster, err := multicluster.Interface().Get(cluster)
 	if err != nil {
 		response.FailReturn(c, errcode.BadRequest(err))
@@ -178,12 +186,17 @@ func (h *ProxyHandler) ProxyHandle(c *gin.Context) {
 		return
 	}
 
-	allowed, err := belongs.RelationshipDetermine(context.Background(), internalCluster.Client, proxyUrl, username)
-	if err != nil {
-		clog.Warn(err.Error())
-	} else if !allowed {
-		response.FailReturn(c, errcode.ForbiddenErr)
-		return
+	if !isNamespaceGrain {
+		// Namespace-grain members are authorized by the guard above; their
+		// member clusters have no KubeCube User objects for the relationship
+		// resolver to consult. Cluster-grain keeps its existing ownership check.
+		allowed, err := belongs.RelationshipDetermine(context.Background(), internalCluster.Client, proxyUrl, username)
+		if err != nil {
+			clog.Warn(err.Error())
+		} else if !allowed {
+			response.FailReturn(c, errcode.ForbiddenErr)
+			return
+		}
 	}
 
 	// create director

@@ -43,6 +43,11 @@ func DeleteWarnings(tenant *tenantv1.Tenant) (admission.Warnings, error) {
 	// check if exist related project
 	projectList := tenantv1.ProjectList{}
 	for _, cluster := range clusters {
+		if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster.Name); isNamespaceGrain {
+			// A namespace-grain member holds no tenant-managed projects and its
+			// credential cannot list projects cluster-wide.
+			continue
+		}
 		if err := cluster.Client.Cache().List(ctx, &projectList, client.MatchingLabels{constants.TenantLabel: tenant.Name}); err != nil {
 			clog.Error("Can not list projects under this tenant: %v", err.Error())
 			return nil, fmt.Errorf("can not list projects under this tenant")

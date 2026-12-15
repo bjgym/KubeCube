@@ -576,23 +576,31 @@ func GetKubeConfig(c *gin.Context) {
 			response.FailReturn(c, errcode.BadRequest(fmt.Errorf("cluster %v not found", clusterName)))
 			return
 		}
+		if raw := fuzzyCluster.RawCluster; raw != nil && raw.Spec.AccessScope == clusterv1.NamespaceScope {
+			response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest,
+				"a namespace-grain member's credential has namespace-only permissions and cannot impersonate console users, so the platform cannot issue a kubectl kubeconfig or CloudShell for it; use the submitted kubeconfig with its context namespace"))
+			return
+		}
 		clusters = map[string]*multicluster.FuzzyCluster{clusterName: fuzzyCluster}
 	}
 
 	cms := make([]*kubeconfig.ConfigMeta, 0, len(clusters))
 
 	for _, cluster := range clusters {
+		// A namespace-grain member has no user-impersonating auth proxy: the
+		// warden runs without the platform JWT secret and TLS listener, and the
+		// namespace credential cannot impersonate console users. A kubeconfig
+		// pointing at the cluster-grain auth proxy would only fail to connect.
+		// Downloaded kubeconfigs and CloudShell therefore omit namespace-grain
+		// members; the submitted kubeconfig already is the user's access path.
+		if raw := cluster.RawCluster; raw != nil && raw.Spec.AccessScope == clusterv1.NamespaceScope {
+			continue
+		}
 		cm := &kubeconfig.ConfigMeta{
 			Cluster: cluster.Name,
 			Config:  cluster.Config,
 			User:    user,
 			Token:   token,
-		}
-		// A namespace-grain member's context pins to its managed namespace:
-		// the kubeconfig a shell downloads must not reach past the grain's
-		// grant, and kubectl defaults its namespace from the context.
-		if raw := cluster.RawCluster; raw != nil && raw.Spec.AccessScope == clusterv1.NamespaceScope {
-			cm.Namespace = raw.Spec.ManagedNamespace
 		}
 		// set auth proxy server address
 		// todo: make port settable

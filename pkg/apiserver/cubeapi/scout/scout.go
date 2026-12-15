@@ -51,7 +51,9 @@ func Scout(c *gin.Context) {
 		return
 	}
 
-	if internalCluster != nil {
+	if internalCluster != nil && internalCluster.Scout != nil {
+		// An L1 namespace-grain member is registered without a scout; a stray
+		// heartbeat must not dereference a nil scout and take cube down.
 		// use goroutine to fast return
 		go func() {
 			// send warden info to scout receiver

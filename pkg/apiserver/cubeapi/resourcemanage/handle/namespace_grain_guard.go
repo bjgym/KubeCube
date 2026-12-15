@@ -18,18 +18,24 @@ package resourcemanage
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/kubecube-io/kubecube/pkg/conversion"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
+	"github.com/kubecube-io/kubecube/pkg/utils/access"
 )
 
 // namespaceGrainGuard is the pivot-side gate for namespace-grain members.
 //
-// Enforcement against a namespace-grain member is already guaranteed by the
-// member's own RBAC — its stored credential holds no verbs outside the managed
-// namespace, and every proxied request carries it. This guard exists for
-// clarity and defense-in-depth, not for safety:
+// A namespace-grain member's stored credential holds no verbs outside the
+// managed namespace, and every operation executed with it is bounded by that
+// Role. What this guard adds is the part the member credential cannot enforce:
+// the member cannot impersonate console users (that permission is cluster
+// scoped), so the grain has no member-side per-user RBAC. The pivot-side
+// boundary is therefore the platform administrator set — see
+// access.NamespaceGrainUserAllowed. In addition, the guard answers the grain's
+// structural limits:
 //
 //   - a URL naming another namespace answers at the pivot with the grain, not
 //     with the member's raw Forbidden;
@@ -44,17 +50,18 @@ import (
 // what this guard checks. A parse failure is a refusal, never a pass-through:
 // on a namespace-grain member, an URL the guard cannot reason about is one the
 // grain's grant does not cover.
-func namespaceGrainGuard(cluster, url string) error {
-	member, err := multicluster.Interface().Get(cluster)
-	if err != nil {
-		// Unknown cluster is the proxy's normal failure path; let it answer.
+func namespaceGrainGuard(cluster, url, username string) error {
+	managed, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster)
+	if !isNamespaceGrain {
+		// Unknown cluster, or a cluster-grain member: the normal paths answer.
 		return nil
 	}
-	raw := member.RawCluster
-	if raw == nil || raw.Spec.AccessScope != "namespace" {
-		return nil
+	if !access.IsPlatformAdminUser(username) {
+		return fmt.Errorf(
+			"namespace-grain member %q can only be operated from the console by a platform administrator: "+
+				"its credential holds namespace-only permissions and cannot impersonate console users",
+			cluster)
 	}
-	managed := raw.Spec.ManagedNamespace
 
 	_, isNamespaced, _, err := conversion.ParseURL(url)
 	if err != nil {
@@ -82,4 +89,21 @@ func namespaceFromURL(url string) string {
 		}
 	}
 	return ""
+}
+
+// stripImpersonationHeaders removes every impersonation header from a request
+// before it is forwarded to a namespace-grain member.
+//
+// The auth middleware stamps the console user's Impersonate-User onto every
+// request; a namespace-grain credential cannot exercise that impersonation (the
+// permission is cluster-scoped), so forwarding it turns every console request
+// into a 403. The guard has already established which grain this is and that
+// the caller may use it; the request executes as the stored credential, whose
+// Role is the member-side boundary.
+func stripImpersonationHeaders(header http.Header) {
+	for key := range header {
+		if strings.HasPrefix(strings.ToLower(key), "impersonate-") {
+			header.Del(key)
+		}
+	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/multicluster/client"
 	"github.com/kubecube-io/kubecube/pkg/multicluster/client/fake"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/kubeconfig"
 )
 
 var _ Manager = &FakerManagerImpl{}
@@ -119,10 +120,18 @@ func (m *FakerManagerImpl) FuzzyCopy() map[string]*FuzzyCluster {
 
 	clusters := make(map[string]*FuzzyCluster)
 	for name, v := range m.Clusters {
-		clusters[name] = &FuzzyCluster{
+		fuzzy := &FuzzyCluster{
 			Name:   name,
 			Client: v.Client,
+			Config: v.Config,
 		}
+		if v.RawCluster != nil {
+			fuzzy.RawCluster = v.RawCluster
+			if cfg, err := kubeconfig.LoadKubeConfigFromBytes(v.RawCluster.Spec.KubeConfig); err == nil {
+				fuzzy.Config = cfg
+			}
+		}
+		clusters[name] = fuzzy
 	}
 
 	return clusters
@@ -155,8 +164,8 @@ func (m *FakerManagerImpl) ListClustersByType(t clusterType) []*InternalCluster 
 	defer m.RUnlock()
 
 	var clusters []*InternalCluster
-	for _, v := range m.Clusters {
-		if v.Type == t {
+	for name, v := range m.Clusters {
+		if v.Type == t || (t == AllCluster && name != constants.LocalCluster) {
 			clusters = append(clusters, v)
 		}
 	}
@@ -169,8 +178,8 @@ func (m *FakerManagerImpl) ListClustersNameByType(t clusterType) []string {
 	defer m.RUnlock()
 
 	var clusterNames []string
-	for _, v := range m.Clusters {
-		if v.Type == t {
+	for name, v := range m.Clusters {
+		if v.Type == t || (t == AllCluster && name != constants.LocalCluster) {
 			clusterNames = append(clusterNames, v.Name)
 		}
 	}

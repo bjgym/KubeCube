@@ -56,6 +56,15 @@ func MemberConfig(cluster, owner, sessionUID string) (*rest.Config, error) {
 	if internal == nil || internal.Config == nil {
 		return nil, fmt.Errorf("the cluster %q holds no client configuration", cluster)
 	}
+	// Agent sessions assume member-side RBAC decides what the session owner may
+	// do, and add the session's marker group for member webhooks. A
+	// namespace-grain credential cannot impersonate users (cluster-scoped
+	// permission) and its member carries no KubeCube webhooks or session
+	// machinery, so forwarding the owner's name would simply 403. Refuse the
+	// surface explicitly until the grain has its own agent authorization model.
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); isNamespaceGrain {
+		return nil, fmt.Errorf("the cluster %q is a namespace-grain member; agent sessions are not available for namespace-grain members", cluster)
+	}
 
 	config := rest.CopyConfig(internal.Config)
 	config.Impersonate = rest.ImpersonationConfig{UserName: owner}

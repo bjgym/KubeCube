@@ -17,9 +17,19 @@ limitations under the License.
 package resourcemanage
 
 import (
+	"net/http"
+	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
+	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
+	"github.com/kubecube-io/kubecube/pkg/clients"
+	"github.com/kubecube-io/kubecube/pkg/multicluster"
+	mcfake "github.com/kubecube-io/kubecube/pkg/multicluster/client/fake"
 )
 
 // The guard reads the member through multicluster.Interface(); standing up the
@@ -70,5 +80,90 @@ func TestNamespaceGrainGuardRefusesForeignAndClusterScoped(t *testing.T) {
 
 func multiclusterInterfaceUnknownClusterPasses() bool {
 	// namespaceGrainGuard with an unresolvable cluster name returns nil.
-	return namespaceGrainGuard("cluster-that-does-not-exist", "api/v1/namespaces/x/pods") == nil
+	return namespaceGrainGuard("cluster-that-does-not-exist", "api/v1/namespaces/x/pods", "admin") == nil
+}
+
+func setupNamespaceGrainGuardTest(t *testing.T) {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+	if err := clusterv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add cluster scheme: %v", err)
+	}
+	if err := userv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add user scheme: %v", err)
+	}
+	multicluster.InitFakeMultiClusterMgrWithOpts(&mcfake.Options{
+		Scheme: scheme,
+		Objs: []client.Object{
+			&userv1.User{
+				ObjectMeta: metav1.ObjectMeta{Name: "root"},
+				Status:     userv1.UserStatus{PlatformAdmin: true},
+			},
+			&userv1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}},
+		},
+	})
+	clients.InitCubeClientSetWithOpts(nil)
+
+	fakeMgr, ok := multicluster.Interface().(*multicluster.FakerManagerImpl)
+	if !ok {
+		t.Fatalf("expected fake multicluster manager, got %T", multicluster.Interface())
+	}
+	fakeMgr.Clusters["sit-98"] = &multicluster.InternalCluster{
+		Name: "sit-98",
+		RawCluster: &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "sit-98"},
+			Spec: clusterv1.ClusterSpec{
+				AccessScope:      clusterv1.NamespaceScope,
+				ManagedNamespace: "gym",
+			},
+		},
+	}
+	fakeMgr.Clusters["ordinary"] = &multicluster.InternalCluster{
+		Name: "ordinary",
+		RawCluster: &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "ordinary"},
+			Spec:       clusterv1.ClusterSpec{AccessScope: clusterv1.ClusterScope},
+		},
+	}
+}
+
+func TestNamespaceGrainGuardEnforcesAdminAndNamespace(t *testing.T) {
+	setupNamespaceGrainGuardTest(t)
+
+	if err := namespaceGrainGuard("ordinary", "/api/v1/nodes", "alice"); err != nil {
+		t.Errorf("cluster-grain member must keep its existing path, got %v", err)
+	}
+	if err := namespaceGrainGuard("sit-98", "/api/v1/namespaces/gym/pods", "root"); err != nil {
+		t.Errorf("platform admin in the managed namespace must pass, got %v", err)
+	}
+	if err := namespaceGrainGuard("sit-98", "/api/v1/namespaces/gym/pods", "alice"); err == nil || !strings.Contains(err.Error(), "platform administrator") {
+		t.Errorf("tenant user must be refused by the pivot-side boundary, got %v", err)
+	}
+	if err := namespaceGrainGuard("sit-98", "/api/v1/namespaces/other/pods", "root"); err == nil || !strings.Contains(err.Error(), "only manages namespace") {
+		t.Errorf("foreign namespace must be refused, got %v", err)
+	}
+	if err := namespaceGrainGuard("sit-98", "/api/v1/nodes", "root"); err == nil || !strings.Contains(err.Error(), "cluster-scoped access") {
+		t.Errorf("cluster-scoped URL must be refused, got %v", err)
+	}
+}
+
+func TestStripImpersonationHeaders(t *testing.T) {
+	header := http.Header{}
+	header.Set("Impersonate-User", "alice")
+	header.Set("Impersonate-Group", "kubecube:agent:abc")
+	header.Set("Impersonate-Extra-Session", "abc")
+	header.Set("Authorization", "Bearer token")
+	header.Set("X-Test", "keep")
+
+	stripImpersonationHeaders(header)
+
+	for key := range header {
+		if strings.HasPrefix(strings.ToLower(key), "impersonate-") {
+			t.Errorf("impersonation header %q survived stripping", key)
+		}
+	}
+	if header.Get("Authorization") != "Bearer token" || header.Get("X-Test") != "keep" {
+		t.Error("unrelated headers must be preserved")
+	}
 }

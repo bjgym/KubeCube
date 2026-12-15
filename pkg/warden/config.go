@@ -31,11 +31,11 @@ type Config struct {
 	// record's spec.accessScope. "cluster" (the empty value's meaning, and
 	// every deployment before namespace-grain membership) runs the full
 	// member: local controllers, webhooks, the sync manager. "namespace"
-	// runs registration, heartbeat and capability collection only — no
-	// webhook serving, no tenant/project sync, no namespace adoption —
-	// because its cluster-grain counterparts are cluster-grain behaviors by
-	// definition, and a namespace-grain credential holds no verbs outside
-	// the one namespace to run them with.
+	// runs heartbeat and capability collection only — no webhook/auth serving,
+	// no pivot client and no self-registration (the pivot creates the record),
+	// no tenant/project sync, no namespace adoption — because its cluster-grain
+	// counterparts are cluster-grain behaviors by definition, and a
+	// namespace-grain credential holds no cluster-scoped verbs to run them with.
 	AccessScope string
 
 	// report
@@ -78,7 +78,7 @@ func (c *Config) Validate() []error {
 const ClusterScopeValue = "cluster"
 
 // NamespaceScopeValue is the access-scope value for a warden that manages one
-// namespace: registration, heartbeat and capability collection only.
+// namespace: heartbeat and capability collection only.
 const NamespaceScopeValue = "namespace"
 
 // NamespaceScope reports whether this warden runs in namespace mode. The empty

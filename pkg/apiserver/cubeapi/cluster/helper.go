@@ -377,15 +377,11 @@ func makeLivedataInfo(ctx context.Context, cli mgrclient.Client, cluster string,
 // namespace-grain member, and nil for every other cluster — the livedata
 // collector's single decision point for which aggregation to run.
 func namespaceGrainOf(cluster string) *string {
-	internal, err := multicluster.Interface().Get(cluster)
-	if err != nil || internal.RawCluster == nil {
+	managed, ok := multicluster.NamespaceGrainOf(cluster)
+	if !ok {
 		return nil
 	}
-	spec := internal.RawCluster.Spec
-	if spec.AccessScope != clusterv1.NamespaceScope || spec.ManagedNamespace == "" {
-		return nil
-	}
-	return &spec.ManagedNamespace
+	return &managed
 }
 
 // nsGrainLivedata is the namespace-grain aggregation: pod and metrics facts
@@ -397,7 +393,11 @@ func nsGrainLivedata(ctx context.Context, cli mgrclient.Client, managedNamespace
 
 	podList := &corev1.PodList{}
 	listOpts := &client.ListOptions{Namespace: managedNamespace}
-	err := cli.Cache().List(ctx, podList, listOpts)
+	// Use the direct client here: the member cache watches resources cluster-wide
+	// by default, and a namespace-only credential is forbidden from listing pods
+	// outside its namespace. Listing the managed namespace directly is the one
+	// list the credential is allowed to make.
+	err := cli.Direct().List(ctx, podList, listOpts)
 	if err != nil {
 		return info, fmt.Errorf("list pods in namespace %v failed: %v", managedNamespace, err)
 	}
@@ -444,6 +444,21 @@ func listClusterNames() []string {
 	return clusterNames
 }
 
+// filterNamespaceGrainClusters drops namespace-grain members from a list used
+// for cluster-wide aggregation. Their credential cannot list resources outside
+// the managed namespace, and the grain owns no tenant/project quota or
+// cluster-scoped object such aggregation would find.
+func filterNamespaceGrainClusters(clusters []string) []string {
+	kept := make([]string, 0, len(clusters))
+	for _, name := range clusters {
+		if _, isNamespaceGrain := multicluster.NamespaceGrainOf(name); isNamespaceGrain {
+			continue
+		}
+		kept = append(kept, name)
+	}
+	return kept
+}
+
 // getClustersByNamespace get clusters where the namespace work in
 func getClustersByNamespace(namespace string, ctx context.Context) ([]string, error) {
 	clusterNames := make([]string, 0)
@@ -464,6 +479,11 @@ func getClustersByNamespace(namespace string, ctx context.Context) ([]string, er
 	}
 
 	for _, cluster := range clusters {
+		// A namespace-grain credential cannot list namespaces cluster-wide; its
+		// managed namespace is not a tenant/project namespace either.
+		if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster.Name); isNamespaceGrain {
+			continue
+		}
 		cli := cluster.Client.Cache()
 		isRelated := true
 
@@ -496,6 +516,11 @@ func filterClustersByProject(ctx context.Context, clusterList clusterv1.ClusterL
 	labelSelector := ownership.SpaceSelector(project)
 
 	for _, cluster := range clusterList.Items {
+		// A namespace-grain credential cannot list namespaces or project labels
+		// cluster-wide, and its unowned namespace is not part of any project.
+		if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster.Name); isNamespaceGrain {
+			continue
+		}
 		cli, err := multicluster.Interface().GetClient(cluster.Name)
 		if err != nil {
 			// ignore unhealthy error

@@ -23,6 +23,18 @@
   `permissionrequests/status` update alone no longer approves a request reaching a
   namespace the caller does not administer, and a platform administrator's
   cluster-wide verbs deliberately do not count as authority over a tenant.
+
+## BugFix
+- a namespace-grain member can now be onboarded and operated with a credential
+  that holds permissions only in its one managed namespace: the agent install
+  set stays inside that namespace (a valid Role, ServiceAccount, local
+  kubeconfig Secret and a non-privileged Deployment), L1 reads work before the
+  agent is ready, and the anchor survives the status subresource. Console
+  operations on a namespace-grain member execute as the submitted credential and
+  are limited to platform administrators, because a namespace-only credential
+  cannot impersonate console users; kubectl kubeconfig download/CloudShell and
+  agent sessions are not offered for that grain
+
 # v1.9.2
 
 ## Feature
