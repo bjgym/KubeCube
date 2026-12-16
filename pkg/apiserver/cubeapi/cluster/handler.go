@@ -109,8 +109,13 @@ type clusterMetaInfo struct {
 }
 
 type clusterLivedataInfo struct {
-	NodeCount             int `json:"nodeCount"`
+	NodeCount      int `json:"nodeCount"`
+	NodeReadyCount int `json:"nodeReadyCount"`
+	// NamespaceCount is the total namespace count the credential can list;
+	// namespace-grain members cannot list namespaces cluster-wide, so it stays
+	// zero there while ManagedNamespaceCount names their one managed namespace.
 	NamespaceCount        int `json:"namespaceCount"`
+	ManagedNamespaceCount int `json:"managedNamespaceCount"`
 	UsedCPU               int `json:"usedCpu"`
 	TotalCPU              int `json:"totalCpu"`
 	UsedMem               int `json:"usedMem"`

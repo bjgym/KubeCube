@@ -333,7 +333,11 @@ func makeLivedataInfo(ctx context.Context, cli mgrclient.Client, cluster string,
 
 	info.NodeCount = len(nodes.Items)
 
-	for _, n := range nodes.Items {
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if nodeReady(n) {
+			info.NodeReadyCount++
+		}
 		info.TotalCPU += int(n.Status.Capacity.Cpu().MilliValue())                                           // 1000 m
 		info.TotalMem += convertUnit(n.Status.Capacity.Memory().String(), strproc.Mi)                        // 1024 Mi
 		info.TotalStorage += convertUnit(n.Status.Capacity.Storage().String(), strproc.Mi)                   // 1024 Mi
@@ -347,6 +351,11 @@ func makeLivedataInfo(ctx context.Context, cli mgrclient.Client, cluster string,
 	}
 
 	info.NamespaceCount = len(ns.Items)
+	for i := range ns.Items {
+		if isSpace(&ns.Items[i]) {
+			info.ManagedNamespaceCount++
+		}
+	}
 
 	podList := &corev1.PodList{}
 	err = cli.Cache().List(context.TODO(), podList)
@@ -387,7 +396,9 @@ func namespaceGrainOf(cluster string) *string {
 // nsGrainLivedata is the namespace-grain aggregation: pod and metrics facts
 // inside the managed namespace only. Node aggregates stay zero because the
 // member's credential cannot read nodes, and one node's absence is not an
-// error — it is the grain.
+// error — it is the grain. ManagedNamespaceCount is 1 (the managed namespace);
+// NamespaceCount stays zero because the credential cannot list namespaces
+// cluster-wide, so the total is unknown rather than one.
 func nsGrainLivedata(ctx context.Context, cli mgrclient.Client, managedNamespace string) (clusterLivedataInfo, error) {
 	info := clusterLivedataInfo{}
 
@@ -402,7 +413,7 @@ func nsGrainLivedata(ctx context.Context, cli mgrclient.Client, managedNamespace
 		return info, fmt.Errorf("list pods in namespace %v failed: %v", managedNamespace, err)
 	}
 
-	info.NamespaceCount = 1 // the managed namespace is the member's whole world
+	info.ManagedNamespaceCount = 1 // the managed namespace is the member's whole world
 
 	for i := range podList.Items {
 		pod := &podList.Items[i]
@@ -626,6 +637,17 @@ func namespacesWithQuota(ctx context.Context) func(cli mgrclient.Client) (map[st
 func isSpace(ns *corev1.Namespace) bool {
 	level, ok := ownership.LevelOf(ns)
 	return ok && level == ownership.LevelSpace
+}
+
+// nodeReady reports whether the node's Ready condition is True. A node with no
+// conditions (or Ready=Unknown/False) is not counted as normal.
+func nodeReady(node *corev1.Node) bool {
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func listManagedNsByTenantsFunc(ctx context.Context, tenantList []string) func(cli mgrclient.Client) (corev1.NamespaceList, error) {

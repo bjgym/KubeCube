@@ -39,6 +39,10 @@
   member no longer needs a route back to the pivot's API for the cluster to
   report normal; an unchanged heartbeat ages out on the pivot's clock, and
   cluster-grain HTTP heartbeats are unchanged
+- cluster landscape data carries `nodeReadyCount` (Ready nodes) alongside
+  `nodeCount` and `managedNamespaceCount` (spaces at ownership level `space`)
+  alongside `namespaceCount`; a namespace-grain member reports its one managed
+  namespace without inventing a cluster-wide node or namespace total
 
 # v1.9.2
 

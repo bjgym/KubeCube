@@ -93,8 +93,14 @@ func TestNsGrainLivedataListsOnlyTheManagedNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nsGrainLivedata() error = %v", err)
 	}
-	if info.NamespaceCount != 1 {
-		t.Errorf("NamespaceCount = %d, want 1", info.NamespaceCount)
+	if info.NamespaceCount != 0 {
+		t.Errorf("NamespaceCount = %d, want 0 (cluster-wide total is not observable with a namespace credential)", info.NamespaceCount)
+	}
+	if info.ManagedNamespaceCount != 1 {
+		t.Errorf("ManagedNamespaceCount = %d, want 1 (the managed namespace)", info.ManagedNamespaceCount)
+	}
+	if info.NodeCount != 0 || info.NodeReadyCount != 0 {
+		t.Errorf("node counts = %d ready / %d total, want 0/0 for namespace grain", info.NodeReadyCount, info.NodeCount)
 	}
 	if info.UsedCPURequest != 250 {
 		t.Errorf("UsedCPURequest = %d, want 250m from the managed namespace only", info.UsedCPURequest)
