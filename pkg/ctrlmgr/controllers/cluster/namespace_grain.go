@@ -332,5 +332,12 @@ func deleteNamespaceGrainResources(ctx context.Context, cli kubernetes.Interface
 	del("ServiceAccount", func() error {
 		return cli.CoreV1().ServiceAccounts(namespace).Delete(ctx, namespacegrain.ServiceAccountName, metav1.DeleteOptions{})
 	})
+	// The agent writes this one rather than the controller installing it; it is
+	// still the grain's object. Leaving it behind would let a re-onboarded
+	// member read an old payload as its first heartbeat, so it is removed with
+	// the rest of the install set.
+	del("HeartbeatConfigMap", func() error {
+		return cli.CoreV1().ConfigMaps(namespace).Delete(ctx, namespacegrain.HeartbeatConfigMapName, metav1.DeleteOptions{})
+	})
 	return nil
 }

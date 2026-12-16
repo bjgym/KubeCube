@@ -26,9 +26,11 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -343,5 +345,24 @@ func TestEnsureNamespaceGrainResourcesInstallsSetAndWaitsForAgent(t *testing.T) 
 	}
 	if err := ensureNamespaceGrainResources(context.Background(), cli, cluster); err != nil {
 		t.Errorf("ensureNamespaceGrainResources() once the agent is available = %v, want nil", err)
+	}
+}
+
+// TestDeleteNamespaceGrainResourcesRemovesHeartbeatConfigMap pins the cleanup
+// of the agent-written heartbeat. A re-onboarded member must not read the old
+// membership's last payload as its first heartbeat.
+func TestDeleteNamespaceGrainResourcesRemovesHeartbeatConfigMap(t *testing.T) {
+	const namespace = "gym"
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: namespacegrain.HeartbeatConfigMapName, Namespace: namespace},
+		Data:       map[string]string{namespacegrain.HeartbeatDataKey: `{"cluster":"sit-98"}`},
+	}
+	clientset := k8sfake.NewSimpleClientset(cm)
+
+	if err := deleteNamespaceGrainResources(context.Background(), clientset, namespace); err != nil {
+		t.Fatalf("deleteNamespaceGrainResources: %v", err)
+	}
+	if _, err := clientset.CoreV1().ConfigMaps(namespace).Get(context.Background(), namespacegrain.HeartbeatConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("heartbeat ConfigMap should be removed with the rest of the install set; get err = %v", err)
 	}
 }
