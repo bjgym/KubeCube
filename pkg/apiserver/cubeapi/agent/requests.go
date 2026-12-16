@@ -853,6 +853,16 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 		return
 	}
 
+	reason := ""
+	if !approve {
+		var err error
+		reason, err = readRejectionReason(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "%s", err.Error())
+			return
+		}
+	}
+
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
@@ -887,7 +897,7 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 			latest.Status.Requester = requester
 		} else {
 			latest.Status.Phase = appv1.PermissionRequestPhaseRejected
-			latest.Status.Message = "rejected by " + user
+			latest.Status.Message = decisionMessage("rejected", user, reason)
 		}
 
 		if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {

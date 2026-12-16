@@ -245,6 +245,15 @@ func changeRequestObject(requester string) *appv1.ChangeRequest {
 	}
 }
 
+func readChangeRequestObject(t *testing.T) *appv1.ChangeRequest {
+	t.Helper()
+	stored := &appv1.ChangeRequest{}
+	if err := clientOfPivot().Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testChange}, stored); err != nil {
+		t.Fatalf("cannot read the change request: %v", err)
+	}
+	return stored
+}
+
 const (
 	testChange = "cr-3d91c4a0b7f18e22"
 )
@@ -288,6 +297,127 @@ func TestHumanApproveByRequesterIsRefused(t *testing.T) {
 	recorder := perform(newManualRouter(), http.MethodPost, path, "alice", nil)
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("the requester approving = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// A rejection records the reviewer and the trimmed reason in the same message.
+func TestHumanRejectPersistsTheReason(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject(), changeRequestObject("alice")}, nil)
+	withAuthorize(t, allowAll)
+
+	path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/reject"
+	recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-b",
+		bodyOf(t, map[string]interface{}{"message": "  证据已过期，请重新验证  "}))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("reject = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readChangeRequestObject(t)
+	if stored.Status.Phase != appv1.ChangeRequestPhaseRejected {
+		t.Errorf("phase = %q, want %q", stored.Status.Phase, appv1.ChangeRequestPhaseRejected)
+	}
+	if stored.Status.Message != "rejected by reviewer-b: 证据已过期，请重新验证" {
+		t.Errorf("message = %q, want the reviewer and the trimmed reason", stored.Status.Message)
+	}
+}
+
+// An absent or empty rejection body keeps the old message shape.
+func TestHumanRejectWithoutAReasonKeepsTheLegacyMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "empty body"},
+		{name: "empty object", body: []byte(`{}`)},
+		{name: "whitespace message", body: []byte(`{"message":"   "}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startPlatform(t, []client.Object{groupObject(), changeRequestObject("alice")}, nil)
+			withAuthorize(t, allowAll)
+
+			path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/reject"
+			recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-b", tc.body)
+			if recorder.Code != http.StatusAccepted {
+				t.Fatalf("reject = %d, want 202: %s", recorder.Code, recorder.Body.String())
+			}
+
+			stored := readChangeRequestObject(t)
+			if stored.Status.Phase != appv1.ChangeRequestPhaseRejected {
+				t.Errorf("phase = %q, want %q", stored.Status.Phase, appv1.ChangeRequestPhaseRejected)
+			}
+			if stored.Status.Message != "rejected by reviewer-b" {
+				t.Errorf("message = %q, want the legacy shape", stored.Status.Message)
+			}
+		})
+	}
+}
+
+// Invalid JSON and an overlong reason are refused before the record changes.
+func TestHumanRejectRefusesAnInvalidOrOverlongReason(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "invalid json", body: []byte(`{"message":`)},
+		{name: "overlong reason", body: bodyOf(t, map[string]string{"message": strings.Repeat("证", 501)})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startPlatform(t, []client.Object{groupObject(), changeRequestObject("alice")}, nil)
+			withAuthorize(t, allowAll)
+			before := readChangeRequestObject(t)
+
+			path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/reject"
+			recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-b", tc.body)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("reject with an invalid reason = %d, want 400: %s", recorder.Code, recorder.Body.String())
+			}
+
+			after := readChangeRequestObject(t)
+			if after.Status.Phase != before.Status.Phase || after.Status.Message != before.Status.Message ||
+				len(after.Status.Approvals) != len(before.Status.Approvals) {
+				t.Errorf("an invalid reject changed the record: before %+v, after %+v", before.Status, after.Status)
+			}
+		})
+	}
+}
+
+// The limit counts Unicode characters, not bytes.
+func TestHumanRejectAcceptsAReasonAtTheUnicodeLimit(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject(), changeRequestObject("alice")}, nil)
+	withAuthorize(t, allowAll)
+
+	reason := strings.Repeat("证", 500)
+	path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/reject"
+	recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-b",
+		bodyOf(t, map[string]string{"message": reason}))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("reject with 500 Unicode characters = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readChangeRequestObject(t)
+	if stored.Status.Message != "rejected by reviewer-b: "+reason {
+		t.Errorf("message = %q, want the reviewer and the 500-character reason", stored.Status.Message)
+	}
+}
+
+// Approve takes no reason: a body on that endpoint cannot rewrite its message.
+func TestHumanApproveIgnoresARejectionMessage(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject(), changeRequestObject("alice")}, nil)
+	withAuthorize(t, allowAll)
+
+	path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/approve"
+	recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-b",
+		bodyOf(t, map[string]string{"message": "evidence expired"}))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("approve = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readChangeRequestObject(t)
+	if stored.Status.Phase != appv1.ChangeRequestPhasePending {
+		t.Errorf("phase = %q, want Pending", stored.Status.Phase)
+	}
+	if stored.Status.Message != "approved by reviewer-b" {
+		t.Errorf("message = %q, want the approval message without the body", stored.Status.Message)
 	}
 }
 
@@ -345,7 +475,8 @@ func TestHumanCancelEndsAPendingChange(t *testing.T) {
 	router := newManualRouter()
 
 	path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/cancel"
-	recorder := perform(router, http.MethodPost, path, "alice", nil)
+	recorder := perform(router, http.MethodPost, path, "alice",
+		bodyOf(t, map[string]string{"message": "cancelled for testing"}))
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("cancel = %d, want 202: %s", recorder.Code, recorder.Body.String())
 	}
@@ -356,6 +487,9 @@ func TestHumanCancelEndsAPendingChange(t *testing.T) {
 	}
 	if stored.Status.Phase != appv1.ChangeRequestPhaseCancelled {
 		t.Errorf("phase = %q, want %q", stored.Status.Phase, appv1.ChangeRequestPhaseCancelled)
+	}
+	if stored.Status.Message != "withdrawn by alice" {
+		t.Errorf("message = %q, want the withdrawal message without the body", stored.Status.Message)
 	}
 }
 

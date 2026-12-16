@@ -669,8 +669,134 @@ func TestRejectPermissionRequestEndsIt(t *testing.T) {
 	if stored.Status.Phase != appv1.PermissionRequestPhaseRejected {
 		t.Errorf("phase = %q, want Rejected", stored.Status.Phase)
 	}
-	if !strings.Contains(stored.Status.Message, "reviewer-b") {
-		t.Errorf("the message %q does not say who rejected the request", stored.Status.Message)
+	if stored.Status.Message != "rejected by reviewer-b" {
+		t.Errorf("message = %q, want the legacy shape", stored.Status.Message)
+	}
+}
+
+func TestRejectPermissionRequestPersistsTheReason(t *testing.T) {
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser("reviewer-b", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/reject", "reviewer-b",
+		bodyOf(t, map[string]string{"message": "  申请范围过大，请缩小后重试  "}))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("reject = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
+	if stored.Status.Phase != appv1.PermissionRequestPhaseRejected {
+		t.Errorf("phase = %q, want Rejected", stored.Status.Phase)
+	}
+	if stored.Status.Message != "rejected by reviewer-b: 申请范围过大，请缩小后重试" {
+		t.Errorf("message = %q, want the reviewer and the trimmed reason", stored.Status.Message)
+	}
+}
+
+func TestRejectPermissionRequestWithoutBodyKeepsTheLegacyMessage(t *testing.T) {
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser("reviewer-b", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/reject", "reviewer-b", nil)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("reject = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
+	if stored.Status.Phase != appv1.PermissionRequestPhaseRejected {
+		t.Errorf("phase = %q, want Rejected", stored.Status.Phase)
+	}
+	if stored.Status.Message != "rejected by reviewer-b" {
+		t.Errorf("message = %q, want the legacy shape", stored.Status.Message)
+	}
+}
+
+func TestRejectPermissionRequestRefusesAnInvalidOrOverlongReason(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "invalid json", body: []byte(`{"message":`)},
+		{name: "overlong reason", body: bodyOf(t, map[string]string{"message": strings.Repeat("证", 501)})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startPlatform(t, []client.Object{
+				pendingRequestForReview(testUser),
+				tenantAdminUser("reviewer-b", testTenant),
+				tenantNamespace(testNamespace, testTenant),
+			}, nil)
+			withAuthorize(t, allowAll)
+			before := readPermissionRequestObject(t, testNamespace, "pr-review")
+
+			recorder := perform(newManualRouter(), http.MethodPost,
+				"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/reject", "reviewer-b", tc.body)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("reject with an invalid reason = %d, want 400: %s", recorder.Code, recorder.Body.String())
+			}
+
+			after := readPermissionRequestObject(t, testNamespace, "pr-review")
+			if after.Status.Phase != before.Status.Phase || after.Status.Message != before.Status.Message ||
+				len(after.Status.Approvals) != len(before.Status.Approvals) {
+				t.Errorf("an invalid reject changed the request: before %+v, after %+v", before.Status, after.Status)
+			}
+		})
+	}
+}
+
+func TestRejectPermissionRequestAcceptsAReasonAtTheUnicodeLimit(t *testing.T) {
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser("reviewer-b", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	withAuthorize(t, allowAll)
+
+	reason := strings.Repeat("证", 500)
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/reject", "reviewer-b",
+		bodyOf(t, map[string]string{"message": reason}))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("reject with 500 Unicode characters = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
+	if stored.Status.Message != "rejected by reviewer-b: "+reason {
+		t.Errorf("message = %q, want the reviewer and the 500-character reason", stored.Status.Message)
+	}
+}
+
+func TestApprovePermissionRequestIgnoresARejectionMessage(t *testing.T) {
+	startPlatform(t, []client.Object{
+		pendingRequestForReview(testUser),
+		tenantAdminUser(testUser, testTenant),
+		tenantAdminUser("reviewer-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/permissionrequests/"+testNamespace+"/pr-review/approve", "reviewer-a",
+		bodyOf(t, map[string]string{"message": "evidence expired"}))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("approve = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
+	if stored.Status.Phase != appv1.PermissionRequestPhasePending {
+		t.Errorf("phase = %q, want Pending", stored.Status.Phase)
+	}
+	if stored.Status.Message != "" {
+		t.Errorf("message = %q, want it unchanged by an approval body", stored.Status.Message)
 	}
 }
 

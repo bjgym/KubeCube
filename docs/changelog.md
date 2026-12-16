@@ -25,6 +25,10 @@
   cluster-wide verbs deliberately do not count as authority over a tenant.
 
 ## BugFix
+- a change request or permission request rejection now keeps the reviewer's
+  optional reason in the existing status message, with the legacy
+  `rejected by <user>` shape when no reason is sent; invalid JSON and reasons
+  longer than 500 Unicode characters are refused before the object is changed
 - a namespace-grain member can now be onboarded and operated with a credential
   that holds permissions only in its one managed namespace: the agent install
   set stays inside that namespace (a valid Role, ServiceAccount, local

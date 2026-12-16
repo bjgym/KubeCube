@@ -433,6 +433,16 @@ func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.Change
 		return
 	}
 
+	reason := ""
+	if event == resourcegroup.EventReject {
+		var err error
+		reason, err = readRejectionReason(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "%s", err.Error())
+			return
+		}
+	}
+
 	next, err := resourcegroup.NextPhase(change.Status.Phase, event)
 	if err != nil {
 		fail(c, http.StatusConflict, "%s", err.Error())
@@ -441,7 +451,7 @@ func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.Change
 
 	updated, err := mutateChangeRequestStatus(c.Request.Context(), change, func(current *appv1.ChangeRequest) {
 		current.Status.Phase = next
-		current.Status.Message = fmt.Sprintf("%s by %s", verb, user)
+		current.Status.Message = decisionMessage(verb, user, reason)
 	})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "recording the decision: %s", err.Error())
