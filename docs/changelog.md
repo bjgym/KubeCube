@@ -43,6 +43,12 @@
   `nodeCount` and `managedNamespaceCount` (spaces at ownership level `space`)
   alongside `namespaceCount`; a namespace-grain member reports its one managed
   namespace without inventing a cluster-wide node or namespace total
+- authorization queries for a namespace-grain member use the pivot's
+  platform-administrator boundary instead of asking the member's RBAC, which
+  cannot answer for an impersonated user: `/authorization/resources`,
+  `/authorization/access` and `/authorization/authitems/permissions` answer
+  promptly for a grain, so the console can load write permissions for its
+  managed namespace
 
 # v1.9.2
 

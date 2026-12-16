@@ -42,6 +42,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/utils/access"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
@@ -445,6 +446,28 @@ func (h *handler) getPermissions(c *gin.Context) {
 
 	if data.Cluster == "" {
 		response.FailReturn(c, errcode.InvalidBodyFormat)
+		return
+	}
+
+	// A namespace-grain member's member RBAC cannot answer for a console user:
+	// the credential cannot impersonate one. The pivot-side platform
+	// administrator boundary is the answer, matching AccessAllow.
+	if isGrain, allowed := access.NamespaceGrainUserAllowed(data.Cluster, data.User); isGrain {
+		for _, info := range data.Infos {
+			if info.AuthItem == "" {
+				continue
+			}
+			if _, ok := h.platformCmData[info.AuthItem]; !ok {
+				res[info.AuthItem] = mapping.Null
+				continue
+			}
+			if allowed {
+				res[info.AuthItem] = mapping.All
+			} else {
+				res[info.AuthItem] = mapping.Null
+			}
+		}
+		response.SuccessReturn(c, res)
 		return
 	}
 
@@ -1054,6 +1077,14 @@ func (h *handler) authorization(c *gin.Context) {
 		a.Cluster = constants.LocalCluster
 	}
 
+	// The namespace-grain credential cannot impersonate the console user, so
+	// the member RBAC has no answer for them. Use the pivot's platform
+	// administrator boundary, as AccessAllow does.
+	if isGrain, allowed := access.NamespaceGrainUserAllowed(a.Cluster, a.User); isGrain {
+		response.SuccessReturn(c, allowed)
+		return
+	}
+
 	cli := clients.Interface().Kubernetes(a.Cluster)
 	if cli == nil {
 		response.FailReturn(c, errcode.ClusterNotFoundError(a.Cluster))
@@ -1093,6 +1124,20 @@ func (h *handler) resourcesGate(c *gin.Context) {
 
 	if data.Cluster == "" {
 		response.FailReturn(c, errcode.InvalidBodyFormat)
+		return
+	}
+
+	// Mirror AccessAllow: a namespace-grain member's RBAC is not consulted for
+	// a console user, because its credential cannot impersonate that user. The
+	// platform administrator set is the whole pivot-side boundary.
+	if isGrain, allowed := access.NamespaceGrainUserAllowed(data.Cluster, user); isGrain {
+		for _, info := range data.Infos {
+			if info.Resource == "" {
+				continue
+			}
+			result[info.Resource] = allowed
+		}
+		response.SuccessReturn(c, result)
 		return
 	}
 
