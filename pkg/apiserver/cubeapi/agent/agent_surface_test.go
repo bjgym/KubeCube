@@ -22,16 +22,29 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	clientSetFake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
+	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/multicluster"
+	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	mcfake "github.com/kubecube-io/kubecube/pkg/multicluster/client/fake"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -432,4 +445,431 @@ func sameShape(pattern, path string) bool {
 		}
 	}
 	return true
+}
+
+// The namespace-grain fixtures below exercise the agent surface the way a grain
+// session reaches it: the session and its group sit in a derived pivot storage
+// namespace, the member objects live in the member namespace, and the member
+// access runs on the stored credential rather than an impersonated owner.
+const (
+	surfaceGrainCluster   = "sit-98"
+	surfaceGrainUID       = "cluster-uid-sit-98"
+	surfaceGrainNamespace = "gym"
+)
+
+func surfaceGrainStorage() string {
+	return agentgrain.StorageNamespaceFor(surfaceGrainUID, surfaceGrainNamespace)
+}
+
+// surfaceDiscovery answers the namespaced resource list an enumeration walks.
+// The fake member client does not build discovery, so a test hands it over.
+type surfaceDiscovery struct {
+	discovery.DiscoveryInterface
+	resources []*metav1.APIResourceList
+}
+
+func (d surfaceDiscovery) ServerPreferredNamespacedResources() ([]*metav1.APIResourceList, error) {
+	return d.resources, nil
+}
+
+// surfaceMemberClient gives the fake member client one discovery answer while
+// keeping every other call of the fake client intact.
+type surfaceMemberClient struct {
+	mgrclient.Client
+	discovery discovery.DiscoveryInterface
+}
+
+func (c surfaceMemberClient) Discovery() discovery.DiscoveryInterface {
+	return c.discovery
+}
+
+// startGrainSurfacePlatform builds a fake platform with one namespace-grain
+// member whose member client answers the given namespaced resources.
+func startGrainSurfacePlatform(t *testing.T, pivotObjects []client.Object, resources []*metav1.APIResourceList) {
+	t.Helper()
+
+	scheme := testScheme(t)
+	multicluster.InitFakeMultiClusterMgrWithOpts(&mcfake.Options{
+		Scheme: scheme,
+		Objs:   pivotObjects,
+	})
+	clients.InitCubeClientSetWithOpts(nil)
+
+	raw := &clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: surfaceGrainCluster, UID: types.UID(surfaceGrainUID)},
+		Spec: clusterv1.ClusterSpec{
+			IsMemberCluster:  true,
+			AccessScope:      clusterv1.NamespaceScope,
+			ManagedNamespace: surfaceGrainNamespace,
+		},
+	}
+	member := &multicluster.InternalCluster{
+		Name: surfaceGrainCluster,
+		Client: surfaceMemberClient{
+			Client:    mcfake.NewFakeClients(&mcfake.Options{Scheme: scheme}),
+			discovery: surfaceDiscovery{resources: resources},
+		},
+		Config:     &rest.Config{Host: "127.0.0.1"},
+		RawCluster: raw,
+	}
+	if err := multicluster.Interface().Add(surfaceGrainCluster, member); err != nil {
+		t.Fatalf("adding the grain member cluster: %v", err)
+	}
+}
+
+func surfaceGrainGroup(storage string) *appv1.ResourceGroup {
+	return &appv1.ResourceGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testGroupName,
+			Namespace: storage,
+			UID:       types.UID(testGroupUID),
+			Annotations: map[string]string{
+				constants.AgentClusterAnnotation:         surfaceGrainCluster,
+				constants.AgentMemberNamespaceAnnotation: surfaceGrainNamespace,
+			},
+		},
+		Spec: appv1.ResourceGroupSpec{
+			DisplayName: "Shop Web",
+			Cluster:     surfaceGrainCluster,
+			Agent:       appv1.AgentPolicy{DefaultMode: appv1.SessionModeReadOnly},
+		},
+		Status: appv1.ResourceGroupStatus{Phase: appv1.GroupPhaseReady, GroupUID: testGroupUID},
+	}
+}
+
+func surfaceGrainSession(storage string) *appv1.AgentSession {
+	expiresAt := metav1.NewTime(time.Now().Add(time.Hour))
+	return &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sess-grain-1",
+			Namespace: storage,
+			UID:       types.UID("uid-grain-1"),
+			Annotations: map[string]string{
+				constants.AgentClusterAnnotation:         surfaceGrainCluster,
+				constants.AgentMemberNamespaceAnnotation: surfaceGrainNamespace,
+			},
+		},
+		Spec: appv1.AgentSessionSpec{
+			Owner: appv1.SessionOwner{User: "root", Client: "claude-code"},
+			GroupRef: appv1.GroupRef{
+				Name:      testGroupName,
+				UID:       testGroupUID,
+				Cluster:   surfaceGrainCluster,
+				Namespace: storage,
+			},
+			Mode:  appv1.SessionModeReadOnly,
+			Tools: agentgrain.GrainSessionTools(),
+		},
+		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, ExpiresAt: &expiresAt},
+	}
+}
+
+// withMemberReadsRecordingConfig replaces the member clients for one test and
+// records every configuration they were built from, so impersonation can be
+// asserted as absent rather than inferred from a successful read.
+func withMemberReadsRecordingConfig(t *testing.T, objects dynamic.Interface) *[]*rest.Config {
+	t.Helper()
+
+	var configs []*rest.Config
+	previousDynamic, previousClientset := newMemberDynamic, newMemberClientset
+	newMemberDynamic = func(config *rest.Config) (dynamic.Interface, error) {
+		configs = append(configs, config)
+		return objects, nil
+	}
+	newMemberClientset = func(config *rest.Config) (kubernetes.Interface, error) {
+		configs = append(configs, config)
+		return clientSetFake.NewSimpleClientset(), nil
+	}
+	t.Cleanup(func() {
+		newMemberDynamic = previousDynamic
+		newMemberClientset = previousClientset
+	})
+	return &configs
+}
+
+func assertNoImpersonation(t *testing.T, configs []*rest.Config) {
+	t.Helper()
+	if len(configs) == 0 {
+		t.Fatal("the member access was built from no recorded configuration")
+	}
+	for _, config := range configs {
+		if config == nil {
+			t.Fatal("a member access configuration was nil")
+		}
+		impersonate := config.Impersonate
+		if impersonate.UserName != "" || len(impersonate.Groups) != 0 || len(impersonate.Extra) != 0 ||
+			impersonate.UID != "" {
+			t.Errorf("grain member access impersonated %+v, want the stored credential itself", impersonate)
+		}
+	}
+}
+
+func surfaceDeploymentResources() []*metav1.APIResourceList {
+	return []*metav1.APIResourceList{{
+		GroupVersion: "apps/v1",
+		APIResources: []metav1.APIResource{{
+			Name:       "deployments",
+			Kind:       "Deployment",
+			Namespaced: true,
+			Verbs:      []string{"get", "list"},
+		}},
+	}}
+}
+
+// A grain session reads its member cluster with the stored credential and walks
+// the member namespace, not the derived storage namespace its own objects live
+// in. The decoy object in the storage namespace must not be listed.
+func TestAgentSurfaceGrainGroupWalkUsesStoredCredentialAndMemberNamespace(t *testing.T) {
+	storage := surfaceGrainStorage()
+	startGrainSurfacePlatform(t,
+		[]client.Object{surfaceGrainGroup(storage), surfaceGrainSession(storage)},
+		surfaceDeploymentResources())
+	withMemberMapper(t, memberMapper())
+	member := newFakeDynamic(
+		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "web",
+			map[string]string{resourcegroup.Label: testGroupUID}),
+		unstructuredObject("apps/v1", "Deployment", storage, "storage-decoy",
+			map[string]string{resourcegroup.Label: testGroupUID}),
+	)
+	configs := withMemberReadsRecordingConfig(t, member)
+
+	router := newSurfaceRouter(surfaceGrainSession(storage), stubResolver{decision: permission.Decision{Allowed: true}})
+	recorder := perform(router, http.MethodGet, agentapi.Group(), "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET grain group = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var answer struct {
+		Declared []memberView `json:"declared"`
+		Derived  []memberView `json:"derived"`
+	}
+	decodeInto(t, recorder, &answer)
+	if len(answer.Declared) != 1 || answer.Declared[0].Name != "web" {
+		t.Fatalf("the grain declared members = %+v, want the member-namespace Deployment web", answer.Declared)
+	}
+	if answer.Declared[0].Namespace != surfaceGrainNamespace {
+		t.Errorf("member namespace = %q, want the logical member namespace %q",
+			answer.Declared[0].Namespace, surfaceGrainNamespace)
+	}
+	if strings.Contains(recorder.Body.String(), "storage-decoy") {
+		t.Errorf("the walk listed an object from the pivot storage namespace: %s", recorder.Body.String())
+	}
+	assertNoImpersonation(t, *configs)
+}
+
+// The resource routes address the member namespace the caller names, authorize
+// against the existing resolver and never rewrite a grain request to the storage
+// namespace. get_events and render_member work through the same stored-credential
+// access; a logs request on a non-Pod is refused for its kind, which proves the
+// access was established for a grain session.
+func TestAgentSurfaceGrainResourceRoutesUseRequestNamespace(t *testing.T) {
+	storage := surfaceGrainStorage()
+	startGrainSurfacePlatform(t,
+		[]client.Object{surfaceGrainGroup(storage), surfaceGrainSession(storage)},
+		nil)
+	withMemberMapper(t, memberMapper())
+	member := newFakeDynamic(
+		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "web", nil),
+	)
+	configs := withMemberReadsRecordingConfig(t, member)
+
+	router := newSurfaceRouter(surfaceGrainSession(storage), stubResolver{decision: permission.Decision{Allowed: true}})
+
+	got := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+surfaceGrainNamespace+"/deployments/web?apiVersion=apps/v1", "", nil)
+	if got.Code != http.StatusOK {
+		t.Fatalf("GET grain resource = %d, want 200: %s", got.Code, got.Body.String())
+	}
+
+	// A path naming the storage namespace finds nothing in the member cluster:
+	// the surface does not translate it to the member namespace.
+	inStorage := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+storage+"/deployments/web?apiVersion=apps/v1", "", nil)
+	if inStorage.Code != http.StatusNotFound {
+		t.Errorf("GET a resource addressed by the storage namespace = %d, want 404: %s",
+			inStorage.Code, inStorage.Body.String())
+	}
+
+	events := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+surfaceGrainNamespace+"/deployments/web/events?apiVersion=apps/v1", "", nil)
+	if events.Code != http.StatusOK {
+		t.Fatalf("GET grain events = %d, want 200: %s", events.Code, events.Body.String())
+	}
+	var eventAnswer struct {
+		Namespace string `json:"namespace"`
+	}
+	decodeInto(t, events, &eventAnswer)
+	if eventAnswer.Namespace != surfaceGrainNamespace {
+		t.Errorf("events answer namespace = %q, want %q", eventAnswer.Namespace, surfaceGrainNamespace)
+	}
+
+	// The logs handler reads the target before its kind check, so a 400 here
+	// proves the grain member access was built rather than refused.
+	logs := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+surfaceGrainNamespace+"/deployments/web/logs?apiVersion=apps/v1", "", nil)
+	if logs.Code != http.StatusBadRequest {
+		t.Errorf("GET logs for a Deployment = %d, want 400 for the kind: %s", logs.Code, logs.Body.String())
+	}
+
+	render := perform(router, http.MethodPost, agentapi.RenderMember(), "",
+		[]byte(`{"member":"`+surfaceGrainNamespace+`/Deployment/web","values":{"apiVersion":"apps/v1"}}`))
+	if render.Code != http.StatusOK {
+		t.Fatalf("POST render_member = %d, want 200: %s", render.Code, render.Body.String())
+	}
+	if !strings.Contains(render.Body.String(), "name: web") {
+		t.Errorf("render_member answered no manifest for web: %s", render.Body.String())
+	}
+
+	assertNoImpersonation(t, *configs)
+}
+
+// The session's authorizations are read from the pivot storage namespace and
+// presented under the logical member namespace, so the agent never sees the
+// internal key.
+func TestAgentSurfaceGrainPermissionsArePresentedLogically(t *testing.T) {
+	storage := surfaceGrainStorage()
+	baseline := &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{Name: "baseline-shop-web", Namespace: storage},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster: surfaceGrainCluster,
+			GroupRef: &appv1.GroupRef{
+				Name: testGroupName, UID: testGroupUID, Cluster: surfaceGrainCluster, Namespace: storage,
+			},
+			Effect: appv1.PermissionEffectAllow,
+			Source: appv1.PermissionSourceBaseline,
+		},
+		Status: appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseActive},
+	}
+	startGrainSurfacePlatform(t,
+		[]client.Object{surfaceGrainGroup(storage), surfaceGrainSession(storage), baseline},
+		nil)
+
+	router := newSurfaceRouter(surfaceGrainSession(storage), stubResolver{decision: permission.Decision{Allowed: true}})
+	recorder := perform(router, http.MethodGet, agentapi.Permissions(), "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET grain permissions = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	var answer struct {
+		Active []appv1.AgentPermission `json:"active"`
+	}
+	decodeInto(t, recorder, &answer)
+	if len(answer.Active) != 1 || answer.Active[0].Name != "baseline-shop-web" {
+		t.Fatalf("the active grain authorizations = %+v, want the baseline read from the storage namespace", answer.Active)
+	}
+	if answer.Active[0].Namespace != surfaceGrainNamespace {
+		t.Errorf("authorization namespace = %q, want the logical member namespace %q",
+			answer.Active[0].Namespace, surfaceGrainNamespace)
+	}
+	if ref := answer.Active[0].Spec.GroupRef; ref == nil || ref.Namespace != surfaceGrainNamespace {
+		t.Errorf("authorization groupRef = %+v, want logical namespace %q", ref, surfaceGrainNamespace)
+	}
+	if strings.Contains(recorder.Body.String(), storage) {
+		t.Errorf("the permissions answer exposed the pivot storage namespace: %s", recorder.Body.String())
+	}
+}
+
+// The decision side reads the grain baseline from the pivot storage namespace
+// and its membership through the same walk the listing uses: the real loader is
+// configured with GroupObjects, so a declared member in the member namespace is
+// readable through the stored credential and an object outside the group is
+// refused with the usual scope hint.
+func TestAgentSurfaceGrainAuthorizesAgainstBaselineMembership(t *testing.T) {
+	storage := surfaceGrainStorage()
+	baseline := &appv1.AgentPermission{
+		ObjectMeta: metav1.ObjectMeta{Name: "baseline-shop-web", Namespace: storage},
+		Spec: appv1.AgentPermissionSpec{
+			Cluster: surfaceGrainCluster,
+			GroupRef: &appv1.GroupRef{
+				Name: testGroupName, UID: testGroupUID, Cluster: surfaceGrainCluster, Namespace: storage,
+			},
+			Effect: appv1.PermissionEffectAllow,
+			Source: appv1.PermissionSourceBaseline,
+		},
+		Status: appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseActive},
+	}
+	startGrainSurfacePlatform(t,
+		[]client.Object{surfaceGrainGroup(storage), surfaceGrainSession(storage), baseline},
+		surfaceDeploymentResources())
+	withMemberMapper(t, memberMapper())
+	member := newFakeDynamic(
+		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "web",
+			map[string]string{resourcegroup.Label: testGroupUID}),
+		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "other", nil),
+	)
+	configs := withMemberReadsRecordingConfig(t, member)
+
+	session := surfaceGrainSession(storage)
+	loader := permission.Loader{Objects: GroupObjects}
+	resolver, err := loader.Resolve(context.Background(), session)
+	if err != nil {
+		t.Fatalf("resolving the grain baseline: %v", err)
+	}
+	router := newSurfaceRouter(session, resolver)
+
+	allowed := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+surfaceGrainNamespace+"/deployments/web?apiVersion=apps/v1", "", nil)
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("GET a declared grain member = %d, want 200: %s", allowed.Code, allowed.Body.String())
+	}
+	refused := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+surfaceGrainNamespace+"/deployments/other?apiVersion=apps/v1", "", nil)
+	if refused.Code != http.StatusForbidden {
+		t.Fatalf("GET an object outside the grain group = %d, want 403: %s", refused.Code, refused.Body.String())
+	}
+	if !strings.Contains(refused.Body.String(), "suggested_target") {
+		t.Errorf("the refusal carries no scope hint: %s", refused.Body.String())
+	}
+	assertNoImpersonation(t, *configs)
+}
+
+// A grain session without its address annotation cannot name the member
+// namespace, and the walk refuses rather than defaulting to the storage key.
+func TestAgentSurfaceGrainSessionWithoutAddressFailsSafely(t *testing.T) {
+	storage := surfaceGrainStorage()
+	session := surfaceGrainSession(storage)
+	session.Annotations = nil
+	startGrainSurfacePlatform(t,
+		[]client.Object{surfaceGrainGroup(storage), session},
+		nil)
+
+	router := newSurfaceRouter(session, stubResolver{decision: permission.Decision{Allowed: true}})
+	recorder := perform(router, http.MethodGet, agentapi.Group(), "", nil)
+	if recorder.Code != http.StatusInternalServerError {
+		t.Fatalf("GET group from an unaddressed grain session = %d, want 500: %s",
+			recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), constants.AgentMemberNamespaceAnnotation) {
+		t.Errorf("the refusal does not name the missing annotation: %s", recorder.Body.String())
+	}
+}
+
+// A cluster-grain member keeps the existing impersonated owner access, with the
+// session marker group attached.
+func TestNormalClusterReadStillImpersonatesTheOwner(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withMemberMapper(t, memberMapper())
+	member := newFakeDynamic(
+		unstructuredObject("apps/v1", "Deployment", testNamespace, "web", nil),
+	)
+	configs := withMemberReadsRecordingConfig(t, member)
+
+	router := newSurfaceRouter(readySession(), stubResolver{decision: permission.Decision{Allowed: true}})
+	recorder := perform(router, http.MethodGet,
+		agentapi.Prefix+"/resources/"+testNamespace+"/deployments/web?apiVersion=apps/v1", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET normal resource = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	if len(*configs) == 0 {
+		t.Fatal("the normal member access was built from no recorded configuration")
+	}
+	for _, config := range *configs {
+		if config.Impersonate.UserName != testUser {
+			t.Errorf("normal access impersonated %q, want %q", config.Impersonate.UserName, testUser)
+		}
+		wantGroups := []string{constants.AgentGroupPrefix + "uid-1"}
+		if len(config.Impersonate.Groups) != 1 || config.Impersonate.Groups[0] != wantGroups[0] {
+			t.Errorf("normal access groups = %v, want %v", config.Impersonate.Groups, wantGroups)
+		}
+	}
 }

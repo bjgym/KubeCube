@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
@@ -155,12 +156,25 @@ func (r *Reconciler) observe(ctx context.Context, group *appv1.ResourceGroup) (c
 		return ctrl.Result{}, fmt.Errorf("resource group %s/%s cannot be observed: no member lister is configured", group.Namespace, group.Name)
 	}
 
-	objects, err := r.Members.List(ctx, group.Spec.Cluster, group.Namespace)
+	// The members live in the group's logical member namespace. A namespace-grain
+	// group's metadata.namespace is the synthetic pivot storage key, so the member
+	// namespace is read from its address annotation; a missing or mismatched
+	// annotation fails the pass rather than walking the storage namespace or
+	// silently recording an empty scope. A cluster-grain group resolves to its own
+	// namespace, exactly as before.
+	namespace, err := agentgrain.TargetNamespaceOfGroup(group)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("resource group %s/%s has no address to observe: %w",
+			group.Namespace, group.Name, err)
+	}
+
+	objects, err := r.Members.List(ctx, group.Spec.Cluster, namespace)
 	if err != nil {
 		// A cluster that cannot be read is not an empty cluster. Recording the
 		// failure as "no members" would silently shrink a scope, so the reconcile
 		// fails and is retried instead.
-		return ctrl.Result{}, fmt.Errorf("cannot list the members of resource group %s/%s: %w", group.Namespace, group.Name, err)
+		return ctrl.Result{}, fmt.Errorf("cannot list the members of resource group %s/%s in namespace %q: %w",
+			group.Namespace, group.Name, namespace, err)
 	}
 
 	inventory := rg.TakeInventory(objects, groupUID)

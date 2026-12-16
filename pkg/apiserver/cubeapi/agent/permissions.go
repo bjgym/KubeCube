@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	agentpermission "github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/agentpermission"
 	"github.com/kubecube-io/kubecube/pkg/permission"
@@ -80,6 +81,27 @@ func (h *Handler) listAgentPermissions(c *gin.Context) {
 	}
 	if err := cli.Direct().List(c.Request.Context(), list, opts...); err != nil {
 		fail(c, http.StatusInternalServerError, "listing agent permissions: %s", err.Error())
+		return
+	}
+
+	// A platform-wide list is the ordinary authorizations view. A
+	// namespace-grain workspace keeps its baseline in a synthetic pivot storage
+	// namespace and disables this API family; leaving those records in the list
+	// would expose the internal storage address and contradict that refusal.
+	if namespace == "" {
+		storage, err := agentgrain.StorageNamespaceNames(c.Request.Context(), cli.Direct())
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "reading the agent storage namespaces: %s", err.Error())
+			return
+		}
+		items := make([]appv1.AgentPermission, 0, len(list.Items))
+		for i := range list.Items {
+			if storage[list.Items[i].Namespace] {
+				continue
+			}
+			items = append(items, list.Items[i])
+		}
+		succeed(c, listResult{Total: len(items), Items: items})
 		return
 	}
 

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	v1 "github.com/kubecube-io/kubecube/pkg/apis/quota/v1"
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
@@ -244,7 +245,13 @@ func makeMonitorInfo(ctx context.Context, cluster string) (*monitorInfo, error) 
 		return nil, fmt.Errorf("get cluster %v namespace failed: %v", cluster, err)
 	}
 
-	info.NamespaceCount = len(ns.Items)
+	info.NamespaceCount = 0
+	for i := range ns.Items {
+		if agentgrain.IsStorageNamespace(&ns.Items[i]) {
+			continue
+		}
+		info.NamespaceCount++
+	}
 
 	return info, nil
 }
@@ -350,8 +357,14 @@ func makeLivedataInfo(ctx context.Context, cli mgrclient.Client, cluster string,
 		return info, fmt.Errorf("get cluster %v namespace failed: %v", cluster, err)
 	}
 
-	info.NamespaceCount = len(ns.Items)
+	// Namespaces the platform created for namespace-grain agent storage are
+	// infrastructure, not part of the cluster's space inventory.
+	info.NamespaceCount = 0
 	for i := range ns.Items {
+		if agentgrain.IsStorageNamespace(&ns.Items[i]) {
+			continue
+		}
+		info.NamespaceCount++
 		if isSpace(&ns.Items[i]) {
 			info.ManagedNamespaceCount++
 		}

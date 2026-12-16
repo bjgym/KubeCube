@@ -530,7 +530,11 @@ func configureNamespaceGrainScout(c *InternalCluster, cluster clusterv1.Cluster)
 // request must still be refused at the pivot. An unknown cluster, or one with
 // the default cluster grain, answers false.
 func NamespaceGrainOf(cluster string) (string, bool) {
-	for _, internal := range Interface().ListClustersByType(AllCluster) {
+	mgr := Interface()
+	if mgr == nil || cluster == "" {
+		return "", false
+	}
+	for _, internal := range mgr.ListClustersByType(AllCluster) {
 		if internal == nil || internal.Name != cluster || internal.RawCluster == nil {
 			continue
 		}

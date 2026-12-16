@@ -43,10 +43,12 @@ type memberRequest struct {
 
 // declareMember labels one existing object as a member of a group.
 //
-// The label is written on the member cluster, as the logged-in user: the
-// platform's own credentials are not used to write into a tenant's namespace on
-// behalf of somebody who could not write there themselves. What is added is the
-// one label that records the declaration.
+// The label is written on the member cluster. On a cluster-grain member it is
+// written as the logged-in user, so the member's RBAC decides; on a
+// namespace-grain member it is written with the stored credential, because the
+// member has no user identity to impersonate and the platform administrator
+// boundary has already decided who may operate the workspace. What is added is
+// the one label that records the declaration.
 func (h *Handler) declareMember(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -54,11 +56,11 @@ func (h *Handler) declareMember(c *gin.Context) {
 	}
 	namespace, groupName := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, groupName)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, groupName)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, namespace, "resourcegroups", "members") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
 
@@ -78,7 +80,7 @@ func (h *Handler) declareMember(c *gin.Context) {
 		return
 	}
 
-	access, err := memberAccessFor(group.Spec.Cluster, user, "")
+	access, err := memberAccessForRead(group.Spec.Cluster, user, "")
 	if err != nil {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
@@ -94,7 +96,7 @@ func (h *Handler) declareMember(c *gin.Context) {
 		return
 	}
 
-	member, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Get(c.Request.Context(), declaration.Name, metav1.GetOptions{})
+	member, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Get(c.Request.Context(), declaration.Name, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the declared object", err)
 		return
@@ -107,7 +109,7 @@ func (h *Handler) declareMember(c *gin.Context) {
 	}
 
 	setGroupLabel(member, groupUID, true)
-	if _, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Update(c.Request.Context(), member, metav1.UpdateOptions{}); err != nil {
+	if _, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Update(c.Request.Context(), member, metav1.UpdateOptions{}); err != nil {
 		fail(c, http.StatusInternalServerError, "declaring the member: %s", err.Error())
 		return
 	}
@@ -117,7 +119,7 @@ func (h *Handler) declareMember(c *gin.Context) {
 		"member": gin.H{
 			"apiVersion": gvk.GroupVersion().String(),
 			"kind":       gvk.Kind,
-			"namespace":  group.Namespace,
+			"namespace":  addr.MemberNamespace,
 			"name":       declaration.Name,
 		},
 	})
@@ -135,21 +137,21 @@ func (h *Handler) releaseMember(c *gin.Context) {
 	namespace, groupName := c.Param("namespace"), c.Param("name")
 	kind, memberName := c.Param("kind"), c.Param("member")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, groupName)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, groupName)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, namespace, "resourcegroups", "members") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
 
 	groupUID := string(group.UID)
 	if groupUID == "" {
-		fail(c, http.StatusConflict, "the group %s/%s has no UID yet", namespace, group.Name)
+		fail(c, http.StatusConflict, "the group %s/%s has no UID yet", addr.MemberNamespace, group.Name)
 		return
 	}
 
-	access, err := memberAccessFor(group.Spec.Cluster, user, "")
+	access, err := memberAccessForRead(group.Spec.Cluster, user, "")
 	if err != nil {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
@@ -165,7 +167,7 @@ func (h *Handler) releaseMember(c *gin.Context) {
 		return
 	}
 
-	member, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Get(c.Request.Context(), memberName, metav1.GetOptions{})
+	member, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Get(c.Request.Context(), memberName, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the member", err)
 		return
@@ -176,7 +178,7 @@ func (h *Handler) releaseMember(c *gin.Context) {
 	}
 
 	setGroupLabel(member, groupUID, false)
-	if _, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).Update(c.Request.Context(), member, metav1.UpdateOptions{}); err != nil {
+	if _, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Update(c.Request.Context(), member, metav1.UpdateOptions{}); err != nil {
 		fail(c, http.StatusInternalServerError, "releasing the member: %s", err.Error())
 		return
 	}
@@ -223,7 +225,7 @@ func failMemberRead(c *gin.Context, what string, err error) {
 	case apierrors.IsNotFound(err):
 		fail(c, http.StatusNotFound, "%s was not found in the group's namespace", what)
 	case apierrors.IsForbidden(err):
-		fail(c, http.StatusForbidden, "the owner cannot read %s, so the platform cannot vouch for it", what)
+		fail(c, http.StatusForbidden, "the member credential cannot read %s, so the platform cannot vouch for it", what)
 	default:
 		fail(c, http.StatusInternalServerError, "reading %s: %s", what, err.Error())
 	}

@@ -30,6 +30,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
 	mcfake "github.com/kubecube-io/kubecube/pkg/multicluster/client/fake"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 func livedataTestNode(name string, status corev1.ConditionStatus) *corev1.Node {
@@ -69,6 +70,8 @@ func TestClusterLivedataCountsReadyNodesAndManagedSpaces(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "project-1", Labels: ownership.ProjectLabels("t1", "p1")}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-1", Labels: ownership.TenantLabels("t1")}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "plain"}},
+		// Internal agent storage is not part of the cluster's space inventory.
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kubecube-agent-storage", Labels: map[string]string{constants.AgentStorageLabel: "true"}}},
 	}
 	cli := mcfake.NewFakeClients(&mcfake.Options{Scheme: scheme, Objs: objects})
 

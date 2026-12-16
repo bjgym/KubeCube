@@ -26,12 +26,19 @@ limitations under the License.
 // SubjectAccessReview says its owner may write in that namespace. The sandbox is
 // torn down when the session ends, because a namespace left behind keeps its
 // quota reserved and keeps a session's name in the cluster.
+//
+// A namespace-grain workspace has no sandbox: its member carries no agent
+// webhook and its credential cannot impersonate the owner. The API refuses a
+// sandbox mode or an unsupported tool there, and this controller repeats the
+// refusal so a directly-created session never gets a sandbox namespace or
+// becomes Ready with scope its workspace does not have.
 package agentsession
 
 import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,9 +50,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 )
 
@@ -70,6 +79,11 @@ const (
 	// UnsupportedModeCondition says the session's mode is not one the platform
 	// knows; an unknown mode is refused rather than read as readonly (N2).
 	UnsupportedModeCondition = "UnsupportedMode"
+
+	// GrainUnsupportedCondition says a namespace-grain session asks for a mode or
+	// a tool a namespace-grain workspace does not have. The session stays Pending
+	// and no sandbox namespace is created for it.
+	GrainUnsupportedCondition = "GrainUnsupported"
 
 	// ExpiredCondition records why a session stopped being usable.
 	ExpiredCondition = "Expired"
@@ -135,6 +149,16 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 		return ctrl.Result{}, r.expire(ctx, session)
 	}
 
+	// A namespace-grain session may only be a readonly one carrying the grain
+	// tool set. This is the controller's half of the refusal: the API already
+	// rejects the same requests, and a session that was written directly in the
+	// pivot is held Pending here instead of being given a sandbox or made Ready.
+	if grainSession(session) {
+		if reason, message, unsupported := grainUnsupportedOf(session); unsupported {
+			return r.holdGrainUnsupported(ctx, session, reason, message)
+		}
+	}
+
 	switch session.Spec.Mode {
 	case "", appv1.SessionModeReadOnly:
 		return r.makeReady(ctx, session, now)
@@ -196,6 +220,7 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
+	meta.RemoveStatusCondition(&status.Conditions, GrainUnsupportedCondition)
 
 	if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
 		return ctrl.Result{}, err
@@ -204,6 +229,69 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 	// Expiry is a transition, not a poll: the session is looked at again exactly
 	// when it stops being usable.
 	return ctrl.Result{RequeueAfter: time.Until(expiresAt.Time)}, nil
+}
+
+// grainSession reports whether a session belongs to a namespace-grain workspace.
+//
+// The address annotation is authoritative for the objects the human API wrote;
+// the runtime cluster check covers a session created directly in the pivot
+// without going through that API. The two are combined for defense in depth.
+func grainSession(session *appv1.AgentSession) bool {
+	if session == nil {
+		return false
+	}
+	if session.Annotations[constants.AgentMemberNamespaceAnnotation] != "" {
+		return true
+	}
+	_, grain := agentgrain.GrainManagedNamespace(session.Spec.GroupRef.Cluster)
+	return grain
+}
+
+// grainUnsupportedOf names why a namespace-grain session asks for something the
+// workspace does not have, or reports that it is supported. It is shared with
+// the sandbox path so the two never describe the same refusal differently.
+func grainUnsupportedOf(session *appv1.AgentSession) (reason, message string, unsupported bool) {
+	if session == nil {
+		return "", "", false
+	}
+	if session.Spec.Mode == appv1.SessionModeSandbox {
+		return "SandboxNotSupported",
+			"namespace-grain workspaces support readonly sessions only; a sandbox session has no sandbox namespace and no member-side write webhook",
+			true
+	}
+	if disallowed := agentgrain.GrainDisallowedTools(session.Spec.Tools); len(disallowed) > 0 {
+		names := make([]string, 0, len(disallowed))
+		for _, tool := range disallowed {
+			names = append(names, string(tool))
+		}
+		return "ToolsNotSupported",
+			fmt.Sprintf("namespace-grain sessions support readonly tools only; the tool(s) %s are not available in this workspace",
+				strings.Join(names, ", ")),
+			true
+	}
+	return "", "", false
+}
+
+// holdGrainUnsupported keeps a namespace-grain session Pending with a condition
+// that names the unsupported mode or tools. Nothing on the member cluster is
+// touched. A session that had already become Ready (for instance before its
+// tool list was edited) stops being Ready and loses its token id, so a token
+// issued for the unsupported scope cannot keep verifying.
+func (r *Reconciler) holdGrainUnsupported(ctx context.Context, session *appv1.AgentSession, reason, message string) (ctrl.Result, error) {
+	status := session.Status
+	if status.Phase == appv1.SessionPhaseReady {
+		status.TokenJTI = ""
+	}
+	status.Phase = appv1.SessionPhasePending
+	status.ObservedGeneration = session.Generation
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               GrainUnsupportedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: session.Generation,
+	})
+	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
 }
 
 // holdUnknownMode refuses a mode the platform does not know.

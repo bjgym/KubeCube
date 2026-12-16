@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	rg "github.com/kubecube-io/kubecube/pkg/resourcegroup"
@@ -56,14 +57,14 @@ func (h *Handler) listMembers(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, name)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
 	// Reading the membership is reading the group, so it takes the group's own
 	// read verb rather than a new one: a caller who may not read the group is not
 	// given its contents through a side door.
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.GetVerb, namespace, "resourcegroups", "") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.GetVerb, addr.MemberNamespace, "resourcegroups", "") {
 		return
 	}
 
@@ -78,7 +79,7 @@ func (h *Handler) listMembers(c *gin.Context) {
 
 	answer := gin.H{
 		"group":     group.Name,
-		"namespace": group.Namespace,
+		"namespace": addr.MemberNamespace,
 		"groupUID":  group.Status.GroupUID,
 		"declared":  memberViews(inventory.Declared, string(rg.ClassDeclared)),
 		"derived":   derivedMemberViews(inventory.Derived, graph),
@@ -140,8 +141,14 @@ func readMemberObjects(ctx context.Context, group *appv1.ResourceGroup, user str
 	}
 	// No session UID: the marker group exists to let a member-side rule
 	// recognize an agent's write, and a person's read is not one. Leaving it out is
-	// what keeps this read from being mistaken for a session's.
-	access, err := memberAccessFor(group.Spec.Cluster, user, "")
+	// what keeps this read from being mistaken for a session's. A namespace-grain
+	// member uses its stored credential and its member namespace, since it has no
+	// user identity to impersonate and its pivot namespace is synthetic storage.
+	namespace, err := agentgrain.TargetNamespaceOfGroup(group)
+	if err != nil {
+		return nil, err
+	}
+	access, err := memberAccessForRead(group.Spec.Cluster, user, "")
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +184,7 @@ func readMemberObjects(ctx context.Context, group *appv1.ResourceGroup, user str
 			}
 			seen[gvr] = true
 
-			list, err := access.dynamic.Resource(gvr).Namespace(group.Namespace).List(ctx, metav1.ListOptions{})
+			list, err := access.dynamic.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				continue
 			}

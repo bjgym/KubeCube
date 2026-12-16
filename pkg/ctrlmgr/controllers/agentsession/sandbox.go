@@ -281,6 +281,19 @@ func ignoreAlreadyExists(err error) error {
 // by another controller — so it is asked about with a SubjectAccessReview rather
 // than inferred from the namespace existing.
 func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
+	// A namespace-grain session never gets a sandbox namespace. The API refuses
+	// the mode and the controller's observe path holds the session Pending; this
+	// guard is the last line so no future caller of ensureSandbox can create a
+	// member namespace for a grain session even if the session reached this path.
+	if grainSession(session) {
+		reason, message, unsupported := grainUnsupportedOf(session)
+		if !unsupported {
+			reason = "SandboxNotSupported"
+			message = "namespace-grain workspaces support readonly sessions only; no sandbox namespace is created for a grain session"
+		}
+		return r.holdGrainUnsupported(ctx, session, reason, message)
+	}
+
 	group, reason, err := r.groupOf(ctx, session)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -408,6 +421,7 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
+	meta.RemoveStatusCondition(&status.Conditions, GrainUnsupportedCondition)
 
 	if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
 		return ctrl.Result{}, err

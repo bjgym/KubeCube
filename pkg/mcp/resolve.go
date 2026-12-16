@@ -60,9 +60,12 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 		recorded.Status.SandboxNamespaceUID != established.SandboxNamespaceUID {
 		return Session{}, fmt.Errorf("the session's sandbox is no longer the one the token was issued for")
 	}
-	// The owner is compared rather than trusted: the token's subject is what the
-	// platform will impersonate, and a token whose subject is not the session's
-	// owner would act as somebody the session was never issued to.
+	// The owner is compared rather than trusted: the token's subject is the
+	// identity every action is attributed to — on a cluster-grain member it is
+	// also what the platform impersonates, while a namespace-grain request runs
+	// as the stored credential under this owner's session — so a token whose
+	// subject is not the session's owner would act as somebody the session was
+	// never issued to.
 	if established.Owner != "" && recorded.Spec.Owner.User != established.Owner {
 		return Session{}, fmt.Errorf("the token names %q as its owner, and the session belongs to %q",
 			established.Owner, recorded.Spec.Owner.User)

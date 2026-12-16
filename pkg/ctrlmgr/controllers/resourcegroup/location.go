@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
@@ -123,10 +124,21 @@ func (r *Reconciler) environmentOf(ctx context.Context, group *appv1.ResourceGro
 		return group.Status.Environment, false
 	}
 
-	namespaceLabels, err := r.Namespaces.NamespaceLabels(ctx, group.Spec.Cluster, group.Namespace)
+	// The labels are the member namespace's: a namespace-grain group's
+	// metadata.namespace is the pivot storage key, which carries no tenancy. A
+	// group whose address cannot be resolved keeps the last recorded answer
+	// rather than being labelled production.
+	namespace, err := agentgrain.TargetNamespaceOfGroup(group)
+	if err != nil {
+		clog.Info("resourcegroup: the member namespace of group %s/%s could not be resolved for its environment: %v",
+			group.Spec.Cluster, group.Namespace, err)
+		return group.Status.Environment, false
+	}
+
+	namespaceLabels, err := r.Namespaces.NamespaceLabels(ctx, group.Spec.Cluster, namespace)
 	if err != nil {
 		clog.Info("resourcegroup: the namespace %s/%s could not be read for its environment: %v",
-			group.Spec.Cluster, group.Namespace, err)
+			group.Spec.Cluster, namespace, err)
 		return group.Status.Environment, false
 	}
 

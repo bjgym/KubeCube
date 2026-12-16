@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/permission"
@@ -116,6 +117,13 @@ func requireAgentSession(c *gin.Context) (appv1.AgentSession, bool) {
 }
 
 // agentAccess builds the member-cluster access one session's reads run on.
+//
+// A cluster-grain member reads as the session's owner, with the session marker
+// group attached, and the owner's member RBAC decides. A namespace-grain member
+// reads with the stored member credential and no impersonation: that credential
+// cannot impersonate users and the member carries no agent webhook, while the
+// pivot-side platform-administrator boundary already decided the caller may use
+// the workspace. memberAccessForRead selects between the two.
 func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, bool) {
 	cluster := session.Spec.GroupRef.Cluster
 	if cluster == "" {
@@ -123,7 +131,7 @@ func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, boo
 		return nil, false
 	}
 
-	access, err := memberAccessFor(cluster, session.Spec.Owner.User, string(session.UID))
+	access, err := memberAccessForRead(cluster, session.Spec.Owner.User, string(session.UID))
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
 		return nil, false
@@ -202,14 +210,16 @@ func memberViews(refs []resourcegroup.Ref, class string) []memberView {
 var groupObjectsOf = listGroupObjects
 
 // GroupObjects is the enumeration the decision side reads a group's full
-// membership from: the same walk, the same impersonated identity and the same
-// bound as `list_group_resources`. One source is what keeps the list a person
-// sees, the list a session sees and the membership a decision consults from
-// being three answers to one question.
+// membership from: the same walk, the same member access and the same bound as
+// `list_group_resources`. The access is the session's owner on a cluster-grain
+// member and the stored member credential on a namespace-grain one, and the walk
+// reads the member namespace either way. One source is what keeps the list a
+// person sees, the list a session sees and the membership a decision consults
+// from being three answers to one question.
 //
-// It sits here rather than in pkg/permission because the walk needs the
-// impersonated member client this package owns, and pkg/permission cannot
-// import the surface that serves through it.
+// It sits here rather than in pkg/permission because the walk needs the member
+// client this package owns, and pkg/permission cannot import the surface that
+// serves through it.
 func GroupObjects(ctx context.Context, session *appv1.AgentSession) ([]*unstructured.Unstructured, error) {
 	if session == nil {
 		return nil, fmt.Errorf("no session was given, so there is no group to read")
@@ -217,8 +227,14 @@ func GroupObjects(ctx context.Context, session *appv1.AgentSession) ([]*unstruct
 	return listGroupObjects(ctx, *session)
 }
 
-// listGroupObjects reads every listable namespaced object of the group's
+// listGroupObjects reads every listable namespaced object of the group's member
 // namespace and lets the membership rules pick the members out of them.
+//
+// The namespace is the logical member namespace, not the pivot storage
+// namespace a namespace-grain session's objects live in: the members live in the
+// member cluster's own namespace. TargetNamespaceOfSession resolves that from
+// the address annotation and refuses a grain object whose annotation is missing,
+// rather than falling back to the synthetic storage key.
 //
 // Every kind is read rather than only the declared ones because a derived member
 // carries no label of its own: it is reached through its owner's chain, and the
@@ -227,7 +243,11 @@ func GroupObjects(ctx context.Context, session *appv1.AgentSession) ([]*unstruct
 // cannot vouch for an object it could not see, and a partial list that says so
 // is more useful than a refusal.
 func listGroupObjects(ctx context.Context, session appv1.AgentSession) ([]*unstructured.Unstructured, error) {
-	access, err := memberAccessFor(session.Spec.GroupRef.Cluster, session.Spec.Owner.User, string(session.UID))
+	namespace, err := agentgrain.TargetNamespaceOfSession(&session)
+	if err != nil {
+		return nil, err
+	}
+	access, err := memberAccessForRead(session.Spec.GroupRef.Cluster, session.Spec.Owner.User, string(session.UID))
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +260,6 @@ func listGroupObjects(ctx context.Context, session appv1.AgentSession) ([]*unstr
 		return nil, fmt.Errorf("reading what the cluster serves: %w", err)
 	}
 
-	namespace := session.Spec.GroupRef.Namespace
 	objects := make([]*unstructured.Unstructured, 0, 64)
 	seen := make(map[schema.GroupVersionResource]bool, len(resourceLists))
 
@@ -306,6 +325,9 @@ func describeGroup(c *gin.Context) {
 	}
 
 	group := &appv1.ResourceGroup{}
+	// The group lives beside its session on the pivot. For a namespace-grain
+	// session both sit in the derived storage namespace, and the session's
+	// groupRef carries that stored address.
 	key := clientKey(session.Spec.GroupRef.Namespace, session.Spec.GroupRef.Name)
 	if err := cli.Direct().Get(c.Request.Context(), key, group); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -355,6 +377,16 @@ func listPermissions(c *gin.Context) {
 		return
 	}
 
+	// A namespace-grain session's authorizations live in the pivot storage
+	// namespace, which the agent must never see or address. Its answer presents
+	// them under the logical member namespace; on a cluster-grain member the
+	// logical namespace is the session's own, so nothing changes.
+	logical, err := agentgrain.TargetNamespaceOfSession(&session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "resolving the session's workspace: %s", err.Error())
+		return
+	}
+
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
@@ -377,14 +409,34 @@ func listPermissions(c *gin.Context) {
 		if grant.Status.Phase != "" && grant.Status.Phase != appv1.PermissionPhaseActive {
 			continue
 		}
+		presented := *grant.DeepCopy()
+		presentPermission(&presented, logical, logical != session.Namespace)
 		if grant.Status.AbsorbedBy != "" {
-			absorbed = append(absorbed, *grant)
+			absorbed = append(absorbed, presented)
 			continue
 		}
-		active = append(active, *grant)
+		active = append(active, presented)
 	}
 
 	succeed(c, gin.H{"active": active, "absorbed": absorbed})
+}
+
+// presentPermission rewrites the internal pivot address of one authorization
+// into the logical member namespace of a namespace-grain workspace, the same
+// way the human API presents groups and sessions. A cluster-grain authorization
+// is left untouched.
+func presentPermission(grant *appv1.AgentPermission, logicalNamespace string, grain bool) {
+	if grant == nil || !grain {
+		return
+	}
+	grant.Namespace = logicalNamespace
+	if grant.Spec.GroupRef != nil {
+		grant.Spec.GroupRef.Namespace = logicalNamespace
+	}
+	if grant.Spec.SessionRef != nil {
+		grant.Spec.SessionRef.Namespace = logicalNamespace
+	}
+	agentgrain.StripAddressAnnotations(grant)
 }
 
 // appliesToSession reports whether an authorization is in force for one session.
@@ -535,8 +587,9 @@ func tailLinesOf(c *gin.Context) (int64, bool) {
 //
 // The object is read before the decision, because the decision can be narrowed by
 // the object's own labels and annotations and the read is what has them. The read
-// runs as the session's owner, so a read the owner may not make is refused by the
-// member cluster before any scope rule is consulted.
+// runs with the session's member access — the owner on a cluster-grain member,
+// the stored credential on a namespace-grain one — so a read that access may not
+// make is refused by the member cluster before any scope rule is consulted.
 func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name string) (*unstructured.Unstructured, permission.Target, schema.GroupVersionResource, schema.GroupVersionKind, bool) {
 	apiVersion := c.Query("apiVersion")
 	if apiVersion == "" {
@@ -566,7 +619,7 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 		case apierrors.IsNotFound(err):
 			fail(c, http.StatusNotFound, "the %s %q was not found in namespace %q of cluster %q", gvk.Kind, name, namespace, access.cluster)
 		case apierrors.IsForbidden(err):
-			fail(c, http.StatusForbidden, "the session's owner cannot read the %s %q, so the platform cannot read it either", gvk.Kind, name)
+			fail(c, http.StatusForbidden, "the session cannot read the %s %q, so the platform cannot read it either", gvk.Kind, name)
 		default:
 			fail(c, http.StatusInternalServerError, "reading the %s %q: %s", gvk.Kind, name, err.Error())
 		}

@@ -1,6 +1,18 @@
 # v1.9.3
 
 ## Feature
+- namespace-grain workspaces support the readonly agent centre: platform
+  administrators can list, create, read, modify and delete resource groups,
+  declare and release members, and open, revoke and issue tokens for readonly
+  sessions. Agent objects are stored in a pivot namespace derived from the
+  cluster UID and the managed namespace, so members that both own a namespace
+  named `gym` never share objects; that storage namespace is labelled as
+  internal agent storage and excluded from space inventory, onboarding and
+  livedata. Readonly sessions read through the stored member credential under
+  the platform-administrator boundary and keep the existing group baseline,
+  AgentPermission and permission-loader decisions; sandbox sessions, change
+  requests, manual authorizations and permission approvals remain unavailable
+  for a grain, and non-administrators are refused at the pivot
 - an AI session can read and propose through a dedicated surface, with its own
   credential: sessions are records the platform issues a token for once they are
   Ready, and every call is decided by the group's live membership plus the
@@ -36,8 +48,9 @@
   agent is ready, and the anchor survives the status subresource. Console
   operations on a namespace-grain member execute as the submitted credential and
   are limited to platform administrators, because a namespace-only credential
-  cannot impersonate console users; kubectl kubeconfig download/CloudShell and
-  agent sessions are not offered for that grain
+  cannot impersonate console users; kubectl kubeconfig download/CloudShell are
+  not offered for that grain. Readonly agent sessions use the stored credential
+  and derived pivot storage; sandbox and write sessions are not offered
 - a namespace-grain member's heartbeat is published by the agent into its
   managed namespace and pulled by the pivot with the stored credential, so the
   member no longer needs a route back to the pivot's API for the cluster to

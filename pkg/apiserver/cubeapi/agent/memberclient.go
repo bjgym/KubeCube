@@ -41,6 +41,12 @@ import (
 // can tell it apart. The group is a marker, not a permission — what the request
 // may do is still the owner's own RBAC, which is why the user name must be
 // present and an empty one is refused rather than left to become anonymous.
+//
+// This is the cluster-grain and write-path constructor. It deliberately refuses
+// a namespace-grain member: that credential cannot impersonate users (the
+// permission is cluster-scoped), the member carries no agent webhook, and a
+// grain has no sandbox namespace. Read paths and member management use
+// MemberReadConfig, which selects the grain constructor instead.
 func MemberConfig(cluster, owner, sessionUID string) (*rest.Config, error) {
 	if cluster == "" {
 		return nil, fmt.Errorf("no cluster was given")
@@ -49,21 +55,19 @@ func MemberConfig(cluster, owner, sessionUID string) (*rest.Config, error) {
 		return nil, fmt.Errorf("no owner was given, so a member request would have nobody to be")
 	}
 
-	internal, err := multicluster.Interface().Get(cluster)
-	if err != nil {
-		return nil, fmt.Errorf("the cluster %q is not available: %w", cluster, err)
-	}
-	if internal == nil || internal.Config == nil {
-		return nil, fmt.Errorf("the cluster %q holds no client configuration", cluster)
-	}
 	// Agent sessions assume member-side RBAC decides what the session owner may
 	// do, and add the session's marker group for member webhooks. A
 	// namespace-grain credential cannot impersonate users (cluster-scoped
 	// permission) and its member carries no KubeCube webhooks or session
-	// machinery, so forwarding the owner's name would simply 403. Refuse the
-	// surface explicitly until the grain has its own agent authorization model.
+	// machinery, so forwarding the owner's name would simply 403. Sandbox and
+	// write paths stay refused for a grain; read paths use GrainMemberConfig.
 	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); isNamespaceGrain {
-		return nil, fmt.Errorf("the cluster %q is a namespace-grain member; agent sessions are not available for namespace-grain members", cluster)
+		return nil, fmt.Errorf("the cluster %q is a namespace-grain member; impersonated agent access and sandbox writes are not available for it", cluster)
+	}
+
+	internal, err := memberClusterConfig(cluster)
+	if err != nil {
+		return nil, err
 	}
 
 	config := rest.CopyConfig(internal.Config)
@@ -73,6 +77,66 @@ func MemberConfig(cluster, owner, sessionUID string) (*rest.Config, error) {
 	}
 
 	return config, nil
+}
+
+// GrainMemberConfig builds the read-only member access a namespace-grain
+// workspace uses.
+//
+// The stored credential is the member-side permission boundary. The platform
+// already decided at the pivot that only a platform administrator may use this
+// workspace, so the request runs as the credential itself: it does not
+// impersonate the console user and adds no session marker group, because the
+// grain has no member-side agent webhook to act on one. The caller still has to
+// be a read path; write paths keep calling MemberConfig, which refuses grain.
+func GrainMemberConfig(cluster string) (*rest.Config, error) {
+	if cluster == "" {
+		return nil, fmt.Errorf("no cluster was given")
+	}
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); !isNamespaceGrain {
+		return nil, fmt.Errorf("the cluster %q is not a namespace-grain member, so it has no stored-credential read path", cluster)
+	}
+
+	internal, err := memberClusterConfig(cluster)
+	if err != nil {
+		return nil, err
+	}
+	config := rest.CopyConfig(internal.Config)
+	// A grain reads as the submitted credential itself. Clearing Impersonation
+	// explicitly keeps a configuration that happened to carry one from leaking
+	// into a path that must not impersonate.
+	config.Impersonate = rest.ImpersonationConfig{}
+	return config, nil
+}
+
+// MemberReadConfig selects the member configuration for a read or member
+// management call: the stored credential for a namespace-grain member, and the
+// existing impersonated owner configuration for a cluster-grain member.
+func MemberReadConfig(cluster, owner, sessionUID string) (*rest.Config, error) {
+	if cluster == "" {
+		return nil, fmt.Errorf("no cluster was given")
+	}
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); isNamespaceGrain {
+		return GrainMemberConfig(cluster)
+	}
+	return MemberConfig(cluster, owner, sessionUID)
+}
+
+// memberClusterConfig reads a member cluster's stored configuration without
+// guessing a fallback. Both constructors share it so the "cluster not
+// available" and "no client configuration" refusals stay identical.
+func memberClusterConfig(cluster string) (*multicluster.InternalCluster, error) {
+	mgr := multicluster.Interface()
+	if mgr == nil {
+		return nil, fmt.Errorf("the multi-cluster manager is not available")
+	}
+	internal, err := mgr.Get(cluster)
+	if err != nil {
+		return nil, fmt.Errorf("the cluster %q is not available: %w", cluster, err)
+	}
+	if internal == nil || internal.Config == nil {
+		return nil, fmt.Errorf("the cluster %q holds no client configuration", cluster)
+	}
+	return internal, nil
 }
 
 // memberAccess is one request's way into a member cluster: the impersonated
@@ -91,12 +155,30 @@ type memberAccess struct {
 }
 
 // memberAccessFor builds the access one request uses in one member cluster.
+//
+// It is the cluster-grain and write-path builder. A namespace-grain read uses
+// memberAccessForRead instead, which runs as the stored credential.
 func memberAccessFor(cluster, owner, sessionUID string) (*memberAccess, error) {
 	config, err := MemberConfig(cluster, owner, sessionUID)
 	if err != nil {
 		return nil, err
 	}
+	return newMemberAccess(cluster, config)
+}
 
+// memberAccessForRead builds the access a read or member-management request uses.
+// A namespace-grain member runs as its stored credential, with no impersonation
+// and no session marker; a cluster-grain member keeps the existing impersonated
+// owner path unchanged.
+func memberAccessForRead(cluster, owner, sessionUID string) (*memberAccess, error) {
+	config, err := MemberReadConfig(cluster, owner, sessionUID)
+	if err != nil {
+		return nil, err
+	}
+	return newMemberAccess(cluster, config)
+}
+
+func newMemberAccess(cluster string, config *rest.Config) (*memberAccess, error) {
 	mapper, err := memberMapperOf(cluster)
 	if err != nil {
 		return nil, err

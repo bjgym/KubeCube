@@ -57,5 +57,11 @@ func Interface() Manager {
 	if isFake {
 		return fakeMultiClusterMgr
 	}
+	if ManagerImpl == nil {
+		// A test binary without a kubeconfig has no manager. Returning a typed
+		// nil would make an interface nil check pass and the first method call
+		// panic; callers that must fail closed ask this question before use.
+		return nil
+	}
 	return ManagerImpl
 }

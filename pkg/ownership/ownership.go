@@ -295,7 +295,11 @@ func ManagedSelector() labels.Selector {
 		// a requirement on a constant key with no values cannot fail to build
 		return labels.Nothing()
 	}
-	return labels.NewSelector().Add(*req)
+	notStorage, err := labels.NewRequirement(constants.AgentStorageLabel, selection.DoesNotExist, nil)
+	if err != nil {
+		return labels.Nothing()
+	}
+	return labels.NewSelector().Add(*req, *notStorage)
 }
 
 // UnownedSelector matches the namespaces no tenant or project owns. They are not
@@ -307,7 +311,14 @@ func UnownedSelector() labels.Selector {
 		// a requirement on a constant key with no values cannot fail to build
 		return labels.Nothing()
 	}
-	return labels.NewSelector().Add(*req)
+	// A namespace the platform created to store a namespace-grain member's agent
+	// objects is not an unmanaged namespace somebody left behind: it is internal
+	// storage, and offering it for adoption would hand its objects to a project.
+	notStorage, err := labels.NewRequirement(constants.AgentStorageLabel, selection.DoesNotExist, nil)
+	if err != nil {
+		return labels.Nothing()
+	}
+	return labels.NewSelector().Add(*req, *notStorage)
 }
 
 func parse(value string) (Kind, string, bool) {

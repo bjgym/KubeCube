@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
@@ -184,6 +185,22 @@ func TestOnboardable(t *testing.T) {
 		{
 			name:    "a namespace being deleted is refused",
 			ns:      terminating,
+			tenant:  "t1",
+			project: "p1",
+			wantErr: true,
+		},
+		{
+			name: "the platform's agent storage is refused",
+			ns: makeNs(agentgrain.StorageNamespacePrefix+"0123456789abcdef", map[string]string{
+				constants.AgentStorageLabel: "true",
+			}),
+			tenant:  "t1",
+			project: "p1",
+			wantErr: true,
+		},
+		{
+			name:    "a reserved agent storage prefix is refused",
+			ns:      makeNs(agentgrain.StorageNamespacePrefix+"0123456789abcdef", nil),
 			tenant:  "t1",
 			project: "p1",
 			wantErr: true,

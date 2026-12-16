@@ -102,6 +102,24 @@ const (
 	// trusting a name a caller supplied.
 	LabelSessionUID = "kubecube.io/session-uid"
 
+	// AgentStorageLabel marks a pivot namespace that stores the agent objects of
+	// one namespace-grain member's managed namespace. Such a namespace is
+	// infrastructure: it is not a space, cannot be adopted into a tenant, and is
+	// never inventoried as one.
+	AgentStorageLabel = "kubecube.io/agent-storage"
+
+	// AgentClusterAnnotation records the member cluster an agent object or
+	// storage namespace belongs to. The human API and UI keep addressing a
+	// namespace-grain workspace by cluster and member namespace; this is the
+	// durable record of that address on the pivot.
+	AgentClusterAnnotation = "kubecube.io/agent-cluster"
+
+	// AgentMemberNamespaceAnnotation records the member namespace an agent
+	// object belongs to. The object's metadata.namespace is the pivot storage
+	// namespace, which for a namespace-grain member is derived from the cluster
+	// identity rather than copied from the member namespace.
+	AgentMemberNamespaceAnnotation = "kubecube.io/agent-member-namespace"
+
 	// SandboxLockName is the ConfigMap that serializes the sandbox writes of one
 	// session. Creating it is the lock; the API server's uniqueness is what makes
 	// the claim atomic across processes.

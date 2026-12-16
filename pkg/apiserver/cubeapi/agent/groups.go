@@ -21,12 +21,14 @@ import (
 	"io"
 	"net/http"
 
+	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -47,7 +49,40 @@ func (h *Handler) listResourceGroups(c *gin.Context) {
 	if !ok {
 		return
 	}
+	cluster := requestCluster(c)
 	namespace := c.Query("namespace")
+
+	// A namespace-grain workspace addresses its groups by (cluster, member
+	// namespace). Its objects live in a derived pivot storage namespace, so the
+	// list resolves the address first and never enumerates the internal storage.
+	if _, grain := agentgrain.GrainManagedNamespace(cluster); grain {
+		if namespace == "" {
+			namespace, _ = agentgrain.GrainManagedNamespace(cluster)
+		}
+		addr, ok := resolveAgentAddress(c, cluster, namespace)
+		if !ok {
+			return
+		}
+		cli, err := pivot()
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "%s", err.Error())
+			return
+		}
+		list := &appv1.ResourceGroupList{}
+		if err := cli.Direct().List(c.Request.Context(), list, client.InNamespace(addr.StorageNamespace)); err != nil {
+			fail(c, http.StatusInternalServerError, "listing resource groups: %s", err.Error())
+			return
+		}
+		for i := range list.Items {
+			if target, err := agentgrain.TargetNamespaceOfGroup(&list.Items[i]); err != nil ||
+				list.Items[i].Spec.Cluster != addr.Cluster || target != addr.MemberNamespace {
+				continue
+			}
+			presentGroup(addr, &list.Items[i])
+		}
+		succeed(c, listResult{Total: len(list.Items), Items: list.Items})
+		return
+	}
 
 	// A group list is not about one group yet, so there is no cluster to take
 	// from an object. The platform's own cluster is where the caller's tenancy
@@ -73,7 +108,16 @@ func (h *Handler) listResourceGroups(c *gin.Context) {
 		return
 	}
 
-	succeed(c, listResult{Total: len(list.Items), Items: list.Items})
+	// Normal workspaces never show a grain object's synthetic storage namespace;
+	// grain objects are addressable only through their cluster context.
+	items := make([]appv1.ResourceGroup, 0, len(list.Items))
+	for i := range list.Items {
+		if list.Items[i].Annotations[constants.AgentMemberNamespaceAnnotation] != "" {
+			continue
+		}
+		items = append(items, list.Items[i])
+	}
+	succeed(c, listResult{Total: len(items), Items: items})
 }
 
 // createResourceGroup creates a group in one namespace of one cluster.
@@ -107,17 +151,18 @@ func (h *Handler) createResourceGroup(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the group names no cluster")
 		return
 	}
-
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, namespace, "resourcegroups", "") {
+	if cluster := requestCluster(c); cluster != "" && cluster != group.Spec.Cluster {
+		fail(c, http.StatusBadRequest, "the request names cluster %q and the body names %q", cluster, group.Spec.Cluster)
 		return
 	}
 
-	if err := namespaceInCluster(c, group.Spec.Cluster, namespace); err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
+	addr, ok := resolveAgentAddress(c, group.Spec.Cluster, namespace)
+	if !ok {
 		return
 	}
 
-	group.Namespace = namespace
+	// Internal address annotations are the platform's, never the caller's.
+	agentgrain.StripAddressAnnotations(group)
 	group.ResourceVersion = ""
 	group.UID = ""
 
@@ -126,15 +171,39 @@ func (h *Handler) createResourceGroup(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
 		return
 	}
+
+	if addr.Grain {
+		if err := validateGrainGroup(group, addr); err != nil {
+			fail(c, http.StatusBadRequest, "%s", err.Error())
+			return
+		}
+		if err := agentgrain.EnsureStorageNamespace(c.Request.Context(), cli.Direct(), addr); err != nil {
+			fail(c, http.StatusInternalServerError, "preparing the namespace-grain workspace storage: %s", err.Error())
+			return
+		}
+		group.Namespace = addr.StorageNamespace
+		agentgrain.ApplyAddress(group, addr)
+	} else {
+		if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, namespace, "resourcegroups", "") {
+			return
+		}
+		if err := namespaceInCluster(c, group.Spec.Cluster, namespace); err != nil {
+			fail(c, http.StatusBadRequest, "%s", err.Error())
+			return
+		}
+		group.Namespace = namespace
+	}
+
 	if err := cli.Direct().Create(c.Request.Context(), group); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			fail(c, http.StatusConflict, "the group %s/%s already exists", namespace, group.Name)
+			fail(c, http.StatusConflict, "the group %s/%s already exists", addr.MemberNamespace, group.Name)
 			return
 		}
 		fail(c, http.StatusInternalServerError, "creating the resource group: %s", err.Error())
 		return
 	}
 
+	presentGroup(addr, group)
 	succeed(c, group)
 }
 
@@ -146,14 +215,15 @@ func (h *Handler) getResourceGroup(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, name)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.GetVerb, namespace, "resourcegroups", "") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.GetVerb, addr.MemberNamespace, "resourcegroups", "") {
 		return
 	}
 
+	presentGroup(addr, group)
 	succeed(c, group)
 }
 
@@ -170,11 +240,11 @@ func (h *Handler) patchResourceGroup(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, name)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.PatchVerb, namespace, "resourcegroups", "") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.PatchVerb, addr.MemberNamespace, "resourcegroups", "") {
 		return
 	}
 
@@ -188,6 +258,15 @@ func (h *Handler) patchResourceGroup(c *gin.Context) {
 		return
 	}
 
+	preserve := map[string]string(nil)
+	if addr.Grain {
+		preserve = map[string]string{
+			constants.AgentClusterAnnotation:         addr.Cluster,
+			constants.AgentMemberNamespaceAnnotation: addr.MemberNamespace,
+		}
+	}
+	body = stripAddressAnnotations(body, preserve)
+
 	// A patch that names a cluster has to be checked before it is applied: once
 	// the object is written there is nothing left to refuse.
 	probe := struct {
@@ -196,7 +275,26 @@ func (h *Handler) patchResourceGroup(c *gin.Context) {
 		} `json:"spec"`
 	}{}
 	if err := json.Unmarshal(body, &probe); err == nil && probe.Spec.Cluster != "" && probe.Spec.Cluster != group.Spec.Cluster {
+		if addr.Grain {
+			fail(c, http.StatusBadRequest, "a group's cluster cannot change: its members live there, and moving the group would leave them behind")
+			return
+		}
 		if err := namespaceInCluster(c, probe.Spec.Cluster, namespace); err != nil {
+			fail(c, http.StatusBadRequest, "%s", err.Error())
+			return
+		}
+	}
+
+	// A grain patch is validated against the object it would produce before it
+	// is sent, so a sandbox default or a moved cluster is refused rather than
+	// written and left for a controller to notice.
+	if addr.Grain {
+		simulated, err := applyMergePatch(group, body)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "the patch could not be applied: %s", err.Error())
+			return
+		}
+		if err := validateGrainGroup(simulated, addr); err != nil {
 			fail(c, http.StatusBadRequest, "%s", err.Error())
 			return
 		}
@@ -209,6 +307,7 @@ func (h *Handler) patchResourceGroup(c *gin.Context) {
 		return
 	}
 
+	presentGroup(addr, patched)
 	succeed(c, patched)
 }
 
@@ -220,11 +319,11 @@ func (h *Handler) deleteResourceGroup(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, name)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, namespace, "resourcegroups", "") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, addr.MemberNamespace, "resourcegroups", "") {
 		return
 	}
 
@@ -239,6 +338,24 @@ func (h *Handler) deleteResourceGroup(c *gin.Context) {
 	}
 
 	response.SuccessReturn(c, nil)
+}
+
+// applyMergePatch simulates a JSON merge patch over one group so a grain patch
+// can be validated before it reaches the API server.
+func applyMergePatch(group *appv1.ResourceGroup, patch []byte) (*appv1.ResourceGroup, error) {
+	original, err := json.Marshal(group)
+	if err != nil {
+		return nil, err
+	}
+	merged, err := jsonpatch.MergePatch(original, patch)
+	if err != nil {
+		return nil, err
+	}
+	out := &appv1.ResourceGroup{}
+	if err := json.Unmarshal(merged, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // pivotPatch writes one JSON merge patch and reads the result back into out.

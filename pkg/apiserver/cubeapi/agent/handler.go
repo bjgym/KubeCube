@@ -22,10 +22,12 @@ limitations under the License.
 // The two halves sit in one package because they answer about the same objects
 // and must agree about them. They are not the same boundary, though, and the
 // difference is deliberate: the human API runs after the console's own
-// authentication and authorizes every call against the caller's RBAC before it
-// touches anything, while the agent surface runs on a session token that carries
-// no cluster credential at all, and reaches a member cluster only by
-// impersonating the session's owner.
+// authentication and authorizes every cluster-grain call against the caller's
+// member RBAC (a namespace-grain call uses the pivot's platform-administrator
+// boundary instead), while the agent surface runs on a session token that
+// carries no cluster credential at all: it impersonates the session's owner on a
+// cluster-grain member and uses the stored member credential on a readonly
+// namespace-grain read path.
 package agent
 
 import (
@@ -40,8 +42,10 @@ import (
 	userinfo "k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
+	"github.com/kubecube-io/kubecube/pkg/multicluster"
 	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
 	"github.com/kubecube-io/kubecube/pkg/utils/access"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -92,26 +96,34 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	// Authorizations. Reading runs a read-only session; the rest is the lifecycle
 	// a person drives from the console: a Manual authorization is written by hand,
 	// revoked in place, and previewed against the cluster before it is saved.
-	r.GET("/agentpermissions", h.listAgentPermissions)
-	r.GET("/agentpermissions/:namespace/:name", h.getAgentPermission)
-	r.POST("/agentpermissions", h.createAgentPermission)
-	r.DELETE("/agentpermissions/:namespace/:name", h.deleteAgentPermission)
-	r.POST("/agentpermissions/:namespace/:name/revoke", h.revokeAgentPermission)
-	r.POST("/agentpermissions/:namespace/:name/restore", h.restoreAgentPermission)
-	r.GET("/agentpermissions/:namespace/:name/resolved", h.resolveAgentPermission)
+	//
+	// The whole authorization/approval family is intentionally unavailable for a
+	// namespace-grain workspace in this version: the workspace has no member-side
+	// agent webhook and no sandbox, and the console disables these tabs. A grain
+	// request gets an explicit refusal naming the limitation rather than a bare
+	// permission error.
+	permissions := r.Group("", grainUnsupported("manual authorizations and authorization previews"))
+	permissions.GET("/agentpermissions", h.listAgentPermissions)
+	permissions.GET("/agentpermissions/:namespace/:name", h.getAgentPermission)
+	permissions.POST("/agentpermissions", h.createAgentPermission)
+	permissions.DELETE("/agentpermissions/:namespace/:name", h.deleteAgentPermission)
+	permissions.POST("/agentpermissions/:namespace/:name/revoke", h.revokeAgentPermission)
+	permissions.POST("/agentpermissions/:namespace/:name/restore", h.restoreAgentPermission)
+	permissions.GET("/agentpermissions/:namespace/:name/resolved", h.resolveAgentPermission)
 
 	// Permission requests are what a session submits and a person decides. The
 	// decision is a ledger entry: the controller is what advances the phase, so
 	// the console cannot approve a request by accident of two writes racing.
-	r.GET("/permissionrequests", h.listPermissionRequests)
-	r.GET("/permissionrequests/:namespace/:name", h.getPermissionRequest)
-	r.GET("/permissionrequests/:namespace/:name/resolved", h.resolvePermissionRequest)
-	r.POST("/permissionrequests/:namespace/:name/approve", h.approvePermissionRequest)
-	r.POST("/permissionrequests/:namespace/:name/reject", h.rejectPermissionRequest)
+	requests := r.Group("", grainUnsupported("permission requests and approvals"))
+	requests.GET("/permissionrequests", h.listPermissionRequests)
+	requests.GET("/permissionrequests/:namespace/:name", h.getPermissionRequest)
+	requests.GET("/permissionrequests/:namespace/:name/resolved", h.resolvePermissionRequest)
+	requests.POST("/permissionrequests/:namespace/:name/approve", h.approvePermissionRequest)
+	requests.POST("/permissionrequests/:namespace/:name/reject", h.rejectPermissionRequest)
 
 	// Change requests land through the channel that already owns those objects;
 	// that surface is served beside the sandbox writer.
-	AddChangeRequestHumanApisTo(r, h)
+	AddChangeRequestHumanApisTo(r.Group("", grainUnsupported("change requests")), h)
 }
 
 // checkAuthorize is the human API's authorization boundary.
@@ -159,6 +171,14 @@ func pivot() (mgrclient.Client, error) {
 // checkbox that writes those rules, and a check that asked a different question
 // would be one the catalogue could not grant.
 func authorizeNow(c *gin.Context, cluster, user, verb, namespace, resource, subresource string) bool {
+	// A namespace-grain member cannot answer a console-user authorization
+	// question: its credential cannot impersonate users and its member has no
+	// agent RBAC. The pivot-side platform-administrator boundary answers instead,
+	// and refuses anything it cannot verify.
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); isNamespaceGrain {
+		return requireGrainAdmin(c, cluster)
+	}
+
 	attrs := &authorizer.AttributesRecord{
 		User:            &userinfo.DefaultInfo{Name: user},
 		Verb:            verb,
@@ -178,35 +198,64 @@ func authorizeNow(c *gin.Context, cluster, user, verb, namespace, resource, subr
 }
 
 // getGroup reads one group and answers the request when it is not there.
-func getGroup(ctx context.Context, c *gin.Context, namespace, name string) (*appv1.ResourceGroup, bool) {
+//
+// The request's cluster context selects the pivot storage address; the returned
+// address is what callers use to present the logical namespace and to reach the
+// member cluster. A namespace-grain request that names another cluster's storage
+// or namespace is treated as absent rather than disclosed.
+func getGroup(ctx context.Context, c *gin.Context, cluster, namespace, name string) (*appv1.ResourceGroup, agentgrain.Address, bool) {
+	addr, ok := resolveAgentAddress(c, cluster, namespace)
+	if !ok {
+		return nil, agentgrain.Address{}, false
+	}
+
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return nil, false
+		return nil, agentgrain.Address{}, false
 	}
 
 	group := &appv1.ResourceGroup{}
-	if err := cli.Direct().Get(ctx, clientKey(namespace, name), group); err != nil {
+	if err := cli.Direct().Get(ctx, clientKey(addr.StorageNamespace, name), group); err != nil {
 		failNotFound(c, "resource group", err)
-		return nil, false
+		return nil, agentgrain.Address{}, false
 	}
-	return group, true
+	if addr.Grain {
+		target, err := agentgrain.TargetNamespaceOfGroup(group)
+		if err != nil || group.Spec.Cluster != addr.Cluster || target != addr.MemberNamespace {
+			fail(c, http.StatusNotFound, "the resource group was not found in this workspace")
+			return nil, agentgrain.Address{}, false
+		}
+	}
+	return group, addr, true
 }
 
 // getSession reads one session and answers the request when it is not there.
-func getSessionObject(ctx context.Context, c *gin.Context, namespace, name string) (*appv1.AgentSession, bool) {
+func getSessionObject(ctx context.Context, c *gin.Context, cluster, namespace, name string) (*appv1.AgentSession, agentgrain.Address, bool) {
+	addr, ok := resolveAgentAddress(c, cluster, namespace)
+	if !ok {
+		return nil, agentgrain.Address{}, false
+	}
+
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return nil, false
+		return nil, agentgrain.Address{}, false
 	}
 
 	session := &appv1.AgentSession{}
-	if err := cli.Direct().Get(ctx, clientKey(namespace, name), session); err != nil {
+	if err := cli.Direct().Get(ctx, clientKey(addr.StorageNamespace, name), session); err != nil {
 		failNotFound(c, "agent session", err)
-		return nil, false
+		return nil, agentgrain.Address{}, false
 	}
-	return session, true
+	if addr.Grain {
+		target, err := agentgrain.TargetNamespaceOfSession(session)
+		if err != nil || session.Spec.GroupRef.Cluster != addr.Cluster || target != addr.MemberNamespace {
+			fail(c, http.StatusNotFound, "the agent session was not found in this workspace")
+			return nil, agentgrain.Address{}, false
+		}
+	}
+	return session, addr, true
 }
 
 // sessionCluster is the cluster a session's object names, which is the cluster

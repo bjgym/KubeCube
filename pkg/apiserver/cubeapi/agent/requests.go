@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
@@ -750,10 +751,26 @@ func (h *Handler) listPermissionRequests(c *gin.Context) {
 		return
 	}
 
+	// A platform-wide request queue never shows a namespace-grain workspace's
+	// internal records: that workspace has no request or approval flow and is
+	// addressed only through its own cluster context.
+	storage := map[string]bool{}
+	if namespace == "" {
+		var err error
+		storage, err = agentgrain.StorageNamespaceNames(c.Request.Context(), cli.Direct())
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "reading the agent storage namespaces: %s", err.Error())
+			return
+		}
+	}
+
 	phase := c.Query("phase")
 	views := make([]requestView, 0, len(list.Items))
 	for i := range list.Items {
 		request := &list.Items[i]
+		if storage[request.Namespace] {
+			continue
+		}
 		if !phaseMatches(phase, string(request.Status.Phase)) {
 			continue
 		}

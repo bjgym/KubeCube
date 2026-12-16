@@ -18,6 +18,7 @@ package agent
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -25,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/permission"
@@ -56,11 +58,11 @@ func (h *Handler) createSession(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, name)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, namespace, "agentsessions", "") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "agentsessions", "") {
 		return
 	}
 
@@ -74,11 +76,18 @@ func (h *Handler) createSession(c *gin.Context) {
 		return
 	}
 	if string(group.UID) == "" {
-		fail(c, http.StatusConflict, "the group %s/%s has no UID yet, so a session cannot be bound to it", namespace, group.Name)
+		fail(c, http.StatusConflict, "the group %s/%s has no UID yet, so a session cannot be bound to it", addr.MemberNamespace, group.Name)
 		return
 	}
 
-	mode, err := sessionModeOf(requested.Spec.Mode, group.Spec.Agent.DefaultMode)
+	grain := addr.Grain || agentgrain.IsGrainGroup(group)
+	var mode appv1.SessionMode
+	var err error
+	if grain {
+		mode, err = grainSessionMode(requested.Spec.Mode, group.Spec.Agent.DefaultMode)
+	} else {
+		mode, err = sessionModeOf(requested.Spec.Mode, group.Spec.Agent.DefaultMode)
+	}
 	if err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
@@ -86,20 +95,40 @@ func (h *Handler) createSession(c *gin.Context) {
 
 	tools := requested.Spec.Tools
 	if len(tools) == 0 {
-		tools = defaultSessionTools(mode)
+		if grain {
+			tools = agentgrain.GrainSessionTools()
+		} else {
+			tools = defaultSessionTools(mode)
+		}
 	}
 	if err := validateTools(tools); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
-	if err := validateSessionTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+	if grain {
+		if disallowed := agentgrain.GrainDisallowedTools(tools); len(disallowed) > 0 {
+			names := make([]string, 0, len(disallowed))
+			for _, tool := range disallowed {
+				names = append(names, string(tool))
+			}
+			fail(c, http.StatusBadRequest,
+				"namespace-grain sessions support readonly tools only; the tool(s) %s are not available in this workspace",
+				strings.Join(names, ", "))
+			return
+		}
+		if requested.Spec.Sandbox.TTL != nil {
+			fail(c, http.StatusBadRequest,
+				"namespace-grain sessions have no sandbox, so sandbox.ttl does not apply; the session lifetime is bounded by the platform and the group's maxSessionTTL")
+			return
+		}
+	} else if err := validateSessionTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
 
 	session := &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
+			Namespace: addr.StorageNamespace,
 			Name:      requested.Name,
 		},
 		Spec: appv1.AgentSessionSpec{
@@ -113,10 +142,14 @@ func (h *Handler) createSession(c *gin.Context) {
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:    mode,
-			Tools:   tools,
-			Sandbox: requested.Spec.Sandbox,
+			Mode:  mode,
+			Tools: tools,
 		},
+	}
+	if grain {
+		agentgrain.ApplyAddress(session, addr)
+	} else {
+		session.Spec.Sandbox = requested.Spec.Sandbox
 	}
 
 	cli, err := pivot()
@@ -126,7 +159,7 @@ func (h *Handler) createSession(c *gin.Context) {
 	}
 	if err := cli.Direct().Create(c.Request.Context(), session); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			fail(c, http.StatusConflict, "the session %s/%s already exists", namespace, session.Name)
+			fail(c, http.StatusConflict, "the session %s/%s already exists", addr.MemberNamespace, session.Name)
 			return
 		}
 		fail(c, http.StatusInternalServerError, "creating the agent session: %s", err.Error())
@@ -137,6 +170,7 @@ func (h *Handler) createSession(c *gin.Context) {
 	// controller's to write, and a creation that wrote it itself would race the
 	// pass that decides whether the session can become Ready at all.
 	session.Status.Phase = appv1.SessionPhasePending
+	presentSession(addr, session)
 	succeedAccepted(c, gin.H{"session": session})
 }
 
@@ -148,11 +182,11 @@ func (h *Handler) listSessions(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	group, found := getGroup(c.Request.Context(), c, namespace, name)
+	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.ListVerb, namespace, "agentsessions", "") {
+	if !authorizeNow(c, group.Spec.Cluster, user, constants.ListVerb, addr.MemberNamespace, "agentsessions", "") {
 		return
 	}
 
@@ -163,7 +197,7 @@ func (h *Handler) listSessions(c *gin.Context) {
 	}
 
 	list := &appv1.AgentSessionList{}
-	if err := cli.Direct().List(c.Request.Context(), list, client.InNamespace(namespace)); err != nil {
+	if err := cli.Direct().List(c.Request.Context(), list, client.InNamespace(group.Namespace)); err != nil {
 		fail(c, http.StatusInternalServerError, "listing agent sessions: %s", err.Error())
 		return
 	}
@@ -174,6 +208,7 @@ func (h *Handler) listSessions(c *gin.Context) {
 	items := make([]appv1.AgentSession, 0, len(list.Items))
 	for i := range list.Items {
 		if list.Items[i].Spec.GroupRef.UID == string(group.UID) {
+			presentSession(addr, &list.Items[i])
 			items = append(items, list.Items[i])
 		}
 	}
@@ -189,7 +224,7 @@ func (h *Handler) getSession(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	session, found := getSessionObject(c.Request.Context(), c, namespace, name)
+	session, addr, found := getSessionObject(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
@@ -198,10 +233,11 @@ func (h *Handler) getSession(c *gin.Context) {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
-	if !authorizeNow(c, cluster, user, constants.GetVerb, namespace, "agentsessions", "") {
+	if !authorizeNow(c, cluster, user, constants.GetVerb, addr.MemberNamespace, "agentsessions", "") {
 		return
 	}
 
+	presentSession(addr, session)
 	succeed(c, session)
 }
 
@@ -219,7 +255,7 @@ func (h *Handler) revokeSession(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	session, found := getSessionObject(c.Request.Context(), c, namespace, name)
+	session, addr, found := getSessionObject(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
@@ -228,7 +264,7 @@ func (h *Handler) revokeSession(c *gin.Context) {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
-	if !authorizeNow(c, cluster, user, constants.DeleteVerb, namespace, "agentsessions", "") {
+	if !authorizeNow(c, cluster, user, constants.DeleteVerb, addr.MemberNamespace, "agentsessions", "") {
 		return
 	}
 
@@ -245,6 +281,7 @@ func (h *Handler) revokeSession(c *gin.Context) {
 		return
 	}
 
+	presentSession(addr, session)
 	succeed(c, session)
 }
 
@@ -263,7 +300,7 @@ func (h *Handler) issueToken(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 
-	session, found := getSessionObject(c.Request.Context(), c, namespace, name)
+	session, addr, found := getSessionObject(c.Request.Context(), c, requestCluster(c), namespace, name)
 	if !found {
 		return
 	}
@@ -272,7 +309,7 @@ func (h *Handler) issueToken(c *gin.Context) {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
-	if !authorizeNow(c, cluster, user, constants.UpdateVerb, namespace, "agentsessions", "status") {
+	if !authorizeNow(c, cluster, user, constants.UpdateVerb, addr.MemberNamespace, "agentsessions", "status") {
 		return
 	}
 
@@ -320,6 +357,7 @@ func (h *Handler) issueToken(c *gin.Context) {
 		return
 	}
 
+	presentSession(addr, session)
 	succeed(c, gin.H{"token": token, "session": session})
 }
 
@@ -344,6 +382,26 @@ func sessionModeOf(requested, groupDefault appv1.SessionMode) (appv1.SessionMode
 	default:
 		return "", errString("the session asks for mode " + string(mode) + ", which is neither readonly nor sandbox")
 	}
+}
+
+// grainSessionMode restricts a namespace-grain session to readonly.
+//
+// A grain has no sandbox namespace and no member-side write webhook, so a
+// sandbox request is refused with a clear 400 rather than accepted and held. An
+// absent mode follows the group's default only when that default is readonly;
+// a group that somehow asks for sandbox is refused as well.
+func grainSessionMode(requested, groupDefault appv1.SessionMode) (appv1.SessionMode, error) {
+	mode := requested
+	if mode == "" {
+		mode = groupDefault
+	}
+	if mode == "" {
+		mode = appv1.SessionModeReadOnly
+	}
+	if mode != appv1.SessionModeReadOnly {
+		return "", errString("namespace-grain workspaces support readonly sessions only; sandbox is not available")
+	}
+	return appv1.SessionModeReadOnly, nil
 }
 
 // validateTools refuses a tool list the platform does not offer.

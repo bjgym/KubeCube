@@ -23,6 +23,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
@@ -64,6 +65,13 @@ func onboardable(ns *v1.Namespace, tenant, project string) error {
 
 	if tenant == "" || project == "" {
 		return fmt.Errorf("the request names no tenant or no project")
+	}
+
+	// A pivot namespace that stores one namespace-grain member's agent objects is
+	// infrastructure. Handing it to a project would expose the agent records as
+	// the project's space and make the platform's own storage depend on a tenant.
+	if agentgrain.IsStorageNamespace(ns) || strings.HasPrefix(ns.Name, agentgrain.StorageNamespacePrefix) {
+		return fmt.Errorf("it is the platform's internal agent storage namespace")
 	}
 
 	if kind, name, ok := ownership.Of(ns); ok {

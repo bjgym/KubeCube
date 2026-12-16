@@ -178,6 +178,9 @@ func TestSelectors(t *testing.T) {
 		ns("kubecube-tenant-t2", TenantLabels("t2")),
 		ns("default", nil),
 		ns("kube-public", map[string]string{"kubernetes.io/metadata.name": "kube-public"}),
+		// Agent storage for a namespace-grain member is infrastructure, not a
+		// space an administrator could adopt.
+		ns("kubecube-agent-storage", map[string]string{constants.AgentStorageLabel: "true"}),
 	}
 
 	matched := func(sel labels.Selector) []string {

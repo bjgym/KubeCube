@@ -50,10 +50,12 @@ type renderRequest struct {
 
 // renderMember answers the manifests one member would have with the given values.
 //
-// It is a read: the object is read as the session's owner, the decision is taken
-// against its live labels and annotations, and nothing is written. What comes
-// back is a manifest a person could apply, with the fields the server manages
-// removed, so the answer is about intent rather than about one write.
+// It is a read: the object is read with the session's member access (the owner
+// on a cluster-grain member, the stored credential on a namespace-grain one),
+// the decision is taken against its live labels and annotations, and nothing is
+// written. What comes back is a manifest a person could apply, with the fields
+// the server manages removed, so the answer is about intent rather than about
+// one write.
 func renderMember(c *gin.Context) {
 	session, ok := requireAgentSession(c)
 	if !ok {
@@ -171,8 +173,8 @@ func apiVersionOf(values map[string]interface{}) (string, bool) {
 }
 
 // readNamedTarget resolves a type from an explicit apiVersion and reads the
-// object as the session's owner. It is readTarget for routes that carry no
-// namespace or kind in the path.
+// object with the session's member access. It is readTarget for routes that
+// carry no namespace or kind in the path.
 func readNamedTarget(c *gin.Context, access *memberAccess, apiVersion, namespace, kind, name string) (*unstructured.Unstructured, permission.Target, schema.GroupVersionResource, schema.GroupVersionKind, bool) {
 	gvk, gvr, err := access.resolve(apiVersion, kind)
 	if err != nil {
@@ -190,7 +192,7 @@ func readNamedTarget(c *gin.Context, access *memberAccess, apiVersion, namespace
 		case apierrors.IsNotFound(err):
 			fail(c, http.StatusNotFound, "the %s %q was not found in namespace %q of cluster %q", gvk.Kind, name, namespace, access.cluster)
 		case apierrors.IsForbidden(err):
-			fail(c, http.StatusForbidden, "the session's owner cannot read the %s %q, so the platform cannot read it either", gvk.Kind, name)
+			fail(c, http.StatusForbidden, "the session cannot read the %s %q, so the platform cannot read it either", gvk.Kind, name)
 		default:
 			fail(c, http.StatusInternalServerError, "reading the %s %q: %s", gvk.Kind, name, err.Error())
 		}
