@@ -118,7 +118,7 @@ kind: Config
 clusters:
 - name: member
   cluster:
-    server: https://192.168.48.98:6443
+    server: https://192.0.2.48:6443
 contexts:
 - name: member
   context:

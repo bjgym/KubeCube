@@ -226,7 +226,7 @@ kind: Config
 clusters:
 - name: member
   cluster:
-    server: https://192.168.48.98:6443
+    server: https://192.0.2.48:6443
 contexts:
 - name: member
   context:
@@ -244,7 +244,7 @@ users:
 		Spec: clusterv1.ClusterSpec{
 			AccessScope:           clusterv1.NamespaceScope,
 			ManagedNamespace:      namespace,
-			KubernetesAPIEndpoint: "https://192.168.48.98:6443",
+			KubernetesAPIEndpoint: "https://192.0.2.48:6443",
 			KubeConfig:            rawKubeConfig,
 		},
 	}
@@ -271,7 +271,7 @@ users:
 	if fresh.Status.Anchor.NamespaceUID != "namespace-uid-1" {
 		t.Errorf("anchor namespace UID = %q, want the observed UID", fresh.Status.Anchor.NamespaceUID)
 	}
-	if fresh.Status.Anchor.ServerURL != "https://192.168.48.98:6443" {
+	if fresh.Status.Anchor.ServerURL != "https://192.0.2.48:6443" {
 		t.Errorf("anchor server URL = %q", fresh.Status.Anchor.ServerURL)
 	}
 	if fresh.Status.Anchor.ServiceAccountUID != saUID {
