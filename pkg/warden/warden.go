@@ -21,6 +21,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	multiclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/namespacegrain"
 	"github.com/kubecube-io/kubecube/pkg/warden/localmgr"
 	"github.com/kubecube-io/kubecube/pkg/warden/reporter"
 	"github.com/kubecube-io/kubecube/pkg/warden/server"
@@ -60,16 +61,19 @@ func NewWardenWithOpts(opts *Config) *Warden {
 	//
 	// The namespace-grain warden also runs no auth proxy, no TLS listener and
 	// no pivot client: its cluster record is created by the pivot's onboarding
-	// path, and its only traffic is the outbound heartbeat (with capability
-	// collection) handled by the Reporter. In particular, neither the pivot
-	// admin kubeconfig nor the platform JWT secret is placed in a namespace the
-	// grain's owner can read.
+	// path, and its only output is the heartbeat (with capability collection)
+	// handled by the Reporter. That heartbeat is published into the managed
+	// namespace and pulled by the pivot, because the submitted credential only
+	// guarantees the pivot can reach the member, not the reverse. In
+	// particular, neither the pivot admin kubeconfig nor the platform JWT
+	// secret is placed in a namespace the grain's owner can read.
 	if opts.NamespaceScope() {
 		clog.Info("warden runs in namespace mode: heartbeat and capability collection only")
 		w.Server = nil
 		w.LocalCtrl = nil
 		w.SyncCtrl = nil
 		w.Reporter.SkipReadyWait = true
+		w.Reporter.HeartbeatConfigMapName = namespacegrain.HeartbeatConfigMapName
 		utils.Cluster = opts.Cluster
 		return w
 	}

@@ -18,6 +18,7 @@ package multicluster
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -26,6 +27,8 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -34,6 +37,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/multicluster/client"
 	"github.com/kubecube-io/kubecube/pkg/multicluster/scout"
+	"github.com/kubecube-io/kubecube/pkg/namespacegrain"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/exit"
 	"github.com/kubecube-io/kubecube/pkg/utils/kubeconfig"
@@ -232,6 +236,17 @@ func (m *MultiClustersMgr) Get(cluster string) (*InternalCluster, error) {
 	return c, nil
 }
 
+// get returns the internal cluster regardless of its scout's health. Request
+// paths use Get, which hides a cluster whose scout has gone abnormal; the
+// registration path must still find the entry, otherwise a later reconcile
+// tries to add a second copy and fails with "already exist" instead of
+// attaching the scout or letting the pull loop recover it.
+func (m *MultiClustersMgr) get(cluster string) *InternalCluster {
+	m.RLock()
+	defer m.RUnlock()
+	return m.Clusters[cluster]
+}
+
 func (m *MultiClustersMgr) Del(cluster string) error {
 	m.Lock()
 	defer m.Unlock()
@@ -388,7 +403,7 @@ func AddInternalCluster(cluster clusterv1.Cluster) error {
 }
 
 func addInternalCluster(cluster clusterv1.Cluster, withScout bool, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds int) error {
-	if existing, err := ManagerImpl.Get(cluster.Name); err == nil {
+	if existing := ManagerImpl.get(cluster.Name); existing != nil {
 		// An existing cluster keeps its client; a later grain change may still
 		// ask for a scout it did not have, which is the L1 -> L2 transition of a
 		// namespace-grain member. Attach it rather than returning as if the
@@ -410,6 +425,7 @@ func addInternalCluster(cluster clusterv1.Cluster, withScout bool, scoutInitialD
 			return err
 		}
 		c.Scout = scout.NewScout(cluster.Name, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds, localCluster.Client.Direct(), c.StopCh)
+		configureNamespaceGrainScout(c, cluster)
 	}
 
 	err = ManagerImpl.Add(cluster.Name, c)
@@ -442,7 +458,67 @@ func (m *MultiClustersMgr) attachScout(cluster string, scoutInitialDelaySeconds,
 		return fmt.Errorf("add: the local cluster is not available for the scout of %s", cluster)
 	}
 	c.Scout = scout.NewScout(cluster, scoutInitialDelaySeconds, scoutWaitTimeoutSeconds, localCluster.Client.Direct(), c.StopCh)
+	if c.RawCluster != nil {
+		configureNamespaceGrainScout(c, *c.RawCluster)
+	}
 	return nil
+}
+
+// configureNamespaceGrainScout wires a namespace-grain scout to the heartbeat
+// the namespace warden publishes into its managed namespace.
+//
+// The submitted credential guarantees the pivot can reach the member; the
+// member is not guaranteed a route back to the pivot's HTTP API (sit-98 sits
+// behind a VPN the pivot joins while the member has no route to the pivot's
+// private address). The agent therefore writes one ConfigMap through its own
+// ServiceAccount Role, and the scout reads it with the stored credential.
+//
+// Liveness is measured on the pivot's clock: the payload changes every beat
+// because it carries ReportTime, and only a changed payload advances lastSeen.
+// A halted agent leaves the last payload in place, so it ages out exactly like
+// a missing HTTP heartbeat.
+func configureNamespaceGrainScout(c *InternalCluster, cluster clusterv1.Cluster) {
+	if c == nil || c.Scout == nil || c.Client == nil {
+		return
+	}
+	spec := cluster.Spec
+	if spec.AccessScope != clusterv1.NamespaceScope || spec.ManagedNamespace == "" {
+		return
+	}
+	namespace := spec.ManagedNamespace
+	memberClient := c.Client
+
+	var mu sync.Mutex
+	var lastPayload string
+	var lastSeen time.Time
+
+	c.Scout.PullHeartbeat = func(ctx context.Context) (*scout.WardenInfo, error) {
+		cm := &corev1.ConfigMap{}
+		key := types.NamespacedName{Namespace: namespace, Name: namespacegrain.HeartbeatConfigMapName}
+		if err := memberClient.Direct().Get(ctx, key, cm); err != nil {
+			return nil, fmt.Errorf("read heartbeat configmap %v: %w", key, err)
+		}
+		payload := cm.Data[namespacegrain.HeartbeatDataKey]
+		if payload == "" {
+			return nil, fmt.Errorf("heartbeat configmap %v has no %q entry", key, namespacegrain.HeartbeatDataKey)
+		}
+		info := &scout.WardenInfo{}
+		if err := json.Unmarshal([]byte(payload), info); err != nil {
+			return nil, fmt.Errorf("decode heartbeat from %v: %w", key, err)
+		}
+
+		mu.Lock()
+		if payload != lastPayload {
+			lastPayload = payload
+			lastSeen = time.Now()
+		}
+		seen := lastSeen
+		mu.Unlock()
+		if !seen.IsZero() {
+			info.ReportTime = seen
+		}
+		return info, nil
+	}
 }
 
 // NamespaceGrainOf names the managed namespace when the named cluster is a

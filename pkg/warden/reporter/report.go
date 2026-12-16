@@ -43,10 +43,12 @@ func (r *Reporter) reporting(stop <-chan struct{}) {
 		select {
 		case <-ticker.C:
 			healthy := r.report()
-			if healthy {
-				r.healPivotCluster()
-			} else {
-				r.illPivotCluster()
+			if r.heartbeatWriter == nil {
+				if healthy {
+					r.healPivotCluster()
+				} else {
+					r.illPivotCluster()
+				}
 			}
 		case <-stop:
 			return
@@ -112,8 +114,23 @@ func (r *Reporter) report() bool {
 	// proves the warden is alive, and the profile needs the same outbound
 	// channel. A nil profile means collection is off or this cluster has
 	// never answered discovery — the heartbeat itself stays valid.
-	if p := r.capabilityCollector.profile(); p != nil {
-		w.CapabilityProfile = p
+	if r.capabilityCollector != nil {
+		if p := r.capabilityCollector.profile(); p != nil {
+			w.CapabilityProfile = p
+		}
+	}
+
+	// A namespace-grain warden publishes the same WardenInfo into its
+	// namespace; the pivot pulls it with the submitted credential. This is the
+	// channel that works when the member has no route to the pivot's API.
+	if r.heartbeatWriter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.heartbeatWriter.Write(ctx, w); err != nil {
+			log.Warn("publish namespace-grain heartbeat failed: %v", err)
+			return false
+		}
+		return true
 	}
 
 	resp, err := r.do(w)

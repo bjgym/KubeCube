@@ -34,6 +34,11 @@
   are limited to platform administrators, because a namespace-only credential
   cannot impersonate console users; kubectl kubeconfig download/CloudShell and
   agent sessions are not offered for that grain
+- a namespace-grain member's heartbeat is published by the agent into its
+  managed namespace and pulled by the pivot with the stored credential, so the
+  member no longer needs a route back to the pivot's API for the cluster to
+  report normal; an unchanged heartbeat ages out on the pivot's clock, and
+  cluster-grain HTTP heartbeats are unchanged
 
 # v1.9.2
 

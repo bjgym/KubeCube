@@ -68,6 +68,18 @@ const (
 	// LocalKubeConfigFile is the file the mounted Secret projects the key to.
 	LocalKubeConfigFile = "local-kubeconfig"
 
+	// HeartbeatConfigMapName is the ConfigMap in the managed namespace that
+	// carries the namespace warden's heartbeat. The pivot reads it with the
+	// stored namespace credential: the credential is used in the
+	// pivot-to-member direction, and a member may have no route back to the
+	// pivot's HTTP API. The agent's Role already allows ConfigMap writes in
+	// this namespace, so the channel adds no RBAC to the install set.
+	HeartbeatConfigMapName = "kubecube-warden-heartbeat"
+
+	// HeartbeatDataKey is the ConfigMap data key holding the JSON-encoded
+	// heartbeat (cluster, report time, capability profile).
+	HeartbeatDataKey = "heartbeat"
+
 	// KubeConfigMountPath is where the agent reads its local kubeconfig.
 	KubeConfigMountPath = "/etc/kubeconfigs"
 

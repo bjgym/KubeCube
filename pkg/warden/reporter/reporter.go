@@ -64,6 +64,18 @@ type Reporter struct {
 	// LocalClusterKubeConfig is used for register cluster
 	LocalClusterKubeConfig string
 
+	// HeartbeatConfigMapName, when non-empty, makes the reporter publish each
+	// heartbeat into this ConfigMap in the Pod's own namespace instead of
+	// posting it to PivotCubeHost. Namespace-grain members use it because the
+	// submitted credential guarantees the pivot can reach the member, not the
+	// member the pivot.
+	HeartbeatConfigMapName string
+
+	// heartbeatWriter is the resolved ConfigMap writer for
+	// HeartbeatConfigMapName; nil for the HTTP heartbeat every cluster-grain
+	// warden uses.
+	heartbeatWriter *configMapHeartbeatWriter
+
 	// PivotClient used to connect to pivot cluster k8s-apiserver
 	PivotClient multiclient.Client
 
@@ -100,6 +112,14 @@ func (r *Reporter) Initialize() error {
 	r.rawLocalKubeConfig = b
 
 	r.capabilityCollector = newCollector(b, DefaultCollectEvery)
+
+	if r.HeartbeatConfigMapName != "" {
+		writer, err := newInClusterHeartbeatWriter(r.HeartbeatConfigMapName)
+		if err != nil {
+			return err
+		}
+		r.heartbeatWriter = writer
+	}
 
 	return nil
 }

@@ -60,6 +60,13 @@ type Scout struct {
 	// Receiver receive warden info form api
 	Receiver chan WardenInfo
 
+	// PullHeartbeat fetches the warden's heartbeat when the member publishes it
+	// somewhere the pivot can read (namespace-grain members write it into their
+	// managed namespace). It is nil for cluster-grain scouts, which receive
+	// heartbeats over the HTTP endpoint. The returned ReportTime is when the
+	// heartbeat was last observed, in the pivot's clock.
+	PullHeartbeat func(ctx context.Context) (*WardenInfo, error)
+
 	// StopCh use to stop scout for
 	StopCh chan struct{}
 
@@ -129,9 +136,13 @@ func (s *Scout) Collect(ctx context.Context) {
 	for {
 		select {
 		case info := <-s.Receiver:
-			s.healthWarden(ctx, info)
+			s.healthWardenAt(ctx, info, time.Now())
 
 		case <-ticker.C:
+			if info, ok := s.pullHeartbeat(ctx); ok {
+				s.healthWardenAt(ctx, *info, info.ReportTime)
+				continue
+			}
 			s.illWarden(ctx)
 
 		case <-ctx.Done():
@@ -141,9 +152,35 @@ func (s *Scout) Collect(ctx context.Context) {
 	}
 }
 
+// pullHeartbeat asks the configured pull source for a fresh heartbeat. An
+// absent source, a read error or a heartbeat older than the wait timeout all
+// mean "no heartbeat this tick" and leave the caller to illWarden.
+func (s *Scout) pullHeartbeat(ctx context.Context) (*WardenInfo, bool) {
+	if s.PullHeartbeat == nil {
+		return nil, false
+	}
+	info, err := s.PullHeartbeat(ctx)
+	if err != nil {
+		clog.Debug("pull heartbeat for cluster %v failed: %v", s.Cluster, err)
+		return nil, false
+	}
+	if info == nil {
+		return nil, false
+	}
+	at := info.ReportTime
+	if at.IsZero() {
+		return nil, false
+	}
+	if time.Since(at) > time.Duration(s.WaitTimeoutSeconds)*time.Second {
+		clog.Debug("pull heartbeat for cluster %v is stale: reported %v", s.Cluster, at)
+		return nil, false
+	}
+	return info, true
+}
+
 // healthWarden do callback when receive heartbeat first
 // todo(weilaaa): populate network delay with watden info
-func (s *Scout) healthWarden(ctx context.Context, info WardenInfo) {
+func (s *Scout) healthWardenAt(ctx context.Context, info WardenInfo, at time.Time) {
 	cluster := &v1.Cluster{}
 	err := s.client.Get(ctx, types.NamespacedName{Name: s.Cluster}, cluster)
 	if err != nil {
@@ -155,7 +192,10 @@ func (s *Scout) healthWarden(ctx context.Context, info WardenInfo) {
 		clog.Info("cluster %v connected", cluster.Name)
 	}
 
-	s.LastHeartbeat = time.Now()
+	if at.IsZero() {
+		at = time.Now()
+	}
+	s.LastHeartbeat = at
 
 	// The profile rides on the heartbeat, so this is where "the cluster
 	// answered something" becomes a durable record. Version versions change

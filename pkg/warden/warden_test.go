@@ -68,4 +68,7 @@ func TestNamespaceScopeNeedsNoPivotMaterials(t *testing.T) {
 	if !w.Reporter.SkipReadyWait {
 		t.Error("namespace-grain reporter must not wait for local components that do not exist")
 	}
+	if w.Reporter.HeartbeatConfigMapName == "" {
+		t.Error("namespace-grain reporter must publish its heartbeat into the managed namespace")
+	}
 }
