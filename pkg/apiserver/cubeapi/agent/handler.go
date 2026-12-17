@@ -81,6 +81,7 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.POST("/resourcegroups", h.createResourceGroup)
 	r.GET("/resourcegroups/:namespace/:name", h.getResourceGroup)
 	r.GET("/resourcegroups/:namespace/:name/members", h.listMembers)
+	r.GET("/resourcegroups/:namespace/:name/members/candidates", h.listMemberCandidates)
 	r.PATCH("/resourcegroups/:namespace/:name", h.patchResourceGroup)
 	r.DELETE("/resourcegroups/:namespace/:name", h.deleteResourceGroup)
 	r.POST("/resourcegroups/:namespace/:name/members", h.declareMember)

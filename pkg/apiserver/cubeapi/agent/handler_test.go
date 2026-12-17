@@ -148,6 +148,16 @@ func withMemberObjects(t *testing.T, objects []*unstructured.Unstructured) {
 	t.Cleanup(func() { memberObjectsFor = previous })
 }
 
+// withCandidateObjects replaces the narrower candidate read for one test.
+func withCandidateObjects(t *testing.T, objects []*unstructured.Unstructured) {
+	t.Helper()
+	previous := candidateObjectsFor
+	candidateObjectsFor = func(context.Context, *appv1.ResourceGroup, string) ([]*unstructured.Unstructured, error) {
+		return objects, nil
+	}
+	t.Cleanup(func() { candidateObjectsFor = previous })
+}
+
 // memberMapper is the mapper the member-cluster reads resolve their kinds with.
 func memberMapper() meta.RESTMapper {
 	mapper := meta.NewDefaultRESTMapper(nil)

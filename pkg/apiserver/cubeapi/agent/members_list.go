@@ -189,7 +189,14 @@ func readMemberObjects(ctx context.Context, group *appv1.ResourceGroup, user str
 				continue
 			}
 			for i := range list.Items {
-				objects = append(objects, &list.Items[i])
+				item := &list.Items[i]
+				// A dynamic list normally fills the item's type, but a client or
+				// response that omits it would leave a member (or candidate) with
+				// no apiVersion and kind. The discovery loop already knows both.
+				if item.GetAPIVersion() == "" || item.GetKind() == "" {
+					item.SetGroupVersionKind(gvr.GroupVersion().WithKind(resource.Kind))
+				}
+				objects = append(objects, item)
 			}
 			if len(objects) >= maxGroupObjects {
 				return objects[:maxGroupObjects], nil

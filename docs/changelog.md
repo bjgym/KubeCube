@@ -13,6 +13,16 @@
   AgentPermission and permission-loader decisions; sandbox sessions, change
   requests, manual authorizations and permission approvals remain unavailable
   for a grain, and non-administrators are refused at the pivot
+- a resource group now answers the objects in its namespace that a person can
+  declare next (`GET /resourcegroups/:ns/:name/members/candidates`): the
+  picker reads the useful workload, configuration, routing and policy kinds
+  (a group's `allowedKinds` replaces that default list), applies the
+  declaration rules, excludes current members, Secrets, Events, owned
+  children, denied kinds and platform/agent/plumbing kinds, and is gated by
+  the declaration permission. Namespace-grain groups read it with the stored
+  credential under the platform-administrator boundary and answer the logical
+  namespace. The add-member dialog uses it as a searchable picker while
+  manual entry remains available for any other namespaced kind
 - an AI session can read and propose through a dedicated surface, with its own
   credential: sessions are records the platform issues a token for once they are
   Ready, and every call is decided by the group's live membership plus the
