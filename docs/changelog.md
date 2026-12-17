@@ -9,6 +9,16 @@
   constrain containers, command prefixes, interactivity and timeout. A
   group-scoped manual authorization is applicable to every session of that
   group, while session-scoped grants stay bound to one session.
+- manual authorizations can be configured from bounded pickers instead of free
+  text: `GET /resourcegroups/:ns/:name/permission-options` answers the
+  namespaced kinds discovery resolves, objects in the requested namespaces
+  (including group members and owned children) with their UIDs, and unique
+  label/annotation pairs, bounded to 2,000 objects and 200 pairs per metadata
+  list. It is gated by the same `create agentpermissions` permission as
+  saving, runs in the member cluster as the caller, skips Secrets, Events and
+  platform records, and caps the requested namespaces. Selecting a kind
+  widens the object read to that kind; the dialog keeps typed-value fallback
+  when a list is truncated or the caller cannot list a kind.
 - the agent surface adds `list_resources`, `resource_apply`, `resource_delete`
   and `pod_exec` tools. Lists are filtered object by object through the same
   operation decision as single-object reads; apply uses server-side apply and

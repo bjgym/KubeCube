@@ -112,6 +112,7 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	// request gets an explicit refusal naming the limitation rather than a bare
 	// permission error.
 	permissions := r.Group("", grainUnsupported("manual authorizations and authorization previews"))
+	permissions.GET("/resourcegroups/:namespace/:name/permission-options", h.listPermissionOptions)
 	permissions.GET("/agentpermissions", h.listAgentPermissions)
 	permissions.GET("/agentpermissions/:namespace/:name", h.getAgentPermission)
 	permissions.POST("/agentpermissions", h.createAgentPermission)
