@@ -59,6 +59,10 @@ func (r stubResolver) Decide(context.Context, appv1.ToolName, permission.Target)
 	return r.decision
 }
 
+func (r stubResolver) DecideOperation(context.Context, appv1.PermissionOperation, permission.Target) permission.Decision {
+	return r.decision
+}
+
 // newSurfaceRouter builds the agent surface behind a stand-in for the session
 // middleware: the real one needs a signed token and a cluster, while these tests
 // are about what the handlers do once a session exists.

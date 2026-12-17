@@ -83,11 +83,15 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"await_request", ClassSession, TierRead},
 		{"cancel_request", ClassSession, TierSubmit},
 		{"get_resource", ClassResource, TierRead},
+		{"list_resources", ClassResource, TierRead},
 		{"get_events", ClassResource, TierRead},
 		{"get_logs", ClassResource, TierRead},
 		{"render_member", ClassResource, TierPropose},
 		{"validate_change", ClassResource, TierPropose},
 		{"list_chart_versions", ClassResource, TierPropose},
+		{"resource_apply", ClassOperation, TierOperation},
+		{"resource_delete", ClassOperation, TierOperation},
+		{"pod_exec", ClassOperation, TierOperation},
 		{"sandbox_apply", ClassSandbox, TierSandboxWrite},
 		{"sandbox_rollback", ClassSandbox, TierSandboxWrite},
 		{"run_smoke_test", ClassSandbox, TierSandboxWrite},
@@ -100,8 +104,8 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		t.Fatalf("catalogue has %d tools, want %d", len(tools), len(want))
 	}
 
-	tiers := map[Tier]bool{TierRead: true, TierPropose: true, TierSandboxWrite: true, TierSubmit: true}
-	classes := map[Class]bool{ClassSession: true, ClassResource: true, ClassSandbox: true, ClassSubmit: true}
+	tiers := map[Tier]bool{TierRead: true, TierPropose: true, TierSandboxWrite: true, TierOperation: true, TierSubmit: true}
+	classes := map[Class]bool{ClassSession: true, ClassResource: true, ClassSandbox: true, ClassOperation: true, ClassSubmit: true}
 
 	for i, tool := range tools {
 		expected := want[i]
@@ -133,17 +137,17 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 	}
 }
 
-// The class counts are the design's own arithmetic: S 8 + R 6 + W 4 + T 1 = 19.
-// They are asserted separately because a wrong class can still leave nineteen
-// tools, and a class misfiled under the wrong rule is exactly the bug the table
-// exists to prevent.
+// The class counts are the design's own arithmetic:
+// S 8 + R 7 + O 3 + W 4 + T 1 = 23. They are asserted separately because a
+// wrong class can still leave the total right, and a class misfiled under the
+// wrong rule is exactly the bug the table exists to prevent.
 func TestCatalogueClassCounts(t *testing.T) {
 	counts := map[Class]int{}
 	for _, tool := range Catalogue() {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 8, ClassResource: 6, ClassSandbox: 4, ClassSubmit: 1}
+	want := map[Class]int{ClassSession: 8, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 1}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -154,8 +158,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 19 {
-		t.Errorf("the catalogue has %d tools, want 19", total)
+	if total != 23 {
+		t.Errorf("the catalogue has %d tools, want 23", total)
 	}
 }
 
@@ -178,12 +182,17 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "await_request", required: []string{"id"}, optional: []string{"timeoutSeconds"}},
 		{tool: "cancel_request", required: []string{"id"}},
 		{tool: "get_resource", required: []string{"namespace", "apiVersion", "kind", "name"}},
+		{tool: "list_resources", required: []string{"namespace", "apiVersion", "kind"}, optional: []string{"labelSelector"}},
 		{tool: "get_events", required: []string{"namespace", "apiVersion", "kind", "name"}},
 		{tool: "get_logs", required: []string{"namespace", "apiVersion", "pod"},
 			optional: []string{"container", "tailLines"}},
 		{tool: "render_member", required: []string{"member"}, optional: []string{"values"}},
 		{tool: "validate_change", required: []string{"manifests"}},
 		{tool: "list_chart_versions", required: []string{"chart"}},
+		{tool: "resource_apply", required: []string{"namespace", "apiVersion", "kind", "name", "manifest"}},
+		{tool: "resource_delete", required: []string{"namespace", "apiVersion", "kind", "name"}},
+		{tool: "pod_exec", required: []string{"namespace", "apiVersion", "pod", "command"},
+			optional: []string{"container", "timeoutSeconds", "interactive"}},
 		{tool: "sandbox_apply", required: []string{"manifests"}},
 		{tool: "sandbox_rollback", required: []string{"changeSet"}},
 		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},

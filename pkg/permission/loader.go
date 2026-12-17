@@ -194,9 +194,12 @@ func grantOf(permission *appv1.AgentPermission, session *appv1.AgentSession, now
 
 	spec := permission.Spec
 	grant := Grant{
-		Name:   permission.Name,
-		Effect: spec.Effect,
-		Tools:  spec.Tools,
+		Name:        permission.Name,
+		Effect:      spec.Effect,
+		Tools:       spec.Tools,
+		Operations:  append([]appv1.PermissionOperation(nil), spec.Operations...),
+		Execution:   spec.Execution,
+		Constraints: *spec.Constraints.DeepCopy(),
 	}
 
 	if spec.Source == appv1.PermissionSourceBaseline {
@@ -208,7 +211,11 @@ func grantOf(permission *appv1.AgentPermission, session *appv1.AgentSession, now
 		return grant, true
 	}
 
-	if spec.SessionRef == nil || spec.SessionRef.UID != string(session.UID) {
+	subjectOK := spec.SessionRef != nil && spec.SessionRef.UID == string(session.UID)
+	if !subjectOK && spec.GroupRef != nil && spec.GroupRef.UID != "" && spec.GroupRef.UID == session.Spec.GroupRef.UID {
+		subjectOK = true
+	}
+	if !subjectOK {
 		return Grant{}, false
 	}
 

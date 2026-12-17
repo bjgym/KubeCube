@@ -225,14 +225,44 @@ func validateManualPermission(spec *appv1.AgentPermissionSpec) error {
 	if (spec.SessionRef == nil) == (spec.GroupRef == nil) {
 		return fmt.Errorf("an authorization names exactly one of a session and a group")
 	}
-	if len(spec.Tools) == 0 {
-		return fmt.Errorf("an authorization names at least one tool, or it grants nothing")
+	if len(spec.Tools) == 0 && len(spec.Operations) == 0 {
+		return fmt.Errorf("an authorization names at least one tool or operation, or it grants nothing")
 	}
 	for _, tool := range spec.Tools {
 		if !permission.IsAuthorizable(tool) {
 			return fmt.Errorf("the tool %s is not one an authorization may grant: it widens what a session reads, never what it writes",
 				tool)
 		}
+	}
+	hasExec := false
+	hasMutating := false
+	for _, operation := range spec.Operations {
+		if !permission.IsOperation(operation) {
+			return fmt.Errorf("the operation %q is not one this platform records", operation)
+		}
+		hasExec = hasExec || operation == appv1.OperationExec
+		hasMutating = hasMutating || permission.IsMutatingOperation(operation)
+	}
+	if spec.Execution != "" {
+		switch spec.Execution {
+		case appv1.ExecutionDirect, appv1.ExecutionSandbox, appv1.ExecutionChangeRequest:
+		default:
+			return fmt.Errorf("the execution mode %q is not direct, sandbox or change-request", spec.Execution)
+		}
+	}
+	if hasMutating && spec.Execution == "" {
+		return fmt.Errorf("an apply, delete or exec authorization has to name its execution mode")
+	}
+	if spec.Constraints.Exec != nil {
+		if !hasExec {
+			return fmt.Errorf("exec constraints were written for an authorization without the exec operation")
+		}
+		if spec.Constraints.Exec.Timeout != nil && spec.Constraints.Exec.Timeout.Duration <= 0 {
+			return fmt.Errorf("the exec timeout has to be positive")
+		}
+	}
+	if _, err := permission.ParseKinds(spec.Target.ExcludeKinds); err != nil {
+		return err
 	}
 	if spec.SessionRef != nil && len(spec.Namespaces) == 0 {
 		return fmt.Errorf("an authorization names the namespaces it reaches: a session authorization with none reaches nothing")

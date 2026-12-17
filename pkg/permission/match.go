@@ -48,6 +48,9 @@ func (s Scope) Matches(target Target) bool {
 	if len(s.Kinds) > 0 && !containsKind(s.Kinds, target.GVK) {
 		return false
 	}
+	if containsKind(s.ExcludeKinds, target.GVK) {
+		return false
+	}
 
 	if !hasAll(target.Labels, s.MatchLabels) {
 		return false
@@ -57,6 +60,9 @@ func (s Scope) Matches(target Target) bool {
 	}
 
 	if len(s.Objects) > 0 && !containsObject(s.Objects, target) {
+		return false
+	}
+	if len(s.ExcludeObjects) > 0 && containsObject(s.ExcludeObjects, target) {
 		return false
 	}
 
@@ -81,7 +87,10 @@ func (s Scope) Covers(other Scope) bool {
 		return false
 	}
 	if len(s.Objects) == 0 {
-		return true
+		if len(s.ExcludeKinds) == 0 && len(s.ExcludeObjects) == 0 {
+			return true
+		}
+		return len(other.ExcludeKinds) >= len(s.ExcludeKinds) && coversObjects(s.ExcludeObjects, other.ExcludeObjects)
 	}
 	return coversObjects(s.Objects, other.Objects)
 }
@@ -139,6 +148,9 @@ func containsKind(kinds []schema.GroupVersionKind, want schema.GroupVersionKind)
 func containsObject(objects []appv1.TargetObject, target Target) bool {
 	for _, object := range objects {
 		if object.Namespace != target.Namespace || object.Name != target.Name {
+			continue
+		}
+		if object.UID != "" && object.UID != target.UID {
 			continue
 		}
 		gvk, err := ParseKind(object.APIVersion + "/" + object.Kind)

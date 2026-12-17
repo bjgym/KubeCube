@@ -161,6 +161,62 @@ func TestValidateBaseline(t *testing.T) {
 	}
 }
 
+func TestValidateAgentPermissionOperations(t *testing.T) {
+	operations := validPermission()
+	operations.Spec.Tools = nil
+	operations.Spec.Operations = []appv1.PermissionOperation{appv1.OperationGet, appv1.OperationList}
+	if err := ValidateAgentPermission(operations); err != nil {
+		t.Fatalf("operations-only read authorization: %v", err)
+	}
+
+	direct := validPermission()
+	direct.Spec.Tools = nil
+	direct.Spec.Operations = []appv1.PermissionOperation{appv1.OperationApply, appv1.OperationExec}
+	direct.Spec.Execution = appv1.ExecutionDirect
+	direct.Spec.Constraints.Exec = &appv1.ExecConstraint{Containers: []string{"app"}, Timeout: duration(time.Minute)}
+	if err := ValidateAgentPermission(direct); err != nil {
+		t.Fatalf("direct operation authorization: %v", err)
+	}
+
+	noExecution := validPermission()
+	noExecution.Spec.Tools = nil
+	noExecution.Spec.Operations = []appv1.PermissionOperation{appv1.OperationDelete}
+	if err := ValidateAgentPermission(noExecution); err == nil {
+		t.Error("a delete authorization without an execution mode was accepted")
+	}
+
+	unknown := validPermission()
+	unknown.Spec.Operations = []appv1.PermissionOperation{"drop_database"}
+	if err := ValidateAgentPermission(unknown); err == nil {
+		t.Error("an unknown operation was accepted")
+	}
+
+	execConstraint := validPermission()
+	execConstraint.Spec.Tools = nil
+	execConstraint.Spec.Operations = []appv1.PermissionOperation{appv1.OperationGet}
+	execConstraint.Spec.Constraints.Exec = &appv1.ExecConstraint{Containers: []string{"app"}}
+	if err := ValidateAgentPermission(execConstraint); err == nil {
+		t.Error("exec constraints without exec were accepted")
+	}
+
+	excludeKind := validPermission()
+	excludeKind.Spec.Target.ExcludeKinds = []string{"Deployment"}
+	if err := ValidateAgentPermission(excludeKind); err == nil {
+		t.Error("an ambiguous excluded kind was accepted")
+	}
+
+	baselineWithOperation := &appv1.AgentPermission{Spec: appv1.AgentPermissionSpec{
+		Cluster:    "member-a",
+		GroupRef:   &appv1.GroupRef{Name: "g", UID: "group-uid"},
+		Effect:     appv1.PermissionEffectAllow,
+		Source:     appv1.PermissionSourceBaseline,
+		Operations: []appv1.PermissionOperation{appv1.OperationGet},
+	}}
+	if err := ValidateAgentPermission(baselineWithOperation); err == nil {
+		t.Error("a baseline carrying operations was accepted")
+	}
+}
+
 func TestValidatePermissionRequest(t *testing.T) {
 	valid := &appv1.PermissionRequest{Spec: appv1.PermissionRequestSpec{
 		SessionRef:     appv1.ObjectRef{Namespace: "space", Name: "sess", UID: "sess-uid"},

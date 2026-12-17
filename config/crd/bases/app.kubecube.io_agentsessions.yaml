@@ -136,11 +136,15 @@ spec:
                   - await_request
                   - cancel_request
                   - get_resource
+                  - list_resources
                   - get_events
                   - get_logs
                   - render_member
                   - validate_change
                   - list_chart_versions
+                  - resource_apply
+                  - resource_delete
+                  - pod_exec
                   - sandbox_apply
                   - sandbox_rollback
                   - run_smoke_test

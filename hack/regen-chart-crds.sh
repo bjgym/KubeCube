@@ -15,7 +15,7 @@
 # already installed; the generator's newer spelling of it is not a change this
 # task should make.
 #
-# The five app CRDs are appended from this repository's generated sources, in
+# The six app CRDs are appended from this repository's generated sources, in
 # the order a reader looks for them, and without `kubecube.io/crds: "true"`:
 # that label is what the legacy cluster controller copies into member clusters,
 # and the app group lives on the pivot.
@@ -39,6 +39,7 @@ backup_dir="${TMPDIR:-/tmp}"
 
 app_names=(
 	agentpermissions.app.kubecube.io
+	agentsandboxnetworkpolicies.app.kubecube.io
 	agentsessions.app.kubecube.io
 	changerequests.app.kubecube.io
 	permissionrequests.app.kubecube.io
@@ -85,7 +86,7 @@ fi
 
 # Cut the app section a previous run appended: everything from the separator of
 # the first app document onwards.
-first_app="$(grep -nE '^  name: (agentpermissions|agentsessions|changerequests|permissionrequests|resourcegroups)\.app\.kubecube\.io$' "${tmp}/current.yaml" | head -1 | cut -d: -f1 || true)"
+first_app="$(grep -nE '^  name: (agentpermissions|agentsandboxnetworkpolicies|agentsessions|changerequests|permissionrequests|resourcegroups)\.app\.kubecube\.io$' "${tmp}/current.yaml" | head -1 | cut -d: -f1 || true)"
 if [ -n "${first_app}" ]; then
 	separator="$(awk -v limit="${first_app}" 'NR <= limit && /^---$/ { last = NR } END { print last + 0 }' "${tmp}/current.yaml")"
 	if [ "${separator}" -gt 0 ]; then
@@ -122,7 +123,8 @@ mv "${tmp}/new.yaml" "${out}"
 
 # Verify what the file now holds, rather than trusting the loop above.
 documents="$(grep -c '^---$' "${out}")"
-[ "${documents}" -eq 13 ] || { echo "wrote ${documents} CRD documents, want 13" >&2; exit 1; }
+want_documents="$((existing_count + ${#app_names[@]}))"
+[ "${documents}" -eq "${want_documents}" ] || { echo "wrote ${documents} CRD documents, want ${want_documents}" >&2; exit 1; }
 
 mkdir -p "${tmp}/split"
 awk -v dir="${tmp}/split" '

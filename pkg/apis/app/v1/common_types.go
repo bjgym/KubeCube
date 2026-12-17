@@ -42,6 +42,11 @@ type TargetObject struct {
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 
+	// UID pins the object across delete-and-recreate. When set, the decision
+	// must match the current object's UID as well as its name.
+	// +optional
+	UID string `json:"uid,omitempty"`
+
 	// APIVersion is the fully qualified version, for example apps/v1.
 	// +optional
 	APIVersion string `json:"apiVersion,omitempty"`

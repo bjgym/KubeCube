@@ -88,7 +88,11 @@ func RoutesFor() map[string]Route {
 			},
 		},
 		string(appv1.ToolGetResource): objectRoute(http.MethodGet, agentapi.Object),
-		string(appv1.ToolGetEvents):   objectRoute(http.MethodGet, agentapi.ObjectEvents),
+		string(appv1.ToolListResources): {
+			Method: http.MethodGet,
+			Path:   listResourcesPath,
+		},
+		string(appv1.ToolGetEvents): objectRoute(http.MethodGet, agentapi.ObjectEvents),
 		string(appv1.ToolGetLogs): {
 			Method: http.MethodGet,
 			Path:   logsPath,
@@ -118,6 +122,12 @@ func RoutesFor() map[string]Route {
 				}
 				return path, nil
 			},
+		},
+		string(appv1.ToolResourceApply):  objectRoute(http.MethodPost, agentapi.ObjectApply),
+		string(appv1.ToolResourceDelete): objectRoute(http.MethodDelete, agentapi.ObjectDelete),
+		string(appv1.ToolPodExec): {
+			Method: http.MethodPost,
+			Path:   podExecPath,
 		},
 		string(appv1.ToolSandboxApply): {
 			Method: http.MethodPost,
@@ -152,6 +162,49 @@ func RoutesFor() map[string]Route {
 			Path:   constantPath(agentapi.ChangeRequests),
 		},
 	}
+}
+
+func listResourcesPath(_ Session, arguments json.RawMessage) (string, error) {
+	named := struct {
+		Namespace     string `json:"namespace"`
+		APIVersion    string `json:"apiVersion"`
+		Kind          string `json:"kind"`
+		LabelSelector string `json:"labelSelector"`
+	}{}
+	if err := decodeArguments(arguments, &named); err != nil {
+		return "", err
+	}
+	if named.Namespace == "" || named.APIVersion == "" || named.Kind == "" {
+		return "", argumentError(fmt.Errorf("list_resources needs namespace, apiVersion and kind"))
+	}
+	query := url.Values{}
+	query.Set("namespace", named.Namespace)
+	query.Set("apiVersion", named.APIVersion)
+	query.Set("kind", named.Kind)
+	if named.LabelSelector != "" {
+		query.Set("labelSelector", named.LabelSelector)
+	}
+	return withQuery(agentapi.Resources(), query), nil
+}
+
+func podExecPath(_ Session, arguments json.RawMessage) (string, error) {
+	named := struct {
+		Namespace  string `json:"namespace"`
+		APIVersion string `json:"apiVersion"`
+		Pod        string `json:"pod"`
+	}{}
+	if err := decodeArguments(arguments, &named); err != nil {
+		return "", err
+	}
+	path, err := agentapi.ObjectExec(named.Namespace, "Pod", named.Pod)
+	if err != nil {
+		return "", argumentError(err)
+	}
+	path, err = agentapi.WithAPIVersion(path, named.APIVersion)
+	if err != nil {
+		return "", argumentError(err)
+	}
+	return path, nil
 }
 
 // constantPath is a route whose path does not depend on the call.

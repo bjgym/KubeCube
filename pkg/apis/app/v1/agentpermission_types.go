@@ -58,6 +58,70 @@ const (
 	PermissionSourceRequest  PermissionSource = "Request"
 )
 
+// PermissionOperation is one action an authorization can permit.
+//
+// The list is the action registry in its CRD spelling. get reads a complete
+// object (including its YAML), list enumerates a kind under the authorization,
+// and apply/delete change a member only when the authorization names the direct
+// execution mode. validate and chart_versions existed as tools before the
+// operation split and stay spellable so old authorizations keep their meaning.
+// +kubebuilder:validation:Enum=get;list;events;logs;exec;apply;delete;render;validate;chart_versions
+type PermissionOperation string
+
+const (
+	OperationGet           PermissionOperation = "get"
+	OperationList          PermissionOperation = "list"
+	OperationEvents        PermissionOperation = "events"
+	OperationLogs          PermissionOperation = "logs"
+	OperationExec          PermissionOperation = "exec"
+	OperationApply         PermissionOperation = "apply"
+	OperationDelete        PermissionOperation = "delete"
+	OperationRender        PermissionOperation = "render"
+	OperationValidate      PermissionOperation = "validate"
+	OperationChartVersions PermissionOperation = "chart_versions"
+)
+
+// PermissionExecutionMode is where a mutating operation may run. Reads ignore
+// it. A direct authorisation is an explicit production grant; sandbox and
+// change-request keep the operation inside the existing sandbox flow.
+// +kubebuilder:validation:Enum=direct;sandbox;change-request
+type PermissionExecutionMode string
+
+const (
+	ExecutionDirect        PermissionExecutionMode = "direct"
+	ExecutionSandbox       PermissionExecutionMode = "sandbox"
+	ExecutionChangeRequest PermissionExecutionMode = "change-request"
+)
+
+// ExecConstraint narrows what a pod_exec call may do beyond its target object.
+type ExecConstraint struct {
+	// Containers, when set, is the only set of containers exec may enter.
+	// +optional
+	Containers []string `json:"containers,omitempty"`
+
+	// Commands, when set, is the set of command prefixes allowed to run. A
+	// command matches when its joined words equal one entry or start with that
+	// entry followed by a space.
+	// +optional
+	Commands []string `json:"commands,omitempty"`
+
+	// Timeout bounds one call. Zero uses the server default.
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// Interactive allows an attached stdin. The HTTP surface is non-interactive
+	// today, so a false value keeps that contract explicit.
+	// +optional
+	Interactive bool `json:"interactive,omitempty"`
+}
+
+// PermissionConstraints are per-operation limits. An operation without a
+// constraint section uses the server's safe defaults.
+type PermissionConstraints struct {
+	// +optional
+	Exec *ExecConstraint `json:"exec,omitempty"`
+}
+
 // PermissionTarget is which objects an authorization covers, expressed as the
 // conditions a member object satisfies. The conditions are ANDed: an object
 // must be in the namespace set, of a listed kind, carry the labels, carry the
@@ -83,6 +147,14 @@ type PermissionTarget struct {
 	// Objects names explicit objects, the most specific condition there is.
 	// +optional
 	Objects []TargetObject `json:"objects,omitempty"`
+
+	// ExcludeKinds subtracts complete types from the match.
+	// +optional
+	ExcludeKinds []string `json:"excludeKinds,omitempty"`
+
+	// ExcludeObjects subtracts explicit objects from the match.
+	// +optional
+	ExcludeObjects []TargetObject `json:"excludeObjects,omitempty"`
 }
 
 // PermissionResolved is a preview of what an authorization covers. It is
@@ -133,6 +205,22 @@ type AgentPermissionSpec struct {
 	// itself.
 	// +optional
 	Tools []ToolName `json:"tools,omitempty"`
+
+	// Operations are the actions this authorization permits. A grant that names
+	// operations uses these instead of the legacy tool list; a grant that only
+	// names tools keeps that meaning.
+	// +optional
+	Operations []PermissionOperation `json:"operations,omitempty"`
+
+	// Execution is where a mutating operation (apply, delete, exec) may run.
+	// Direct is an explicit production grant; apply and delete without it stay
+	// available only through the sandbox and change-request paths.
+	// +optional
+	Execution PermissionExecutionMode `json:"execution,omitempty"`
+
+	// Constraints narrow the parameters one operation may use.
+	// +optional
+	Constraints PermissionConstraints `json:"constraints,omitempty"`
 
 	Effect PermissionEffect `json:"effect"`
 

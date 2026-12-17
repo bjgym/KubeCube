@@ -152,6 +152,7 @@ type memberAccess struct {
 	discovery discovery.DiscoveryInterface
 	dynamic   dynamic.Interface
 	clientset kubernetes.Interface
+	config    *rest.Config
 }
 
 // memberAccessFor builds the access one request uses in one member cluster.
@@ -205,6 +206,7 @@ func newMemberAccess(cluster string, config *rest.Config) (*memberAccess, error)
 		discovery: discoveryClient,
 		dynamic:   dynamicClient,
 		clientset: clientset,
+		config:    rest.CopyConfig(config),
 	}, nil
 }
 

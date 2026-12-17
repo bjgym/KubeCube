@@ -389,8 +389,8 @@ func TestAnEmptyEvidenceResultIsNotAPass(t *testing.T) {
 // the API server refuses before any code can explain why.
 func TestToolNamesCoverTheCatalogue(t *testing.T) {
 	names := ToolNames()
-	if len(names) != 19 {
-		t.Fatalf("len(ToolNames()) = %d, want the 19 tools the design names", len(names))
+	if len(names) != 23 {
+		t.Fatalf("len(ToolNames()) = %d, want the 23 tools the design names", len(names))
 	}
 
 	seen := make(map[ToolName]bool, len(names))

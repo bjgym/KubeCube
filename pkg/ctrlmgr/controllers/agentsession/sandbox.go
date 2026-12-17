@@ -189,7 +189,22 @@ func (m memberSandboxCluster) CreateNetworkPolicy(ctx context.Context, cluster s
 	if err != nil {
 		return err
 	}
-	return ignoreAlreadyExists(c.Create(ctx, policy))
+	createErr := c.Create(ctx, policy)
+	if createErr == nil {
+		return nil
+	}
+	if !apierrors.IsAlreadyExists(createErr) {
+		return createErr
+	}
+	existing := &networkingv1.NetworkPolicy{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(policy), existing); err != nil {
+		return err
+	}
+	desired := policy.DeepCopy()
+	desired.ResourceVersion = existing.ResourceVersion
+	desired.UID = existing.UID
+	desired.CreationTimestamp = existing.CreationTimestamp
+	return c.Update(ctx, desired)
 }
 
 func (m memberSandboxCluster) DeleteNamespace(ctx context.Context, cluster, name string) error {
@@ -490,12 +505,16 @@ func (r *Reconciler) holdSandbox(ctx context.Context, session *appv1.AgentSessio
 // deny NetworkPolicy. Each is created from facts that do not change, so a repeat
 // pass finds them and does nothing.
 func (r *Reconciler) ensureSandboxObjects(ctx context.Context, cluster, namespace, tenant, project string, group *appv1.ResourceGroup, session *appv1.AgentSession) error {
+	networkPolicy, err := r.sandboxNetworkPolicyFor(ctx, session, namespace)
+	if err != nil {
+		return err
+	}
 	for _, create := range []func() error{
 		func() error { return r.Sandbox.CreateLimitRange(ctx, cluster, sandboxLimitRange(namespace)) },
 		func() error {
 			return r.Sandbox.CreateResourceQuota(ctx, cluster, sandboxResourceQuota(namespace, cluster, tenant, sandboxHard(group, session)))
 		},
-		func() error { return r.Sandbox.CreateNetworkPolicy(ctx, cluster, sandboxNetworkPolicy(namespace)) },
+		func() error { return r.Sandbox.CreateNetworkPolicy(ctx, cluster, networkPolicy) },
 	} {
 		if err := create(); err != nil && !isAlreadyExists(err) {
 			return fmt.Errorf("creating the sandbox's objects: %w", err)

@@ -87,6 +87,14 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.POST("/resourcegroups/:namespace/:name/members", h.declareMember)
 	r.DELETE("/resourcegroups/:namespace/:name/members/:kind/:member", h.releaseMember)
 
+	// Sandbox network reach is a property of one group's sandboxes. The policy
+	// is stored as its own object because it is a CRD; this group-shaped API is
+	// how a person configures it without learning that CRD's address.
+	sandboxNetwork := r.Group("", grainUnsupported("sandbox network policies"))
+	sandboxNetwork.GET("/resourcegroups/:namespace/:name/sandbox-network-policy", h.getSandboxNetworkPolicy)
+	sandboxNetwork.PUT("/resourcegroups/:namespace/:name/sandbox-network-policy", h.putSandboxNetworkPolicy)
+	sandboxNetwork.DELETE("/resourcegroups/:namespace/:name/sandbox-network-policy", h.deleteSandboxNetworkPolicy)
+
 	// Sessions and the one token a session may carry.
 	r.GET("/resourcegroups/:namespace/:name/sessions", h.listSessions)
 	r.POST("/resourcegroups/:namespace/:name/sessions", h.createSession)

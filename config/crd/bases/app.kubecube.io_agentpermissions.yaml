@@ -58,6 +58,37 @@ spec:
                 description: Cluster the authorized objects live in. One authorization
                   covers one cluster and the namespaces of one project.
                 type: string
+              constraints:
+                description: Constraints narrow the parameters one operation may use.
+                properties:
+                  exec:
+                    description: ExecConstraint narrows what a pod_exec call may do
+                      beyond its target object.
+                    properties:
+                      commands:
+                        description: Commands, when set, is the set of command prefixes
+                          allowed to run. A command matches when its joined words
+                          equal one entry or start with that entry followed by a space.
+                        items:
+                          type: string
+                        type: array
+                      containers:
+                        description: Containers, when set, is the only set of containers
+                          exec may enter.
+                        items:
+                          type: string
+                        type: array
+                      interactive:
+                        description: Interactive allows an attached stdin. The HTTP
+                          surface is non-interactive today, so a false value keeps
+                          that contract explicit.
+                        type: boolean
+                      timeout:
+                        description: Timeout bounds one call. Zero uses the server
+                          default.
+                        type: string
+                    type: object
+                type: object
               effect:
                 description: "PermissionEffect is what an authorization does when
                   it matches. \n Deny exists as a value rather than as an absence
@@ -67,6 +98,16 @@ spec:
                 enum:
                 - Allow
                 - Deny
+                type: string
+              execution:
+                description: Execution is where a mutating operation (apply, delete,
+                  exec) may run. Direct is an explicit production grant; apply and
+                  delete without it stay available only through the sandbox and change-request
+                  paths.
+                enum:
+                - direct
+                - sandbox
+                - change-request
                 type: string
               groupRef:
                 description: GroupRef makes this a group-scoped authorization. A Baseline
@@ -96,6 +137,31 @@ spec:
                   the group's tenant and project, and a Baseline carries none because
                   its members say where it reaches.
                 items:
+                  type: string
+                type: array
+              operations:
+                description: Operations are the actions this authorization permits.
+                  A grant that names operations uses these instead of the legacy tool
+                  list; a grant that only names tools keeps that meaning.
+                items:
+                  description: "PermissionOperation is one action an authorization
+                    can permit. \n The list is the action registry in its CRD spelling.
+                    get reads a complete object (including its YAML), list enumerates
+                    a kind under the authorization, and apply/delete change a member
+                    only when the authorization names the direct execution mode. validate
+                    and chart_versions existed as tools before the operation split
+                    and stay spellable so old authorizations keep their meaning."
+                  enum:
+                  - get
+                  - list
+                  - events
+                  - logs
+                  - exec
+                  - apply
+                  - delete
+                  - render
+                  - validate
+                  - chart_versions
                   type: string
                 type: array
               sessionRef:
@@ -136,6 +202,39 @@ spec:
                   objects, for every condition that is set. An unset condition constrains
                   nothing.'
                 properties:
+                  excludeKinds:
+                    description: ExcludeKinds subtracts complete types from the match.
+                    items:
+                      type: string
+                    type: array
+                  excludeObjects:
+                    description: ExcludeObjects subtracts explicit objects from the
+                      match.
+                    items:
+                      description: 'TargetObject names one object an authorization
+                        or a request is about. Unlike ObjectRef it carries the API
+                        version, because a kind alone does not identify a type: the
+                        same kind can exist in two API groups.'
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the fully qualified version,
+                            for example apps/v1.
+                          type: string
+                        kind:
+                          description: Kind of the object.
+                          type: string
+                        name:
+                          description: Name of the object.
+                          type: string
+                        namespace:
+                          type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
+                      type: object
+                    type: array
                   kinds:
                     description: 'Kinds are fully qualified types, "apps/v1/Deployment"
                       or "v1/ConfigMap". A kind alone would not identify a type: two
@@ -176,6 +275,11 @@ spec:
                           type: string
                         namespace:
                           type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
                       type: object
                     type: array
                 type: object
@@ -203,11 +307,15 @@ spec:
                   - await_request
                   - cancel_request
                   - get_resource
+                  - list_resources
                   - get_events
                   - get_logs
                   - render_member
                   - validate_change
                   - list_chart_versions
+                  - resource_apply
+                  - resource_delete
+                  - pod_exec
                   - sandbox_apply
                   - sandbox_rollback
                   - run_smoke_test

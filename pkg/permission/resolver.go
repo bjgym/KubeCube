@@ -34,6 +34,10 @@ type Target struct {
 	// Namespace the object lives in.
 	Namespace string
 
+	// UID is the object's identity when the caller has read it. A selector that
+	// names a UID does not match a recreated object with the same name.
+	UID string
+
 	// GVK is the fully qualified type. A kind on its own is ambiguous between
 	// API groups, and an authorization written for one type must not reach
 	// another that happens to share its name.
@@ -74,6 +78,10 @@ type Decision struct {
 
 	// Hint marks a refusal the caller can act on by asking for more scope.
 	Hint bool
+
+	// Constraints carries the limits of the authorization that allowed the
+	// call. A handler enforces them before touching the member cluster.
+	Constraints *appv1.PermissionConstraints
 }
 
 // Resolver answers the authorization questions of one request.
@@ -83,6 +91,7 @@ type Decision struct {
 // informer-backed cache without touching a caller.
 type Resolver interface {
 	Decide(ctx context.Context, tool appv1.ToolName, target Target) Decision
+	DecideOperation(ctx context.Context, operation appv1.PermissionOperation, target Target) Decision
 }
 
 // resolverKey is the context key a request-scoped resolver travels under.
@@ -108,4 +117,8 @@ type noResolver struct{}
 
 func (noResolver) Decide(context.Context, appv1.ToolName, Target) Decision {
 	return Decision{Reason: "this request has no authorization context, so nothing may be read"}
+}
+
+func (noResolver) DecideOperation(context.Context, appv1.PermissionOperation, Target) Decision {
+	return Decision{Reason: "this request has no authorization context, so nothing may be done"}
 }

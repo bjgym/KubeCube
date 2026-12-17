@@ -64,6 +64,10 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	group.GET("/resources/:namespace/:kind/:name", getResource)
 	group.GET("/resources/:namespace/:kind/:name/events", getEvents)
 	group.GET("/resources/:namespace/:kind/:name/logs", getLogs)
+	group.GET("/resources", listResources)
+	group.POST("/resources/:namespace/:kind/:name", applyResource)
+	group.DELETE("/resources/:namespace/:kind/:name", deleteResource)
+	group.POST("/resources/:namespace/:kind/:name/exec", execResource)
 
 	group.POST(relative(agentapi.RenderMember()), renderMember)
 	group.GET("/charts/:chart/versions", listChartVersions)
@@ -628,6 +632,7 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 
 	target := permission.Target{
 		Namespace:   namespace,
+		UID:         string(object.GetUID()),
 		GVK:         gvk,
 		Name:        name,
 		Labels:      object.GetLabels(),

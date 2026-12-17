@@ -146,7 +146,7 @@ func (s Session) modeAllows(tier Tier) bool {
 	case ModeReadOnly:
 		return tier == TierRead || tier == TierPropose || tier == TierSubmit
 	case ModeSandbox:
-		return tier == TierRead || tier == TierPropose || tier == TierSandboxWrite || tier == TierSubmit
+		return tier == TierRead || tier == TierPropose || tier == TierSandboxWrite || tier == TierOperation || tier == TierSubmit
 	default:
 		return false
 	}

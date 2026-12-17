@@ -1,6 +1,26 @@
 # v1.9.3
 
 ## Feature
+- agent authorizations now name **operations** rather than only read tools, so
+  one `AgentPermission` can express arbitrary namespaced GVK targets (including
+  CRDs), class-wide selectors such as every Deployment in the authorized
+  namespaces, exact objects pinned by UID, exclusions, Allow/Deny rules and TTL.
+  Apply, delete and exec require an explicit `direct` execution mode; exec can
+  constrain containers, command prefixes, interactivity and timeout. A
+  group-scoped manual authorization is applicable to every session of that
+  group, while session-scoped grants stay bound to one session.
+- the agent surface adds `list_resources`, `resource_apply`, `resource_delete`
+  and `pod_exec` tools. Lists are filtered object by object through the same
+  operation decision as single-object reads; apply uses server-side apply and
+  returns object identity rather than its manifest; exec runs a non-interactive
+  command in one Pod and never returns the Pod manifest. Direct operation tools
+  are offered only to sandbox sessions and still require an operation grant
+  with the direct execution mode.
+- sandboxes can be configured with an `AgentSandboxNetworkPolicy`: ingress is
+  always denied, egress is denied by default, and DNS, the resource group's
+  namespace or explicit CIDR/port/protocol destinations can be allowed. A
+  session-scoped policy wins over a group-scoped one, and the existing closed
+  policy remains the fallback when no object configures one.
 - namespace-grain workspaces support the readonly agent centre: platform
   administrators can list, create, read, modify and delete resource groups,
   declare and release members, and open, revoke and issue tokens for readonly

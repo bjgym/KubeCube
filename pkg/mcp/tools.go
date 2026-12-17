@@ -45,6 +45,11 @@ const (
 
 	// TierSubmit hands a validated change to a human.
 	TierSubmit Tier = "submit"
+
+	// TierOperation calls a direct resource operation (apply, delete or exec)
+	// that an operation authorization permits. A readonly session never reaches
+	// this tier; a sandbox session still needs the authorization itself.
+	TierOperation Tier = "operation"
 )
 
 // Class is which of the four decision rules a tool falls under.
@@ -72,6 +77,11 @@ const (
 	// ClassSubmit is a submission: it produces a record a person decides, and
 	// writes nothing to the members itself.
 	ClassSubmit Class = "T"
+
+	// ClassOperation is a direct resource operation: apply, delete or exec.
+	// Its authority is an operation authorization with the direct execution
+	// mode, never the session mode alone.
+	ClassOperation Class = "O"
 )
 
 // Tool is one tool the server advertises.
@@ -182,6 +192,18 @@ func Catalogue() []Tool {
 			}, []string{"namespace", "apiVersion", "kind", "name"}),
 		},
 		{
+			Name:        "list_resources",
+			Class:       ClassResource,
+			Tier:        TierRead,
+			Description: "List objects of one fully qualified kind in a namespace that an authorization reaches. Results are filtered by the same rule a single get uses.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":     stringProp("Namespace of the objects."),
+				"apiVersion":    stringProp("API version of the kind, for example apps/v1."),
+				"kind":          stringProp("Kubernetes kind, for example Deployment."),
+				"labelSelector": stringProp("Optional Kubernetes label selector."),
+			}, []string{"namespace", "apiVersion", "kind"}),
+		},
+		{
 			Name:        "get_events",
 			Class:       ClassResource,
 			Tier:        TierRead,
@@ -233,6 +255,46 @@ func Catalogue() []Tool {
 			InputSchema: schema(map[string]interface{}{
 				"chart": stringProp("Chart name."),
 			}, []string{"chart"}),
+		},
+		{
+			Name:        "resource_apply",
+			Class:       ClassOperation,
+			Tier:        TierOperation,
+			Description: "Apply one object with server-side apply. This is a direct operation: it needs an authorization naming the apply operation on the target and the direct execution mode.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":  stringProp("Namespace of the object."),
+				"apiVersion": stringProp("API version of the object, for example apps/v1 or example.com/v1."),
+				"kind":       stringProp("Kubernetes kind of the object."),
+				"name":       stringProp("Name of the object."),
+				"manifest":   objectPropWithAnyFields("The full object manifest to apply."),
+			}, []string{"namespace", "apiVersion", "kind", "name", "manifest"}),
+		},
+		{
+			Name:        "resource_delete",
+			Class:       ClassOperation,
+			Tier:        TierOperation,
+			Description: "Delete one object. This is a direct operation: it needs an authorization naming the delete operation on the target and the direct execution mode.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":  stringProp("Namespace of the object."),
+				"apiVersion": stringProp("API version of the object."),
+				"kind":       stringProp("Kubernetes kind of the object."),
+				"name":       stringProp("Name of the object."),
+			}, []string{"namespace", "apiVersion", "kind", "name"}),
+		},
+		{
+			Name:        "pod_exec",
+			Class:       ClassOperation,
+			Tier:        TierOperation,
+			Description: "Run one non-interactive command in a container of a Pod. It needs the exec operation on that Pod with the direct execution mode; it never returns the Pod manifest.",
+			InputSchema: schema(map[string]interface{}{
+				"namespace":      stringProp("Namespace of the pod."),
+				"apiVersion":     stringProp("API version of the pod, normally v1."),
+				"pod":            stringProp("Name of the pod."),
+				"container":      stringProp("Container name; required when the pod has more than one container."),
+				"command":        arrayProp("Command and arguments to run."),
+				"timeoutSeconds": integerProp("How long the command may run, bounded by the authorization."),
+				"interactive":    map[string]interface{}{"type": "boolean", "description": "Whether an interactive stdin is requested."},
+			}, []string{"namespace", "apiVersion", "pod", "command"}),
 		},
 		{
 			Name:        "sandbox_apply",
@@ -364,6 +426,14 @@ func integerProp(description string) map[string]interface{} {
 
 func objectProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "object", "description": description}
+}
+
+func objectPropWithAnyFields(description string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":                 "object",
+		"description":          description,
+		"additionalProperties": true,
+	}
 }
 
 func arrayProp(description string) map[string]interface{} {

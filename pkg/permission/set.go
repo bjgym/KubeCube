@@ -50,6 +50,19 @@ type Grant struct {
 	// them; a manual authorization carries the subset a person chose.
 	Tools []appv1.ToolName
 
+	// Operations are the actions the authorization grants. A grant that names
+	// operations is evaluated by action; one that names only legacy tools keeps
+	// its tool spelling.
+	Operations []appv1.PermissionOperation
+
+	// Execution is where a mutating operation may run. Only direct is accepted
+	// by the direct operation tools; the sandbox and change-request paths keep
+	// their existing tools.
+	Execution appv1.PermissionExecutionMode
+
+	// Constraints carry per-operation limits for the allowed call.
+	Constraints appv1.PermissionConstraints
+
 	// ExpiresAt is when it stops applying. A zero value means no expiry.
 	ExpiresAt time.Time
 
@@ -68,6 +81,31 @@ func (g Grant) grants(tool appv1.ToolName) bool {
 	}
 	for _, name := range g.Tools {
 		if name == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// grantsOperation reports whether the grant names an operation. A legacy grant
+// with no operation list keeps its original tool spelling; the mapping makes
+// that spelling readable as an operation without widening it.
+func (g Grant) grantsOperation(operation appv1.PermissionOperation) bool {
+	if g.Baseline {
+		return IsReadOperation(operation)
+	}
+	if len(g.Operations) == 0 {
+		for _, tool := range ToolsForOperation(operation) {
+			for _, granted := range g.Tools {
+				if granted == tool {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, granted := range g.Operations {
+		if granted == operation {
 			return true
 		}
 	}
@@ -97,11 +135,27 @@ type Set struct {
 // is consulted last because it is the widest and least specific authorization a
 // session has.
 func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Decision {
-	if class := ClassOf(tool); class != ClassResource {
+	class := ClassOf(tool)
+	if class != ClassResource && class != ClassOperation {
 		return Decision{
 			Reason: fmt.Sprintf("%s is decided by the session rather than by an authorization, so no grant applies to it", tool),
 		}
 	}
+	operation, ok := OperationForTool(tool)
+	if !ok {
+		return Decision{Reason: fmt.Sprintf("%s names no authorization operation", tool)}
+	}
+	return s.DecideOperation(ctx, operation, target)
+}
+
+// DecideOperation answers whether one operation may act on one target.
+//
+// The order is the one the design fixes: a deny that matches is a refusal
+// wherever it sits, then any allow that matches grants the call, and a baseline
+// is consulted last because it is the widest and least specific authorization a
+// session has. A mutating allow must name the direct execution mode; the
+// sandbox and change-request paths keep their own tools.
+func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOperation, target Target) Decision {
 	if target.Secret {
 		return Decision{Reason: "a Secret's content is never readable by an agent, in a sandbox or out of one"}
 	}
@@ -109,7 +163,7 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 	now := time.Now()
 
 	for _, grant := range s.Grants {
-		if grant.Effect != appv1.PermissionEffectDeny || !grant.grants(tool) || grant.expired(now) {
+		if grant.Effect != appv1.PermissionEffectDeny || !grant.grantsOperation(operation) || grant.expired(now) {
 			continue
 		}
 		if grant.Baseline {
@@ -131,7 +185,10 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 	found := false
 
 	for _, grant := range s.Grants {
-		if grant.Effect != appv1.PermissionEffectAllow || !grant.grants(tool) || grant.expired(now) {
+		if grant.Effect != appv1.PermissionEffectAllow || !grant.grantsOperation(operation) || grant.expired(now) {
+			continue
+		}
+		if IsMutatingOperation(operation) && grant.Execution != appv1.ExecutionDirect {
 			continue
 		}
 
@@ -150,9 +207,10 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 				continue
 			}
 			best = Decision{
-				Allowed: true,
-				Reason:  fmt.Sprintf("the object is a member of the group %s", grant.GroupUID),
-				Grant:   grant.Name,
+				Allowed:     true,
+				Reason:      fmt.Sprintf("the object is a member of the group %s", grant.GroupUID),
+				Grant:       grant.Name,
+				Constraints: constraintsOf(grant),
 			}
 			bestRank = rank
 			found = true
@@ -163,9 +221,10 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 			continue
 		}
 		best = Decision{
-			Allowed: true,
-			Reason:  fmt.Sprintf("the authorization %s reaches this object", grant.Name),
-			Grant:   grant.Name,
+			Allowed:     true,
+			Reason:      fmt.Sprintf("the authorization %s reaches this object", grant.Name),
+			Grant:       grant.Name,
+			Constraints: constraintsOf(grant),
 		}
 		bestRank = rank
 		found = true
@@ -179,4 +238,13 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 		Reason: "no authorization of this session reaches the object, so it can be asked for",
 		Hint:   true,
 	}
+}
+
+func constraintsOf(grant Grant) *appv1.PermissionConstraints {
+	if grant.Constraints.Exec == nil {
+		return nil
+	}
+	constraints := grant.Constraints
+	constraints.Exec = grant.Constraints.Exec.DeepCopy()
+	return &constraints
 }

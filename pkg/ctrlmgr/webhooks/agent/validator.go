@@ -353,7 +353,10 @@ func validateBaseline(spec appv1.AgentPermissionSpec) error {
 	if spec.Effect != appv1.PermissionEffectAllow {
 		return fmt.Errorf("a baseline authorization allows; a denial is written by a person")
 	}
-	if len(spec.Namespaces) != 0 || len(spec.Target.Kinds) != 0 || len(spec.Target.Objects) != 0 || len(spec.Tools) != 0 {
+	if len(spec.Namespaces) != 0 || len(spec.Target.Kinds) != 0 || len(spec.Target.Objects) != 0 ||
+		len(spec.Target.ExcludeKinds) != 0 || len(spec.Target.ExcludeObjects) != 0 ||
+		len(spec.Tools) != 0 || len(spec.Operations) != 0 || spec.Execution != "" ||
+		spec.Constraints.Exec != nil {
 		return fmt.Errorf("a baseline is evaluated against the group's live members, so it stores no scope of its own")
 	}
 	return nil
@@ -363,12 +366,45 @@ func validateScoped(spec appv1.AgentPermissionSpec) error {
 	if len(spec.Namespaces) == 0 {
 		return fmt.Errorf("an authorization that names no namespace would reach every namespace, which is not a decision somebody made")
 	}
+	if len(spec.Tools) == 0 && len(spec.Operations) == 0 {
+		return fmt.Errorf("an authorization names at least one tool or operation, or it grants nothing")
+	}
 	for _, tool := range spec.Tools {
 		if !permission.IsAuthorizable(tool) {
 			return fmt.Errorf("%q cannot be authorized: it is decided by the session or the sandbox, not by an authorization", tool)
 		}
 	}
+	hasExec := false
+	hasMutating := false
+	for _, operation := range spec.Operations {
+		if !permission.IsOperation(operation) {
+			return fmt.Errorf("the operation %q is not one this platform records", operation)
+		}
+		hasExec = hasExec || operation == appv1.OperationExec
+		hasMutating = hasMutating || permission.IsMutatingOperation(operation)
+	}
+	if spec.Execution != "" {
+		switch spec.Execution {
+		case appv1.ExecutionDirect, appv1.ExecutionSandbox, appv1.ExecutionChangeRequest:
+		default:
+			return fmt.Errorf("the execution mode %q is not direct, sandbox or change-request", spec.Execution)
+		}
+	}
+	if hasMutating && spec.Execution == "" {
+		return fmt.Errorf("an apply, delete or exec authorization has to name its execution mode")
+	}
+	if spec.Constraints.Exec != nil {
+		if !hasExec {
+			return fmt.Errorf("exec constraints were written for an authorization without the exec operation")
+		}
+		if spec.Constraints.Exec.Timeout != nil && spec.Constraints.Exec.Timeout.Duration <= 0 {
+			return fmt.Errorf("the exec timeout has to be positive")
+		}
+	}
 	if _, err := permission.ParseKinds(spec.Target.Kinds); err != nil {
+		return err
+	}
+	if _, err := permission.ParseKinds(spec.Target.ExcludeKinds); err != nil {
 		return err
 	}
 	if spec.TTL != nil && spec.TTL.Duration <= 0 {

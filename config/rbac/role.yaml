@@ -42,6 +42,14 @@ rules:
 - apiGroups:
   - app.kubecube.io
   resources:
+  - agentsandboxnetworkpolicies
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
   - agentsessions
   verbs:
   - delete

@@ -370,8 +370,13 @@ func (r *fakeResource) UpdateStatus(context.Context, *unstructured.Unstructured,
 	return nil, fmt.Errorf("the test fake does not write status")
 }
 
-func (r *fakeResource) Delete(context.Context, string, metav1.DeleteOptions, ...string) error {
-	return fmt.Errorf("the test fake does not delete objects")
+func (r *fakeResource) Delete(_ context.Context, name string, _ metav1.DeleteOptions, _ ...string) error {
+	key := objectKey(r.namespace, name)
+	if _, ok := r.dynamic.objects[r.resource][key]; !ok {
+		return apierrors.NewNotFound(schema.GroupResource{Group: r.resource.Group, Resource: r.resource.Resource}, name)
+	}
+	delete(r.dynamic.objects[r.resource], key)
+	return nil
 }
 
 func (r *fakeResource) DeleteCollection(context.Context, metav1.DeleteOptions, metav1.ListOptions) error {
@@ -382,8 +387,19 @@ func (r *fakeResource) Watch(context.Context, metav1.ListOptions) (watch.Interfa
 	return nil, fmt.Errorf("the test fake does not watch")
 }
 
-func (r *fakeResource) Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*unstructured.Unstructured, error) {
-	return nil, fmt.Errorf("the test fake does not patch")
+func (r *fakeResource) Patch(_ context.Context, name string, _ types.PatchType, data []byte, _ metav1.PatchOptions, _ ...string) (*unstructured.Unstructured, error) {
+	object := &unstructured.Unstructured{}
+	if err := json.Unmarshal(data, &object.Object); err != nil {
+		return nil, err
+	}
+	object.SetNamespace(r.namespace)
+	object.SetName(name)
+	if r.dynamic.objects[r.resource] == nil {
+		r.dynamic.objects[r.resource] = make(map[string]*unstructured.Unstructured)
+	}
+	stored := object.DeepCopy()
+	r.dynamic.objects[r.resource][objectKey(r.namespace, name)] = stored
+	return stored.DeepCopy(), nil
 }
 
 func (r *fakeResource) Apply(context.Context, string, *unstructured.Unstructured, metav1.ApplyOptions, ...string) (*unstructured.Unstructured, error) {

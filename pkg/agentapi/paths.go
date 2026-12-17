@@ -106,6 +106,31 @@ func Object(namespace, kind, name string) (string, error) {
 	return Prefix + "/resources/" + segment, nil
 }
 
+// Resources lists the objects of one fully qualified kind in one namespace.
+// The namespace, API version and kind are query parameters because a list has
+// no object name in its path.
+func Resources() string { return Prefix + "/resources" }
+
+// ObjectApply is the route that applies one object. It shares the object path
+// with a read; the method distinguishes them.
+func ObjectApply(namespace, kind, name string) (string, error) {
+	return Object(namespace, kind, name)
+}
+
+// ObjectDelete is the route that deletes one object.
+func ObjectDelete(namespace, kind, name string) (string, error) {
+	return Object(namespace, kind, name)
+}
+
+// ObjectExec is where a command runs in one pod.
+func ObjectExec(namespace, kind, name string) (string, error) {
+	path, err := Object(namespace, kind, name)
+	if err != nil {
+		return "", err
+	}
+	return path + "/exec", nil
+}
+
 // ObjectEvents is the events recorded about one namespaced object.
 func ObjectEvents(namespace, kind, name string) (string, error) {
 	path, err := Object(namespace, kind, name)

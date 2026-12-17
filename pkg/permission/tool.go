@@ -61,6 +61,12 @@ const (
 	// so the authority they need is the session's allowlist and, for the change
 	// they name, the resource rule applied to every target.
 	ClassSubmit Class = "submit"
+
+	// ClassOperation tools perform a direct resource operation (apply, delete,
+	// exec) under an operation authorization with the direct execution mode.
+	// They are not decided by the session mode alone, and they are absent from a
+	// readonly session's default tool list.
+	ClassOperation Class = "operation"
 )
 
 // classOf maps every tool in the catalogue to the rule that decides it.
@@ -81,11 +87,17 @@ var classOf = map[appv1.ToolName]Class{
 
 	// Group reads.
 	appv1.ToolGetResource:       ClassResource,
+	appv1.ToolListResources:     ClassResource,
 	appv1.ToolGetEvents:         ClassResource,
 	appv1.ToolGetLogs:           ClassResource,
 	appv1.ToolRenderMember:      ClassResource,
 	appv1.ToolValidateChange:    ClassResource,
 	appv1.ToolListChartVersions: ClassResource,
+
+	// Direct operations, authorized by an operation grant and the direct mode.
+	appv1.ToolResourceApply:  ClassOperation,
+	appv1.ToolResourceDelete: ClassOperation,
+	appv1.ToolPodExec:        ClassOperation,
 
 	// Sandbox writes.
 	appv1.ToolSandboxApply:    ClassSandboxWrite,
@@ -112,6 +124,7 @@ func ClassOf(name appv1.ToolName) Class {
 func AuthorizableTools() []appv1.ToolName {
 	return []appv1.ToolName{
 		appv1.ToolGetResource,
+		appv1.ToolListResources,
 		appv1.ToolGetEvents,
 		appv1.ToolGetLogs,
 		appv1.ToolRenderMember,

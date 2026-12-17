@@ -55,6 +55,7 @@ func TestClassesAgreeWithTheTiers(t *testing.T) {
 			},
 			ClassSandboxWrite: {mcp.TierSandboxWrite},
 			ClassSubmit:       {mcp.TierSubmit},
+			ClassOperation:    {mcp.TierOperation},
 		}[class]
 
 		matched := false
@@ -82,8 +83,8 @@ func TestOnlyResourceToolsAreAuthorizable(t *testing.T) {
 	}
 
 	authorizable := AuthorizableTools()
-	if len(authorizable) != 6 {
-		t.Fatalf("len(AuthorizableTools()) = %d, want the six group-reading tools", len(authorizable))
+	if len(authorizable) != 7 {
+		t.Fatalf("len(AuthorizableTools()) = %d, want the seven group-reading tools", len(authorizable))
 	}
 	for _, name := range authorizable {
 		if !IsAuthorizable(name) {

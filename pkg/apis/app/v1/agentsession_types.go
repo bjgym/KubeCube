@@ -51,7 +51,7 @@ const (
 // the authorization rules read them — session control, group reads, sandbox
 // writes, submission — because a session's allowlist is a subset of this one
 // list whatever class each name belongs to.
-// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;get_events;get_logs;render_member;validate_change;list_chart_versions;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change
 type ToolName string
 
 const (
@@ -70,11 +70,20 @@ const (
 	// Group reads: these are authorized against a group member.
 
 	ToolGetResource       ToolName = "get_resource"
+	ToolListResources     ToolName = "list_resources"
 	ToolGetEvents         ToolName = "get_events"
 	ToolGetLogs           ToolName = "get_logs"
 	ToolRenderMember      ToolName = "render_member"
 	ToolValidateChange    ToolName = "validate_change"
 	ToolListChartVersions ToolName = "list_chart_versions"
+
+	// Direct operations: each needs an authorization naming the operation and
+	// an explicit direct execution mode. They are offered to sandbox sessions
+	// (the sessions that already write) and never to namespace-grain sessions.
+
+	ToolResourceApply  ToolName = "resource_apply"
+	ToolResourceDelete ToolName = "resource_delete"
+	ToolPodExec        ToolName = "pod_exec"
 
 	// Sandbox writes: a session may call these only in sandbox mode, and they
 	// are never the subject of an authorization.
@@ -96,8 +105,9 @@ func ToolNames() []ToolName {
 	return []ToolName{
 		ToolListGroupResources, ToolListPermissions, ToolDescribeGroup, ToolRequestPermission,
 		ToolGetRequest, ToolListRequests, ToolAwaitRequest, ToolCancelRequest,
-		ToolGetResource, ToolGetEvents, ToolGetLogs, ToolRenderMember,
+		ToolGetResource, ToolListResources, ToolGetEvents, ToolGetLogs, ToolRenderMember,
 		ToolValidateChange, ToolListChartVersions,
+		ToolResourceApply, ToolResourceDelete, ToolPodExec,
 		ToolSandboxApply, ToolSandboxRollback, ToolRunSmokeTest, ToolDestroySandbox,
 		ToolProposeChange,
 	}

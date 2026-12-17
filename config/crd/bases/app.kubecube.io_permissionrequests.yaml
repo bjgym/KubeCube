@@ -99,6 +99,39 @@ spec:
                   objects, for every condition that is set. An unset condition constrains
                   nothing.'
                 properties:
+                  excludeKinds:
+                    description: ExcludeKinds subtracts complete types from the match.
+                    items:
+                      type: string
+                    type: array
+                  excludeObjects:
+                    description: ExcludeObjects subtracts explicit objects from the
+                      match.
+                    items:
+                      description: 'TargetObject names one object an authorization
+                        or a request is about. Unlike ObjectRef it carries the API
+                        version, because a kind alone does not identify a type: the
+                        same kind can exist in two API groups.'
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the fully qualified version,
+                            for example apps/v1.
+                          type: string
+                        kind:
+                          description: Kind of the object.
+                          type: string
+                        name:
+                          description: Name of the object.
+                          type: string
+                        namespace:
+                          type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
+                      type: object
+                    type: array
                   kinds:
                     description: 'Kinds are fully qualified types, "apps/v1/Deployment"
                       or "v1/ConfigMap". A kind alone would not identify a type: two
@@ -139,6 +172,11 @@ spec:
                           type: string
                         namespace:
                           type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
                       type: object
                     type: array
                 type: object
@@ -163,11 +201,15 @@ spec:
                   - await_request
                   - cancel_request
                   - get_resource
+                  - list_resources
                   - get_events
                   - get_logs
                   - render_member
                   - validate_change
                   - list_chart_versions
+                  - resource_apply
+                  - resource_delete
+                  - pod_exec
                   - sandbox_apply
                   - sandbox_rollback
                   - run_smoke_test

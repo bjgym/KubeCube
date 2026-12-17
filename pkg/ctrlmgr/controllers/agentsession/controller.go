@@ -34,6 +34,8 @@ limitations under the License.
 // becomes Ready with scope its workspace does not have.
 package agentsession
 
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=agentsandboxnetworkpolicies,verbs=get;list;watch
+
 import (
 	"context"
 	"fmt"
@@ -49,6 +51,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
@@ -480,5 +484,25 @@ func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&appv1.AgentSession{}).
+		Watches(&appv1.AgentSandboxNetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			policy, ok := obj.(*appv1.AgentSandboxNetworkPolicy)
+			if !ok {
+				return nil
+			}
+			sessions := &appv1.AgentSessionList{}
+			if err := mgr.GetClient().List(ctx, sessions, client.InNamespace(policy.Namespace)); err != nil {
+				return nil
+			}
+			out := make([]reconcile.Request, 0, len(sessions.Items))
+			for i := range sessions.Items {
+				session := &sessions.Items[i]
+				matchesSession := policy.Spec.SessionRef != nil && policy.Spec.SessionRef.UID == string(session.UID)
+				matchesGroup := policy.Spec.GroupRef != nil && policy.Spec.GroupRef.UID == session.Spec.GroupRef.UID
+				if matchesSession || matchesGroup {
+					out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(session)})
+				}
+			}
+			return out
+		})).
 		Complete(r)
 }

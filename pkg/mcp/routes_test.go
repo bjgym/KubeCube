@@ -107,6 +107,12 @@ func TestRoutesBuildPaths(t *testing.T) {
 			path:      agentapi.Prefix + "/resources/kubecube-project-demo-space1/Deployment/web?apiVersion=apps%2Fv1",
 		},
 		{
+			tool:      appv1.ToolListResources,
+			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"apps/v1","kind":"Deployment"}`,
+			method:    http.MethodGet,
+			path:      agentapi.Prefix + "/resources?apiVersion=apps%2Fv1&kind=Deployment&namespace=kubecube-project-demo-space1",
+		},
+		{
 			tool:      appv1.ToolGetEvents,
 			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"Pod","name":"web-6d4f-x2k"}`,
 			method:    http.MethodGet,
@@ -135,6 +141,24 @@ func TestRoutesBuildPaths(t *testing.T) {
 		{
 			tool: appv1.ToolListChartVersions, arguments: `{"chart":"shop"}`,
 			method: http.MethodGet, path: agentapi.Prefix + "/charts/shop/versions",
+		},
+		{
+			tool:      appv1.ToolResourceApply,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"web","manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"}}}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/resources/demo-space1/Deployment/web?apiVersion=apps%2Fv1",
+		},
+		{
+			tool:      appv1.ToolResourceDelete,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"web"}`,
+			method:    http.MethodDelete,
+			path:      agentapi.Prefix + "/resources/demo-space1/Deployment/web?apiVersion=apps%2Fv1",
+		},
+		{
+			tool:      appv1.ToolPodExec,
+			arguments: `{"namespace":"demo-space1","apiVersion":"v1","pod":"web-0","command":["true"]}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/resources/demo-space1/Pod/web-0/exec?apiVersion=v1",
 		},
 		{
 			tool: appv1.ToolSandboxApply, arguments: `{"manifests":[]}`,
@@ -190,6 +214,14 @@ func TestRoutesBuildPaths(t *testing.T) {
 		},
 		{
 			tool: appv1.ToolSandboxRollback, arguments: `{"changeSet":""}`,
+			refused: true,
+		},
+		{
+			tool: appv1.ToolListResources, arguments: `{"namespace":"demo-space1","kind":"Deployment"}`,
+			refused: true,
+		},
+		{
+			tool: appv1.ToolPodExec, arguments: `{"namespace":"demo-space1","apiVersion":"v1","command":["true"]}`,
 			refused: true,
 		},
 	}

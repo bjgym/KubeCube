@@ -6,7 +6,7 @@ and which parts of the surface are deliberately absent.
 
 ## What exists
 
-Five custom resources in the `app.kubecube.io/v1` group:
+Six custom resources in the `app.kubecube.io/v1` group:
 
 | Resource | What it is |
 |---|---|
@@ -15,6 +15,7 @@ Five custom resources in the `app.kubecube.io/v1` group:
 | `AgentPermission` | An authorization: namespaces, kinds, labels, annotations, objects and tools, with an effect and an optional TTL. |
 | `PermissionRequest` | A session asking for scope it does not hold. Approval produces an `AgentPermission`. |
 | `ChangeRequest` | A validated change handed to a person to land. The platform applies nothing itself. |
+| `AgentSandboxNetworkPolicy` | The egress reach allowed to a group's or one session's sandboxes; ingress and egress are denied by default. |
 
 A group's usability is stated as a `Ready` condition, not as its phase word.
 A `Pending` phase does not move on its own: a group holds whatever people
@@ -28,14 +29,15 @@ declare into it, so the ready condition is what a caller reads —
   lost its label or another group's member stopped the walk; the
   `MembershipStripped` and `InventoryConflicted` conditions carry the detail.
 
-Nineteen MCP tools sit on top. They fall into four authorization classes and the
-class decides how a call is allowed:
+Twenty-three MCP tools sit on top. They fall into five authorization classes
+and the class decides how a call is allowed:
 
 | Class | Tools | How it is decided |
 |---|---|---|
 | Session control (8) | `list_group_resources`, `list_permissions`, `describe_group`, `request_permission`, `get_request`, `list_requests`, `await_request`, `cancel_request` | The session's own state. No object grant is consulted, which is why a session can ask for scope it does not hold. |
-| Resource access (6) | `get_resource`, `get_events`, `get_logs`, `render_member`, `validate_change`, `list_chart_versions` | The group's live membership and the session's authorizations, AND-ed over namespace, kind, labels, annotations and objects. This is the only class an approval may widen. |
-| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, and the write lands in the session's own sandbox namespace. No production write exists on this surface. |
+| Resource access (7) | `get_resource`, `list_resources`, `get_events`, `get_logs`, `render_member`, `validate_change`, `list_chart_versions` | The group's live membership and the session's authorizations, AND-ed over namespace, kind, labels, annotations and objects. `list_resources` filters each object through the same decision a single read uses. This is the only class an approval may widen. |
+| Operation (3) | `resource_apply`, `resource_delete`, `pod_exec` | An `allow` authorization naming that operation on the target and the `direct` execution mode. The tools exist only in a sandbox session; a readonly session has no write path, and a grain workspace rejects them. Apply returns object identity rather than a manifest, and exec never returns the Pod manifest. |
+| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, and the write lands in the session's own sandbox namespace. |
 | Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
 
 ## How a decision is made
@@ -56,6 +58,49 @@ the session can ask for the scope instead of guessing.
 An approval only ever widens what a session *reads*. A `PermissionRequest` naming
 a write tool is refused; a sandbox write exists only because the session's mode is
 `sandbox`.
+
+## Operations and direct execution
+
+An `AgentPermission` can name either the older read tools or actions from the
+operation vocabulary: `get`, `list`, `events`, `logs`, `exec`, `apply`,
+`delete`, `render`, `validate` and `chart_versions`. Its target can name whole
+API groups and kinds (including CRDs), class-wide kinds, label and annotation
+selectors, exact objects, or a group of objects, and can exclude kinds or
+objects from what it otherwise reaches. An exact object can carry the object's
+UID so a delete-and-recreate cycle does not inherit its authorization.
+
+`allow` and `deny` both apply, and a matching `deny` wins. An authorization may
+carry a TTL. A manual authorization naming a group applies to every session of
+that group; a manual authorization naming a session applies to that session
+only. The older `tools` field remains supported and keeps its original
+read-only meaning.
+
+`apply`, `delete` and `exec` are direct operations. They require an `allow`
+authorization that names the operation on the target and sets `execution:
+direct`; the session must also be a sandbox session and carry the matching
+tool. Without that explicit mode they are refused, even when the same
+authorization names the operation. Exec can be constrained by container name,
+command prefix, interactive use and timeout.
+
+`list_resources` is not a class-wide bypass: the platform lists with the
+session's member access and passes every object through the same operation
+decision a single read uses. `resource_apply` uses server-side apply and answers
+the object's identity, not its manifest; `pod_exec` runs a non-interactive
+command in one Pod and never returns the Pod manifest.
+
+## Sandbox network policy
+
+Every sandbox namespace gets a `NetworkPolicy` that denies ingress and denies
+egress unless the sandbox's `AgentSandboxNetworkPolicy` names a destination.
+The default policy allows only cluster DNS; a configured policy can allow DNS,
+the resource group's namespace, or explicit CIDR blocks with ports and
+protocols. A session-scoped policy wins over a group-scoped one, and an object
+that names both a group and a session is rejected. An empty egress list denies
+all egress.
+
+The closed default remains in force when no policy object exists. Setting
+`allowAllEgress: true` explicitly opens a sandbox's egress; that option is for
+an operator who wants the open behaviour and is off by default.
 
 ## Authorizations and approval
 

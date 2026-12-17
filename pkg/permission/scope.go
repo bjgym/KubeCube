@@ -53,6 +53,12 @@ type Scope struct {
 
 	// Objects are explicit members, the most specific condition there is.
 	Objects []appv1.TargetObject
+
+	// ExcludeKinds subtracts complete types from the match.
+	ExcludeKinds []schema.GroupVersionKind
+
+	// ExcludeObjects subtracts explicit objects from the match.
+	ExcludeObjects []appv1.TargetObject
 }
 
 // Empty reports whether the scope constrains nothing. A decision must refuse an
@@ -63,13 +69,19 @@ func (s Scope) Empty() bool {
 		len(s.Kinds) == 0 &&
 		len(s.MatchLabels) == 0 &&
 		len(s.MatchAnnotations) == 0 &&
-		len(s.Objects) == 0
+		len(s.Objects) == 0 &&
+		len(s.ExcludeKinds) == 0 &&
+		len(s.ExcludeObjects) == 0
 }
 
 // ScopeOf reads one authorization's scope. A baseline is not one of these: it is
 // evaluated against the group's live members, so it has no stored scope at all.
 func ScopeOf(spec appv1.AgentPermissionSpec) (Scope, error) {
 	kinds, err := ParseKinds(spec.Target.Kinds)
+	if err != nil {
+		return Scope{}, err
+	}
+	excludedKinds, err := ParseKinds(spec.Target.ExcludeKinds)
 	if err != nil {
 		return Scope{}, err
 	}
@@ -80,6 +92,8 @@ func ScopeOf(spec appv1.AgentPermissionSpec) (Scope, error) {
 		MatchLabels:      spec.Target.MatchLabels,
 		MatchAnnotations: spec.Target.MatchAnnotations,
 		Objects:          spec.Target.Objects,
+		ExcludeKinds:     excludedKinds,
+		ExcludeObjects:   spec.Target.ExcludeObjects,
 	}, nil
 }
 
