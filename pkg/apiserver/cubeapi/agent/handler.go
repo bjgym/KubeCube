@@ -102,6 +102,19 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.DELETE("/agentsessions/:namespace/:name", h.revokeSession)
 	r.POST("/agentsessions/:namespace/:name/token", h.issueToken)
 
+	// The one-action AI access surface. A person or the composite onboarding
+	// service calls these with a preset rather than a session spec; the
+	// server resolves the preset, enforces the lifetime and is the only holder
+	// of the issued token. The routes are authorized by resourcegroups/ai, not
+	// by agentsessions.manage, so the role that may configure an AI work
+	// environment cannot create or edit arbitrary sessions.
+	r.GET("/resourcegroups/:namespace/:name/ai-presets", h.aiPresets)
+	r.POST("/resourcegroups/:namespace/:name/ai-sessions", h.createAISession)
+	r.GET("/resourcegroups/:namespace/:name/ai-sessions/:session", h.getAISession)
+	r.POST("/resourcegroups/:namespace/:name/ai-sessions/:session/token", h.issueAISessionToken)
+	r.POST("/resourcegroups/:namespace/:name/ai-sessions/:session/renew", h.renewAISession)
+	r.POST("/resourcegroups/:namespace/:name/ai-sessions/:session/revoke", h.revokeAISession)
+
 	// Authorizations. Reading runs a read-only session; the rest is the lifecycle
 	// a person drives from the console: a Manual authorization is written by hand,
 	// revoked in place, and previewed against the cluster before it is saved.

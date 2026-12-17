@@ -1,0 +1,362 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+// aiSessionObject is one session opened through the preset surface.
+func aiSessionObject(uid, preset string, phase appv1.SessionPhase, jti string, expiresIn time.Duration) *appv1.AgentSession {
+	expiresAt := metav1.NewTime(time.Now().Add(expiresIn))
+	return &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ai-sess-1",
+			Namespace:   testNamespace,
+			UID:         types.UID(uid),
+			Labels:      map[string]string{aiAccessLabel: "true"},
+			Annotations: map[string]string{aiPresetAnnotation: preset, aiTTLAnnotation: "3600"},
+		},
+		Spec: appv1.AgentSessionSpec{
+			Owner: appv1.SessionOwner{User: testUser, Client: "ai-workbench"},
+			GroupRef: appv1.GroupRef{
+				Name:      testGroupName,
+				UID:       testGroupUID,
+				Cluster:   testCluster,
+				Namespace: testNamespace,
+			},
+			Mode:  appv1.SessionModeReadOnly,
+			Tools: aiAnalyzeTools(),
+		},
+		Status: appv1.AgentSessionStatus{
+			Phase:     phase,
+			ExpiresAt: &expiresAt,
+			TokenJTI:  jti,
+		},
+	}
+}
+
+// aiAnswers decodes the shared view the AI endpoints answer with.
+type aiAnswers struct {
+	Session           appv1.AgentSession `json:"session"`
+	Preset            string             `json:"preset"`
+	Token             string             `json:"token"`
+	DefaultTTLSeconds int64              `json:"defaultTTLSeconds"`
+	MaxTTLSeconds     int64              `json:"maxTTLSeconds"`
+	Presets           []aiPresetOption   `json:"presets"`
+}
+
+func TestCreateAISessionResolvesPresetAndForcesOwner(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	var asked *authorizer.AttributesRecord
+	withAuthorize(t, func(ctx context.Context, cluster, user string, attrs authorizer.Attributes) error {
+		record := attrs.(*authorizer.AttributesRecord)
+		asked = record
+		return nil
+	})
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions", testUser,
+		[]byte(`{"name":"ai-1","preset":"analyze","ttlSeconds":3600}`))
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("POST AI session = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), `"token":`) {
+		t.Fatalf("the creation answer carries a token: %s", recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+
+	if answer.Preset != aiPresetAnalyze {
+		t.Errorf("preset = %q, want %q", answer.Preset, aiPresetAnalyze)
+	}
+	if answer.Session.Spec.Owner.User != testUser {
+		t.Errorf("owner = %q, want the caller %q", answer.Session.Spec.Owner.User, testUser)
+	}
+	if answer.Session.Spec.Mode != appv1.SessionModeReadOnly {
+		t.Errorf("mode = %q, want readonly", answer.Session.Spec.Mode)
+	}
+	if answer.Session.Annotations[aiPresetAnnotation] != aiPresetAnalyze {
+		t.Errorf("the stored preset annotation = %q", answer.Session.Annotations[aiPresetAnnotation])
+	}
+	tools := map[appv1.ToolName]bool{}
+	for _, tool := range answer.Session.Spec.Tools {
+		tools[tool] = true
+	}
+	if !tools[appv1.ToolListGroupResources] || !tools[appv1.ToolGetResource] {
+		t.Errorf("the analysis preset is missing its read tools: %v", answer.Session.Spec.Tools)
+	}
+	for _, forbidden := range []appv1.ToolName{appv1.ToolSandboxApply, appv1.ToolProposeChange, appv1.ToolValidateChange, appv1.ToolResourceApply} {
+		if tools[forbidden] {
+			t.Errorf("the analysis preset carries %q, which it must not", forbidden)
+		}
+	}
+
+	if asked == nil {
+		t.Fatal("no authorization question was asked")
+	}
+	if asked.Resource != aiAccessResource || asked.Subresource != aiAccessSubresource {
+		t.Errorf("asked about %s/%s, want %s/%s", asked.Resource, asked.Subresource, aiAccessResource, aiAccessSubresource)
+	}
+	if asked.Verb != "create" {
+		t.Errorf("asked for verb %q, want create", asked.Verb)
+	}
+	if answer.Session.Spec.Sandbox.TTL != nil {
+		t.Errorf("the analysis session has a sandbox ttl")
+	}
+}
+
+func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions", testUser,
+		[]byte(`{"name":"ai-sandbox","preset":"sandbox"}`))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("POST sandbox AI session = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.Session.Spec.Mode != appv1.SessionModeSandbox {
+		t.Errorf("mode = %q, want sandbox", answer.Session.Spec.Mode)
+	}
+	tools := map[appv1.ToolName]bool{}
+	for _, tool := range answer.Session.Spec.Tools {
+		tools[tool] = true
+	}
+	for _, expected := range []appv1.ToolName{appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest, appv1.ToolProposeChange, appv1.ToolValidateChange} {
+		if !tools[expected] {
+			t.Errorf("the sandbox preset lacks %q", expected)
+		}
+	}
+	for _, forbidden := range []appv1.ToolName{appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec} {
+		if tools[forbidden] {
+			t.Errorf("the sandbox preset carries direct operation %q", forbidden)
+		}
+	}
+}
+
+func TestCreateAISessionIsIdempotentByNameAndRefusesAlienSession(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	body := []byte(`{"name":"ai-1","preset":"analyze"}`)
+	path := "/api/v1/cube/resourcegroups/" + testNamespace + "/" + testGroupName + "/ai-sessions"
+
+	first := perform(router, http.MethodPost, path, testUser, body)
+	second := perform(router, http.MethodPost, path, testUser, body)
+	if first.Code != http.StatusAccepted || second.Code != http.StatusOK {
+		t.Fatalf("POST AI session twice = %d, %d; want 202 then 200", first.Code, second.Code)
+	}
+
+	// A session with the same name that the preset surface did not create is
+	// not adopted by an AI request.
+	startPlatform(t, []client.Object{groupObject(), sessionObject("uid-other", appv1.SessionPhaseReady, "jti")}, nil)
+	withAuthorize(t, allowAll)
+	clash := perform(newManualRouter(), http.MethodPost, path, testUser,
+		[]byte(`{"name":"sess-1","preset":"analyze"}`))
+	if clash.Code != http.StatusConflict {
+		t.Fatalf("POST AI session over a foreign session = %d, want 409: %s", clash.Code, clash.Body.String())
+	}
+}
+
+func TestCreateAISessionRefusesUnknownPresetAndOversizeTTL(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	path := "/api/v1/cube/resourcegroups/" + testNamespace + "/" + testGroupName + "/ai-sessions"
+
+	unknown := perform(router, http.MethodPost, path, testUser, []byte(`{"name":"ai-1","preset":"admin"}`))
+	if unknown.Code != http.StatusBadRequest {
+		t.Fatalf("POST unknown preset = %d, want 400", unknown.Code)
+	}
+	tooLong := perform(router, http.MethodPost, path, testUser, []byte(`{"name":"ai-1","preset":"analyze","ttlSeconds":36000}`))
+	if tooLong.Code != http.StatusBadRequest {
+		t.Fatalf("POST oversize ttl = %d, want 400: %s", tooLong.Code, tooLong.Body.String())
+	}
+}
+
+func TestAIPresetsReportsBoundsAndAvailability(t *testing.T) {
+	t.Setenv("MCP_DEFAULT_SESSION_TTL_SECONDS", "1800")
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodGet,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-presets", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET ai-presets = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.DefaultTTLSeconds != 1800 || answer.MaxTTLSeconds != 28800 {
+		t.Errorf("ttl bounds = %d/%d, want 1800/28800", answer.DefaultTTLSeconds, answer.MaxTTLSeconds)
+	}
+	if len(answer.Presets) != 2 || answer.Presets[0].Name != aiPresetAnalyze || answer.Presets[1].Name != aiPresetSandbox {
+		t.Fatalf("presets = %+v, want analyze and sandbox", answer.Presets)
+	}
+	for _, preset := range answer.Presets {
+		if !preset.Available {
+			t.Errorf("preset %s is unavailable in a cluster-grain workspace: %s", preset.Name, preset.Reason)
+		}
+	}
+}
+
+func TestIssueAISessionTokenAppliesTTLAndStoresOnlyJTI(t *testing.T) {
+	const secret = "unit-test-secret"
+	t.Setenv("MCP_TOKEN_SECRET", secret)
+
+	startPlatform(t, []client.Object{
+		groupObject(),
+		aiSessionObject("ai-uid-1", aiPresetAnalyze, appv1.SessionPhaseReady, "", 10*time.Minute),
+	}, nil)
+	var asked *authorizer.AttributesRecord
+	withAuthorize(t, func(ctx context.Context, cluster, user string, attrs authorizer.Attributes) error {
+		asked = attrs.(*authorizer.AttributesRecord)
+		return nil
+	})
+	router := newManualRouter()
+	before := time.Now()
+	recorder := perform(router, http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1/token", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("POST AI token = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.Token == "" {
+		t.Fatal("the token answer is empty")
+	}
+	if answer.Session.Status.TokenJTI == "" {
+		t.Fatal("the token id was not recorded on the session")
+	}
+	if answer.Session.Status.ExpiresAt == nil {
+		t.Fatal("the token answer carries no expiry")
+	}
+	if got := answer.Session.Status.ExpiresAt.Time.Sub(before); got < 59*time.Minute || got > 61*time.Minute {
+		t.Errorf("expiry is %s after the request, want about the annotated hour", got)
+	}
+	if asked == nil || asked.Subresource != aiAccessSubresource || asked.Verb != "update" {
+		t.Errorf("asked %+v, want update on resourcegroups/ai", asked)
+	}
+
+	established := tokenOf(t, secret, answer.Token)
+	if established.UID != "ai-uid-1" {
+		t.Errorf("token session uid = %q, want ai-uid-1", established.UID)
+	}
+	if established.ExpiresAt.Unix() != answer.Session.Status.ExpiresAt.Time.Unix() {
+		t.Errorf("token expires at %d, session at %d", established.ExpiresAt.Unix(), answer.Session.Status.ExpiresAt.Time.Unix())
+	}
+	if established.TokenJTI != answer.Session.Status.TokenJTI {
+		t.Errorf("token jti = %q, session recorded %q", established.TokenJTI, answer.Session.Status.TokenJTI)
+	}
+
+	// The object never carries the token string.
+	read := perform(router, http.MethodGet,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1", testUser, nil)
+	if read.Code != http.StatusOK {
+		t.Fatalf("GET AI session = %d, want 200: %s", read.Code, read.Body.String())
+	}
+	if strings.Contains(read.Body.String(), answer.Token) {
+		t.Fatal("the session object leaked the token string")
+	}
+}
+
+func TestAISessionEndpointsRefuseForeignSession(t *testing.T) {
+	t.Setenv("MCP_TOKEN_SECRET", "unit-test-secret")
+	startPlatform(t, []client.Object{groupObject(), sessionObject("uid-1", appv1.SessionPhaseReady, "old-jti")}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/sess-1/token", testUser, nil)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("POST AI token on a raw session = %d, want 404: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestRenewAISessionExtendsAndRotatesToken(t *testing.T) {
+	const secret = "unit-test-secret"
+	t.Setenv("MCP_TOKEN_SECRET", secret)
+	startPlatform(t, []client.Object{
+		groupObject(),
+		aiSessionObject("ai-uid-1", aiPresetAnalyze, appv1.SessionPhaseReady, "old-jti", 10*time.Minute),
+	}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	before := time.Now()
+	recorder := perform(router, http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1/renew", testUser,
+		[]byte(`{"ttlSeconds":7200}`))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("POST AI renew = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.Session.Status.TokenJTI == "" || answer.Session.Status.TokenJTI == "old-jti" {
+		t.Errorf("token id after renewal = %q, want a fresh one", answer.Session.Status.TokenJTI)
+	}
+	if answer.Session.Status.ExpiresAt == nil {
+		t.Fatal("renewal recorded no expiry")
+	}
+	if got := answer.Session.Status.ExpiresAt.Time.Sub(before); got < 119*time.Minute || got > 121*time.Minute {
+		t.Errorf("renewed expiry is %s away, want about two hours", got)
+	}
+	established := tokenOf(t, secret, answer.Token)
+	if established.ExpiresAt.Unix() != answer.Session.Status.ExpiresAt.Time.Unix() {
+		t.Errorf("renewed token expiry = %d, session = %d", established.ExpiresAt.Unix(), answer.Session.Status.ExpiresAt.Time.Unix())
+	}
+}
+
+func TestRevokeAISessionEndsToken(t *testing.T) {
+	t.Setenv("MCP_TOKEN_SECRET", "unit-test-secret")
+	startPlatform(t, []client.Object{
+		groupObject(),
+		aiSessionObject("ai-uid-1", aiPresetAnalyze, appv1.SessionPhaseReady, "old-jti", time.Hour),
+	}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	recorder := perform(router, http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1/revoke", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("POST AI revoke = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.Session.Status.Phase != appv1.SessionPhaseRevoked {
+		t.Errorf("phase = %q, want revoked", answer.Session.Status.Phase)
+	}
+	if answer.Session.Status.TokenJTI != "" {
+		t.Errorf("revoked session still records token id %q", answer.Session.Status.TokenJTI)
+	}
+	again := perform(router, http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1/token", testUser, nil)
+	if again.Code != http.StatusConflict {
+		t.Fatalf("POST token on a revoked session = %d, want 409", again.Code)
+	}
+}

@@ -1,6 +1,15 @@
 # v1.9.3
 
 ## Feature
+- add the preset-bounded AI access API for a resource group: `GET
+  /resourcegroups/:ns/:name/ai-presets` and `POST .../ai-sessions` (create,
+  get, token, renew, revoke) resolve `analyze` (readonly) and `sandbox` (all
+  tools except direct operations) server-side, enforce the group and platform
+  session bounds, sign the session token only when the session is Ready, rotate
+  the token on renewal, and are authorized by a new `resourcegroups.ai` item
+  (`resourcegroups/ai`) granted to the built-in administrator roles. The token
+  is returned only once to the internal onboarding caller and is never stored
+  on the session.
 - agent authorizations now name **operations** rather than only read tools, so
   one `AgentPermission` can express arbitrary namespaced GVK targets (including
   CRDs), class-wide selectors such as every Deployment in the authorized

@@ -201,6 +201,41 @@ A member-side admission webhook refuses an agent write outside the session's own
 sandbox. It is `failurePolicy: Ignore` with a three-second timeout, so an
 unreachable warden cannot stop a cluster.
 
+## AI working environments
+
+A resource group can open a preset-bounded session for an AI work environment
+without a person writing a session spec. The human API serves this under
+`/api/v1/cube/resourcegroups/:namespace/:name/ai-presets` and
+`/api/v1/cube/resourcegroups/:namespace/:name/ai-sessions` (create, get, token,
+renew and revoke on the session path), authorized by the
+`resourcegroups.ai` item on `resourcegroups/ai`. The item is granted to the
+built-in project, tenant and platform administrator roles; it does not grant
+`agentsessions.manage`.
+
+Two presets exist. `analyze` opens a readonly session whose tools are the
+session and group reads plus render and validation reads; `sandbox` opens a
+sandbox session whose tools are every catalogue tool except the direct-operation
+class (`resource_apply`, `resource_delete`, `pod_exec`). Neither preset is a
+production write path. A namespace-grain workspace has only `analyze` because it
+has no sandbox.
+
+The create answer carries the session and its group bounds, never a token. The
+token is signed only by the token endpoint once the session is `Ready`, and the
+renew endpoint extends the expiry, rotates the token id and signs a new token.
+Each token answer rotates the session's token id; the console does not call
+these endpoints itself and never displays a token — the onboarding service
+writes it into the environment Secret. The session carries a
+`kubecube.io/ai-preset` annotation and `kubecube.io/ai-access` label; the latter
+is an association marker and not the group membership label.
+
+The environment side is `kubecube-agentenv`'s `ai-environments` API. It keeps
+one persisted record per group UID, calls these endpoints with the operator's
+credential, and creates the environment with the platform service identity in a
+dedicated namespace; the session token is written only into the environment
+Secret and is injected as the `kubecube` MCP server beside the environment's own
+`agentenv` gateway. Environment objects never enter the group's membership,
+scope or baseline.
+
 ## What is deliberately absent
 
 - No production write. The sandbox write class never reaches a group; a change
