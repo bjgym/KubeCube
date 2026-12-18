@@ -118,6 +118,30 @@ func updateRequest(t *testing.T, oldQuota, currentQuota *corev1.ResourceQuota) a
 	}}
 }
 
+func createRequest(t *testing.T, quota *corev1.ResourceQuota) admission.Request {
+	t.Helper()
+
+	return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Operation: admissionv1.Create,
+		Name:      quota.Name,
+		Namespace: quota.Namespace,
+		Object:    rawExtension(t, quota),
+	}}
+}
+
+// A tenant is allowed to hold no CubeResourceQuota at all. A ResourceQuota
+// labelled with that tenant's absent parent is an orphan, not an over-limit
+// request: the sandbox quota should be admitted and enforced by its own hard
+// limits.
+func TestCreateOfAResourceQuotaWhoseParentDoesNotExistIsAllowed(t *testing.T) {
+	validator := newTestValidator(t)
+
+	resp := validator.Handle(context.Background(), createRequest(t, testQuota()))
+	if !resp.Allowed {
+		t.Fatalf("a ResourceQuota whose parent quota does not exist was denied: %v", resp.Result)
+	}
+}
+
 // Removing the finalizer of a ResourceQuota whose deletion has begun must be
 // admitted even though the same spec would fail the parent quota comparison.
 // The namespace cannot finish terminating while this finalizer exists, so a

@@ -37,8 +37,10 @@ import (
 // maxSessionTTL is the hard ceiling on a session's life, whatever a group asks
 // for. The group's own cap is the usual bound; this one exists so that a group
 // written with an enormous cap cannot produce a session that outlives the
-// deployment that issued it.
-const maxSessionTTL = 8 * time.Hour
+// deployment that issued it. AI working environments can additionally ask for
+// no practical limit through the AI access surface; that path records its own
+// far-future expiry instead of widening this ceiling.
+const maxSessionTTL = 24 * time.Hour
 
 // createSession opens a session for one group.
 //

@@ -19,6 +19,7 @@ package agent
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,7 @@ type aiAnswers struct {
 	Token             string             `json:"token"`
 	DefaultTTLSeconds int64              `json:"defaultTTLSeconds"`
 	MaxTTLSeconds     int64              `json:"maxTTLSeconds"`
+	UnlimitedAllowed  bool               `json:"unlimitedAllowed"`
 	Presets           []aiPresetOption   `json:"presets"`
 }
 
@@ -218,6 +220,9 @@ func TestAIPresetsReportsBoundsAndAvailability(t *testing.T) {
 	if answer.DefaultTTLSeconds != 1800 || answer.MaxTTLSeconds != 28800 {
 		t.Errorf("ttl bounds = %d/%d, want 1800/28800", answer.DefaultTTLSeconds, answer.MaxTTLSeconds)
 	}
+	if answer.UnlimitedAllowed {
+		t.Error("a group that sets maxSessionTTL reports unlimited as allowed")
+	}
 	if len(answer.Presets) != 2 || answer.Presets[0].Name != aiPresetAnalyze || answer.Presets[1].Name != aiPresetSandbox {
 		t.Fatalf("presets = %+v, want analyze and sandbox", answer.Presets)
 	}
@@ -330,6 +335,66 @@ func TestRenewAISessionExtendsAndRotatesToken(t *testing.T) {
 	established := tokenOf(t, secret, answer.Token)
 	if established.ExpiresAt.Unix() != answer.Session.Status.ExpiresAt.Time.Unix() {
 		t.Errorf("renewed token expiry = %d, session = %d", established.ExpiresAt.Unix(), answer.Session.Status.ExpiresAt.Time.Unix())
+	}
+}
+
+func TestIssueAISessionTokenHonoursUnlimitedTTL(t *testing.T) {
+	const secret = "unit-test-secret"
+	t.Setenv("MCP_TOKEN_SECRET", secret)
+
+	session := aiSessionObject("ai-uid-1", aiPresetAnalyze, appv1.SessionPhaseReady, "", 10*time.Minute)
+	session.Annotations[aiTTLAnnotation] = strconv.FormatInt(aiUnlimitedTTLSeconds, 10)
+	unlimitedGroup := groupObject()
+	unlimitedGroup.Spec.Agent.MaxSessionTTL = nil
+	startPlatform(t, []client.Object{unlimitedGroup, session}, nil)
+	withAuthorize(t, allowAll)
+
+	before := time.Now()
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1/token", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("POST unlimited AI token = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.Session.Status.ExpiresAt == nil {
+		t.Fatal("the unlimited token answer carries no expiry")
+	}
+	if got := answer.Session.Status.ExpiresAt.Time.Sub(before); got < 50*365*24*time.Hour {
+		t.Errorf("unlimited expiry is %s away, want the far-future sentinel", got)
+	}
+}
+
+func TestAIPresetsAllowsUnlimitedWithoutAGroupCap(t *testing.T) {
+	group := groupObject()
+	group.Spec.Agent.MaxSessionTTL = nil
+	startPlatform(t, []client.Object{group}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodGet,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-presets", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET ai-presets = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.MaxTTLSeconds != 86400 {
+		t.Errorf("max ttl = %d, want the 24-hour platform ceiling", answer.MaxTTLSeconds)
+	}
+	if !answer.UnlimitedAllowed {
+		t.Error("a group without maxSessionTTL does not report unlimited as allowed")
+	}
+}
+
+func TestCreateAISessionRefusesUnlimitedWhenTheGroupSetsACap(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+
+	recorder := perform(newManualRouter(), http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions", testUser,
+		[]byte(`{"name":"ai-unlimited","preset":"analyze","ttlSeconds":-1}`))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("POST unlimited AI session under a group cap = %d, want 400: %s", recorder.Code, recorder.Body.String())
 	}
 }
 

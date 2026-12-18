@@ -73,6 +73,12 @@ const (
 	// condition rather than invented as a phase.
 	sandboxRBACTimeout = 5 * time.Minute
 
+	// sandboxObjectsNotCreatedReason is the SandboxProvisioning condition
+	// reason used when creating the sandbox's LimitRange, ResourceQuota or
+	// NetworkPolicy failed. The message is the admission or API error verbatim,
+	// so an operator does not have to infer it from cube logs.
+	sandboxObjectsNotCreatedReason = "SandboxObjectsNotCreated"
+
 	// sandboxSweepInterval is how often a Ready sandbox is looked at even when
 	// nothing about the session changed: it is when a lock object left behind by
 	// a crashed process is cleared and when a smoke test's Job is read.
@@ -396,8 +402,14 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	status.SandboxNamespaceUID = string(sandbox.UID)
 
 	if err := r.ensureSandboxObjects(ctx, cluster, namespaceName, tenant, project, group, session); err != nil {
+		if recordErr := r.recordSandboxObjectsFailure(ctx, session, err); recordErr != nil {
+			return ctrl.Result{}, fmt.Errorf("%v (recording the failure on the session: %w)", err, recordErr)
+		}
 		return ctrl.Result{}, err
 	}
+	// The objects exist now. Any failure recorded for a previous pass is stale
+	// and must not keep pointing at an admission error the next pass may not hit.
+	meta.RemoveStatusCondition(&status.Conditions, SandboxProvisioningCondition)
 
 	allowed, reason, err := r.Sandbox.CanCreateConfigMaps(ctx, cluster, namespaceName, session.Spec.Owner.User)
 	if err != nil {
@@ -499,6 +511,22 @@ func (r *Reconciler) holdSandbox(ctx context.Context, session *appv1.AgentSessio
 		ObservedGeneration: session.Generation,
 	})
 	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+}
+
+// recordSandboxObjectsFailure puts the admission or client error on the
+// session where the API and the console can show it. A repeat of the same
+// failure is not rewritten: the reconcile itself is already being retried, and
+// a status update per retry would feed another reconcile.
+func (r *Reconciler) recordSandboxObjectsFailure(ctx context.Context, session *appv1.AgentSession, cause error) error {
+	message := cause.Error()
+	existing := meta.FindStatusCondition(session.Status.Conditions, SandboxProvisioningCondition)
+	if existing != nil && existing.Status == metav1.ConditionTrue &&
+		existing.Reason == sandboxObjectsNotCreatedReason && existing.Message == message &&
+		session.Status.Phase == appv1.SessionPhasePending {
+		return nil
+	}
+
+	return r.holdSandbox(ctx, session, SandboxProvisioningCondition, sandboxObjectsNotCreatedReason, message)
 }
 
 // ensureSandboxObjects creates the LimitRange, the ResourceQuota and the default

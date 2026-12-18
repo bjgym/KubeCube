@@ -51,7 +51,7 @@ const (
 // the authorization rules read them — session control, group reads, sandbox
 // writes, submission — because a session's allowlist is a subset of this one
 // list whatever class each name belongs to.
-// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;agent_environment
 type ToolName string
 
 const (
@@ -96,6 +96,13 @@ const (
 	// Submission: hands something to a person, and writes nothing itself.
 
 	ToolProposeChange ToolName = "propose_change"
+
+	// Agent environment: operates only inside the group's isolated agent
+	// runtime. It is a capability of the session, not an authorization over a
+	// group member: the environment is never a member, and the call can never
+	// write a production workload.
+
+	ToolAgentEnvironment ToolName = "agent_environment"
 )
 
 // ToolNames is the catalogue in the order the enum lists it. Code that counts
@@ -109,7 +116,7 @@ func ToolNames() []ToolName {
 		ToolValidateChange, ToolListChartVersions,
 		ToolResourceApply, ToolResourceDelete, ToolPodExec,
 		ToolSandboxApply, ToolSandboxRollback, ToolRunSmokeTest, ToolDestroySandbox,
-		ToolProposeChange,
+		ToolProposeChange, ToolAgentEnvironment,
 	}
 }
 

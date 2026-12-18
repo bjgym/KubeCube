@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -80,6 +81,12 @@ func (o *QuotaOperator) Parent() (*quotav1.CubeResourceQuota, error) {
 	parentQuota := &quotav1.CubeResourceQuota{}
 
 	err := o.PivotClient.Get(o.Context, key, parentQuota)
+	// A tenant is allowed to have no quota. A ResourceQuota labelled with one
+	// that does not exist is therefore an orphan, not an invalid request: its
+	// own hard limits still apply, but there is no parent to compare them with.
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

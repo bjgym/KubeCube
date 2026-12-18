@@ -116,13 +116,14 @@ func (r *QuotaReconciler) removeFinalizer(ctx context.Context, currentQuota *v1.
 
 	// The CubeResourceQuota this ResourceQuota reports to can already be gone by
 	// the time the ResourceQuota is torn down: deleting a space deletes both,
-	// and their order is not guaranteed. Parent() then returns NotFound and the
-	// flush fails. That must not abort the reconcile. This finalizer guards the
-	// ResourceQuota's own deletion and this reconcile is the only thing that can
-	// remove it, so returning here would leave the finalizer in place forever
-	// and the namespace holding the quota stuck in Terminating. The flush stays
-	// best effort; the parent's status is rebuilt from its remaining sub quotas
-	// on the next reconcile.
+	// and their order is not guaranteed. A missing parent is an orphan, so that
+	// case is a no-op; other lookup or status-update failures can still happen.
+	// Neither may abort the reconcile. This finalizer guards the ResourceQuota's
+	// own deletion and this reconcile is the only thing that can remove it, so
+	// returning here would leave the finalizer in place forever and the
+	// namespace holding the quota stuck in Terminating. The flush stays best
+	// effort; the parent's status is rebuilt from its remaining sub quotas on
+	// the next reconcile.
 	if err := quotaOperator.UpdateParentStatus(true); err != nil {
 		clog.Warn("update parent status of deleting ResourceQuota (%v/%v) failed, removing the finalizer anyway: %v",
 			currentQuota.Name, currentQuota.Namespace, err)

@@ -55,6 +55,16 @@ func Group() string { return Prefix + "/group" }
 // and what it costs.
 func GroupDescription() string { return Group() + "/description" }
 
+// SessionInfo is the authenticated session's own record. It is the
+// introspection gate the optional agent environment calls to check that a
+// session is still current and may use its environment.
+func SessionInfo() string { return Prefix + "/session" }
+
+// AgentEnvironment is the group's isolated agent runtime. The session is the
+// whole gate: the platform builds the target from the session rather than from
+// a caller-supplied frame or environment id.
+func AgentEnvironment() string { return Prefix + "/environment" }
+
 // RenderMember is where a live member is turned into an applicable manifest.
 func RenderMember() string { return Group() + "/render" }
 

@@ -19,6 +19,7 @@ package agentsession
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
@@ -52,6 +55,8 @@ type fakeSandboxCluster struct {
 	allowConfigMaps bool
 	// denyReason is what the review explains when it refuses.
 	denyReason string
+	// quotaErr fails CreateResourceQuota, standing in for an admission webhook.
+	quotaErr error
 
 	nextUID int
 }
@@ -105,6 +110,9 @@ func (f *fakeSandboxCluster) CreateLimitRange(_ context.Context, _ string, limit
 }
 
 func (f *fakeSandboxCluster) CreateResourceQuota(_ context.Context, _ string, quota *corev1.ResourceQuota) error {
+	if f.quotaErr != nil {
+		return f.quotaErr
+	}
 	if _, ok := f.quotas[quota.Namespace]; ok {
 		return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "resourcequotas"}, quota.Name)
 	}
@@ -237,6 +245,9 @@ func TestSandboxIsBuiltThenWaitsForOwnerRBAC(t *testing.T) {
 	if condition := conditionOf(pending, SandboxRBACPendingCondition); condition == nil || condition.Status != metav1.ConditionTrue {
 		t.Errorf("the RBAC-pending condition = %+v, want it true", condition)
 	}
+	if condition := conditionOf(pending, SandboxProvisioningCondition); condition != nil {
+		t.Errorf("the provisioning condition stayed after the sandbox's objects existed: %+v", condition)
+	}
 	if pending.Status.SandboxNamespaceUID == "" {
 		t.Error("the sandbox's UID is not recorded before the session is Ready")
 	}
@@ -260,6 +271,41 @@ func TestSandboxIsBuiltThenWaitsForOwnerRBAC(t *testing.T) {
 	}
 	if conditionOf(ready, SandboxRBACPendingCondition) != nil {
 		t.Error("the RBAC-pending condition stayed on a Ready session")
+	}
+}
+
+// A rejected sandbox object (for example the ResourceQuota webhook refusing
+// the quota) must be visible on the session itself; leaving the last
+// NamespaceCreated message would make the failure look like a slow start.
+func TestSandboxObjectFailureIsRecordedOnItsCondition(t *testing.T) {
+	group := newGroup()
+	session := newSession(appv1.SessionModeSandbox)
+	sandbox := newFakeSandboxCluster()
+	quotaErr := fmt.Errorf("admission webhook denied: parent quota not found")
+	sandbox.quotaErr = quotaErr
+	r, fakeClient := newSandboxReconciler(t, sandbox, group, session)
+
+	// First pass: the namespace, then a look again once it exists.
+	mustReconcile(t, r, testSessionName)
+
+	// Second pass: the namespace exists, so the quota is attempted and refused.
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: testSessionName},
+	})
+	if err == nil {
+		t.Fatal("the reconcile that could not create the ResourceQuota returned no error")
+	}
+
+	got := readSession(t, fakeClient)
+	condition := conditionOf(got, SandboxProvisioningCondition)
+	if condition == nil {
+		t.Fatalf("the failed ResourceQuota is not recorded on the session: %v", got.Status.Conditions)
+	}
+	if condition.Status != metav1.ConditionTrue || condition.Reason != sandboxObjectsNotCreatedReason {
+		t.Errorf("the failure condition = %+v, want reason %q", condition, sandboxObjectsNotCreatedReason)
+	}
+	if !strings.Contains(condition.Message, quotaErr.Error()) {
+		t.Errorf("the failure condition message = %q, want the admission error %q", condition.Message, quotaErr)
 	}
 }
 

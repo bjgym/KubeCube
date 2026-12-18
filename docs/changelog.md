@@ -1,6 +1,11 @@
 # v1.9.3
 
 ## Feature
+- extend the AI session lifetime surface: the platform ceiling is now 24 hours,
+  and the preset AI access API accepts `ttlSeconds: -1` for an effectively
+  unlimited lifetime when the group sets no `maxSessionTTL`. The session still
+  records a far-future expiry and signs an expiring, revocable token, so only
+  an explicit stop or revoke ends it
 - add the preset-bounded AI access API for a resource group: `GET
   /resourcegroups/:ns/:name/ai-presets` and `POST .../ai-sessions` (create,
   get, token, renew, revoke) resolve `analyze` (readonly) and `sandbox` (all
@@ -86,6 +91,16 @@
   cluster-wide verbs deliberately do not count as authority over a tenant.
 
 ## BugFix
+- a ResourceQuota whose `kubecube.io/quota` parent does not exist is now admitted
+  as an orphan instead of being refused by the ResourceQuota webhook. A tenant
+  may hold no `CubeResourceQuota`; the child's own hard limits still apply, and
+  an existing parent still enforces its ceiling. This unblocks sandbox creation
+  for such tenants
+- an AgentSession whose sandbox objects cannot be created now records the
+  admission or API error on its `SandboxProvisioning` condition instead of
+  leaving the last `NamespaceCreated` message in place. The condition is cleared
+  once the objects exist, so the next ordinary wait (owner RBAC) is the one it
+  shows
 - a change request or permission request rejection now keeps the reviewer's
   optional reason in the existing status message, with the legacy
   `rejected by <user>` shape when no reason is sent; invalid JSON and reasons

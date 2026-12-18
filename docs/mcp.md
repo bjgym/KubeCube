@@ -228,6 +228,13 @@ writes it into the environment Secret. The session carries a
 `kubecube.io/ai-preset` annotation and `kubecube.io/ai-access` label; the latter
 is an association marker and not the group membership label.
 
+`ttlSeconds` is bounded by the group's `maxSessionTTL` and the platform's
+24-hour ceiling. Passing `-1` asks for no practical limit: the session and its
+token still carry an expiry so the verifier and the lifecycle controller can
+reason about them, but it is recorded a century away and only an explicit stop,
+revoke or group deletion ends it. A group that sets `maxSessionTTL` keeps its
+cap, so `-1` is refused for it.
+
 The environment side is `kubecube-agentenv`'s `ai-environments` API. It keeps
 one persisted record per group UID, calls these endpoints with the operator's
 credential, and creates the environment with the platform service identity in a

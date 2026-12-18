@@ -57,8 +57,22 @@ const (
 
 	// aiTTLAnnotation records the lifetime the onboarding flow asked for. It is
 	// applied when the token is issued, because only a Ready session has an
-	// expiry the token can state. The value is a whole number of seconds.
+	// expiry the token can state. The value is a whole number of seconds, or
+	// aiUnlimitedTTLSeconds for an environment the person chose to keep without
+	// a visible time limit.
 	aiTTLAnnotation = "kubecube.io/ai-ttl-seconds"
+
+	// aiUnlimitedTTLSeconds is the request value for an AI session that should
+	// not expire in any practical lifetime. The platform still records an
+	// expiry, because a token without one is one this surface refuses; the
+	// recorded expiry is simply far enough away that only an explicit stop or
+	// revoke ends the session.
+	aiUnlimitedTTLSeconds int64 = -1
+
+	// aiUnlimitedTTL is the expiry recorded for aiUnlimitedTTLSeconds. It keeps
+	// the platform's mandatory-expiry invariant while giving the console's
+	// "不限制" choice a real, signed token.
+	aiUnlimitedTTL = 100 * 365 * 24 * time.Hour
 
 	// aiAccessLabel marks the session for selectors. It is an association
 	// marker only: it is not the group membership label and never enters the
@@ -83,14 +97,16 @@ const (
 )
 
 // aiSessionRequest is the body of an AI session creation. TTLSeconds is
-// optional; when absent the platform default applies.
+// optional; when absent the platform default applies and
+// aiUnlimitedTTLSeconds asks for no practical limit.
 type aiSessionRequest struct {
 	Name       string `json:"name"`
 	Preset     string `json:"preset"`
 	TTLSeconds int64  `json:"ttlSeconds,omitempty"`
 }
 
-// aiRenewRequest extends a session. TTLSeconds is the new lifetime from now.
+// aiRenewRequest extends a session. TTLSeconds is the new lifetime from now;
+// aiUnlimitedTTLSeconds asks for no practical limit.
 type aiRenewRequest struct {
 	TTLSeconds int64 `json:"ttlSeconds,omitempty"`
 }
@@ -108,6 +124,7 @@ type aiPresetView struct {
 	Presets           []aiPresetOption `json:"presets"`
 	DefaultTTLSeconds int64            `json:"defaultTTLSeconds"`
 	MaxTTLSeconds     int64            `json:"maxTTLSeconds"`
+	UnlimitedAllowed  bool             `json:"unlimitedAllowed"`
 }
 
 // aiSessionView is the answer of the AI access endpoints. The token is only
@@ -201,8 +218,22 @@ func aiTTLBounds(group *appv1.ResourceGroup) (time.Duration, time.Duration) {
 	return def, max
 }
 
+// aiUnlimitedAllowed reports whether the group lets a session opt out of a
+// visible time limit. A group that sets maxSessionTTL is an administrator
+// policy, so it keeps its cap; a group without one takes the platform ceiling
+// for bounded choices and may ask for the effectively unlimited lifetime.
+func aiUnlimitedAllowed(group *appv1.ResourceGroup) bool {
+	return group == nil || group.Spec.Agent.MaxSessionTTL == nil || group.Spec.Agent.MaxSessionTTL.Duration <= 0
+}
+
 // aiTTLOf validates a requested lifetime against the group's bound.
 func aiTTLOf(seconds int64, group *appv1.ResourceGroup) (time.Duration, error) {
+	if seconds == aiUnlimitedTTLSeconds {
+		if !aiUnlimitedAllowed(group) {
+			return 0, errString("the group sets a maximum session TTL, so an AI session cannot be unlimited")
+		}
+		return aiUnlimitedTTL, nil
+	}
 	if seconds <= 0 {
 		return 0, errString("the AI session asks for a lifetime that is not positive")
 	}
@@ -389,7 +420,7 @@ func (h *Handler) createAISession(c *gin.Context) {
 			Tools: tools,
 		},
 	}
-	if request.TTLSeconds > 0 {
+	if request.TTLSeconds > 0 || request.TTLSeconds == aiUnlimitedTTLSeconds {
 		session.Annotations[aiTTLAnnotation] = strconv.FormatInt(request.TTLSeconds, 10)
 	}
 	if grain {
@@ -437,6 +468,7 @@ func (h *Handler) aiPresets(c *gin.Context) {
 		Presets:           presets,
 		DefaultTTLSeconds: int64(def / time.Second),
 		MaxTTLSeconds:     int64(max / time.Second),
+		UnlimitedAllowed:  aiUnlimitedAllowed(group),
 	})
 }
 
@@ -498,7 +530,7 @@ func (h *Handler) issueAISessionToken(c *gin.Context) {
 		ttlSeconds, _ = strconv.ParseInt(session.Annotations[aiTTLAnnotation], 10, 64)
 	}
 	var ttl time.Duration
-	if ttlSeconds > 0 {
+	if ttlSeconds > 0 || ttlSeconds == aiUnlimitedTTLSeconds {
 		var err error
 		ttl, err = aiTTLOf(ttlSeconds, group)
 		if err != nil {
