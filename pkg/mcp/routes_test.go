@@ -113,6 +113,11 @@ func TestRoutesBuildPaths(t *testing.T) {
 			path:      agentapi.Prefix + "/resources?apiVersion=apps%2Fv1&kind=Deployment&namespace=kubecube-project-demo-space1",
 		},
 		{
+			tool:   appv1.ToolAgentEnvironment,
+			method: http.MethodGet,
+			path:   agentapi.Prefix + "/environment",
+		},
+		{
 			tool:      appv1.ToolGetEvents,
 			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"Pod","name":"web-6d4f-x2k"}`,
 			method:    http.MethodGet,

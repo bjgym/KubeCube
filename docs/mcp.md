@@ -161,6 +161,30 @@ the server log. `GET /permissionrequests/:namespace/:name` answers the same shap
 and the preview sub-resource follows the same rule: reading a request includes
 previewing it, because the size of what it asks for is how it gets routed.
 
+## Agent environment
+
+A session may use its resource group's isolated agent environment as a
+capability beside its group scope. The tool is `agent_environment`
+(`ClassSession`, readonly tier): a session needs it in its allowlist, and the
+built-in default tool sets, both AI presets and namespace-grain sessions carry
+it. `GET /api/v1/cube/agent/environment` answers where the environment MCP
+endpoint is and that the caller connects with the same session token; it never
+returns a token or credential of its own. The default endpoint is
+`/api/v1/agentenv/mcp/group`, or `AGENTENV_GROUP_MCP_URL` when a deployment
+serves the console at another public origin.
+
+The environment is never a group member: it does not appear in group membership,
+scope, baseline or audit as a governed object, and its tools run only inside the
+isolated runtime, not against production. The environment MCP endpoint
+(`kubecube-agentenv`'s `/mcp/group`) verifies the bearer session token against
+`GET /api/v1/cube/agent/session`, requires the session to be current and Ready
+and to carry the `agent_environment` tool, and maps the session's group UID to
+the group's one environment record. A revoked, expired or unready session stops
+working on the next call; a session of another group cannot reach this
+environment; no platform service credential is given to the caller.
+`GET /api/v1/cube/agent/session` answers the authenticated session's scope for
+this check and never echoes the token or its id.
+
 ## Asynchronous results
 
 An agent action can outlive one HTTP call, so the answer is a receipt:

@@ -1,6 +1,13 @@
 # v1.9.3
 
 ## Feature
+- add the `agent_environment` session capability so an AI using a resource
+  group's MCP session can use that group's isolated agent environment: both AI
+  presets, the built-in readonly/sandbox defaults and namespace-grain sessions
+  carry the tool; `GET /agent/environment` answers the environment MCP
+  endpoint, and `GET /agent/session` exposes the authenticated session's scope
+  (never its token or token id) for the optional environment component's gate.
+  The environment remains outside group membership and scope.
 - extend the AI session lifetime surface: the platform ceiling is now 24 hours,
   and the preset AI access API accepts `ttlSeconds: -1` for an effectively
   unlimited lifetime when the group sets no `maxSessionTTL`. The session still

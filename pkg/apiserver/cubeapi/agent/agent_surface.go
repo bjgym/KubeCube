@@ -38,6 +38,7 @@ import (
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/response"
 )
@@ -60,6 +61,8 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	group.GET(relative(agentapi.Group()), listGroupResources)
 	group.GET(relative(agentapi.GroupDescription()), describeGroup)
 	group.GET(relative(agentapi.Permissions()), listPermissions)
+	group.GET(relative(agentapi.SessionInfo()), describeSession)
+	group.GET(relative(agentapi.AgentEnvironment()), agentEnvironment)
 
 	group.GET("/resources/:namespace/:kind/:name", getResource)
 	group.GET("/resources/:namespace/:kind/:name/events", getEvents)
@@ -174,6 +177,61 @@ func listGroupResources(c *gin.Context) {
 		"declared":  memberViews(inventory.Declared, "declared"),
 		"derived":   memberViews(inventory.Derived, "derived"),
 		"conflicts": inventory.Conflicts,
+	})
+}
+
+// describeSession answers the authenticated session's scope for an optional
+// component that holds only a session token and has no read access to the
+// pivot's AgentSession objects. The agent auth middleware already verified the
+// token, the current token id, the phase and the expiry; what this adds is the
+// vocabulary that verification was done in. No token or credential is echoed.
+func describeSession(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	succeed(c, gin.H{
+		"session": gin.H{
+			"uid":            string(session.UID),
+			"namespace":      session.Namespace,
+			"name":           session.Name,
+			"groupUID":       session.Spec.GroupRef.UID,
+			"groupCluster":   session.Spec.GroupRef.Cluster,
+			"groupNamespace": session.Spec.GroupRef.Namespace,
+			"groupName":      session.Spec.GroupRef.Name,
+			"owner":          session.Spec.Owner.User,
+			"mode":           session.Spec.Mode,
+			"tools":          session.Spec.Tools,
+			"phase":          session.Status.Phase,
+			"expiresAt":      session.Status.ExpiresAt,
+		},
+	})
+}
+
+// agentEnvironment tells an agent how to reach its resource group's isolated
+// agent environment. Permission rides on the session: a session without the
+// agent_environment tool is refused here, and the environment endpoint verifies
+// the same tool again with this session's token. The environment is never a
+// group member and its tools run only inside the isolated runtime.
+func agentEnvironment(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if !sessionHasTool(session, appv1.ToolAgentEnvironment) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolAgentEnvironment)
+		return
+	}
+	endpoint := env.AgentEnvironmentMCPURL()
+	if endpoint == "" {
+		endpoint = "/api/v1/agentenv/mcp/group"
+	}
+	succeed(c, gin.H{
+		"tool":           string(appv1.ToolAgentEnvironment),
+		"groupUID":       session.Spec.GroupRef.UID,
+		"mcpEndpoint":    endpoint,
+		"authentication": "the resource group session's bearer token",
+		"scope":          "only this group's isolated agent environment; never production resources",
 	})
 }
 

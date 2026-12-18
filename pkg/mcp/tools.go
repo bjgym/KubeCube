@@ -345,6 +345,13 @@ func Catalogue() []Tool {
 					"The caller's key for this submission, so a retry is answered with the same request."),
 			}, []string{"summary", "changeSet", "idempotencyKey"}),
 		},
+		{
+			Name:        "agent_environment",
+			Class:       ClassSession,
+			Tier:        TierRead,
+			Description: "Describe the isolated AI agent environment attached to this resource group and how to connect to its MCP endpoint with this session's token. The environment is never a group member and its tools run only inside the isolated runtime; using it also needs this tool in the session's allowlist.",
+			InputSchema: schema(nil, nil),
+		},
 	}
 }
 

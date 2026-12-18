@@ -161,6 +161,10 @@ func RoutesFor() map[string]Route {
 			Method: http.MethodPost,
 			Path:   constantPath(agentapi.ChangeRequests),
 		},
+		string(appv1.ToolAgentEnvironment): {
+			Method: http.MethodGet,
+			Path:   constantPath(agentapi.AgentEnvironment),
+		},
 	}
 }
 

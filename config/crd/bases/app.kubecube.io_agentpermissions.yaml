@@ -321,6 +321,7 @@ spec:
                   - run_smoke_test
                   - destroy_sandbox
                   - propose_change
+                  - agent_environment
                   type: string
                 type: array
               ttl:

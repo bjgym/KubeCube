@@ -97,6 +97,7 @@ var grainTools = []appv1.ToolName{
 	appv1.ToolGetLogs,
 	appv1.ToolRenderMember,
 	appv1.ToolListChartVersions,
+	appv1.ToolAgentEnvironment,
 }
 
 // GrainSessionTools returns a fresh copy of the tool set a readonly

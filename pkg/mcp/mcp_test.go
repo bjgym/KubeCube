@@ -64,8 +64,8 @@ func decode(t *testing.T, reply []byte) map[string]interface{} {
 	return out
 }
 
-// TestCatalogueIsWellFormed checks the table §4.4 fixes: nineteen tools, each
-// with a description, a class, a tier and a closed input schema. A tool whose
+// TestCatalogueIsWellFormed checks the table fixes every tool, each with a
+// description, a class, a tier and a closed input schema. A tool whose
 // class and tier disagree with the design would be gated by the wrong rule, so
 // both are asserted rather than only the count.
 func TestCatalogueIsWellFormed(t *testing.T) {
@@ -97,6 +97,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"run_smoke_test", ClassSandbox, TierSandboxWrite},
 		{"destroy_sandbox", ClassSandbox, TierSandboxWrite},
 		{"propose_change", ClassSubmit, TierSubmit},
+		{"agent_environment", ClassSession, TierRead},
 	}
 
 	tools := Catalogue()
@@ -138,7 +139,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 }
 
 // The class counts are the design's own arithmetic:
-// S 8 + R 7 + O 3 + W 4 + T 1 = 23. They are asserted separately because a
+// S 9 + R 7 + O 3 + W 4 + T 1 = 24. They are asserted separately because a
 // wrong class can still leave the total right, and a class misfiled under the
 // wrong rule is exactly the bug the table exists to prevent.
 func TestCatalogueClassCounts(t *testing.T) {
@@ -147,7 +148,7 @@ func TestCatalogueClassCounts(t *testing.T) {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 8, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 1}
+	want := map[Class]int{ClassSession: 9, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 1}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -158,8 +159,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 23 {
-		t.Errorf("the catalogue has %d tools, want 23", total)
+	if total != 24 {
+		t.Errorf("the catalogue has %d tools, want 24", total)
 	}
 }
 
@@ -198,6 +199,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},
 		{tool: "destroy_sandbox"},
 		{tool: "propose_change", required: []string{"summary", "changeSet", "idempotencyKey"}},
+		{tool: "agent_environment"},
 	}
 
 	if len(tests) != len(Catalogue()) {

@@ -43,6 +43,8 @@ func ToolOf(method, path string) appv1.ToolName {
 		return appv1.ToolListGroupResources
 	case rest == "/group/description":
 		return appv1.ToolDescribeGroup
+	case rest == "/environment":
+		return appv1.ToolAgentEnvironment
 	case rest == "/permissions":
 		return appv1.ToolListPermissions
 	case strings.HasSuffix(rest, "/await"):
