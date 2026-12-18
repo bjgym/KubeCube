@@ -185,6 +185,11 @@ environment; no platform service credential is given to the caller.
 `GET /api/v1/cube/agent/session` answers the authenticated session's scope for
 this check and never echoes the token or its id.
 
+A session recorded before `agent_environment` was added to its allowlist does
+not carry the tool. Open a new session, or patch the tool into `spec.tools` and
+rotate the token: the MCP process authorizes from the tool list copied into the
+token at issuance, so patching the object alone leaves the old token refused.
+
 ## Asynchronous results
 
 An agent action can outlive one HTTP call, so the answer is a receipt:
