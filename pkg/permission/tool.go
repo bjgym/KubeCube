@@ -59,7 +59,9 @@ const (
 
 	// ClassSubmit tools hand work to a person. They write nothing themselves,
 	// so the authority they need is the session's allowlist and, for the change
-	// they name, the resource rule applied to every target.
+	// they name, the resource rule applied to every target. The modification
+	// request tools in this class additionally need a sandbox session; see
+	// SandboxOnlyRequestTools.
 	ClassSubmit Class = "submit"
 
 	// ClassOperation tools perform a direct resource operation (apply, delete,
@@ -106,7 +108,11 @@ var classOf = map[appv1.ToolName]Class{
 	appv1.ToolDestroySandbox:  ClassSandboxWrite,
 
 	// Submission.
-	appv1.ToolProposeChange: ClassSubmit,
+	appv1.ToolProposeChange:            ClassSubmit,
+	appv1.ToolRequestScaleWorkload:     ClassSubmit,
+	appv1.ToolRequestSetContainerImage: ClassSubmit,
+	appv1.ToolRequestRestartWorkload:   ClassSubmit,
+	appv1.ToolRequestDeleteWorkload:    ClassSubmit,
 
 	// The group's isolated agent environment. A session capability: the
 	// environment is never a group member, and its tools run in a separate
@@ -141,6 +147,42 @@ func AuthorizableTools() []appv1.ToolName {
 // IsAuthorizable reports whether a tool may appear in an authorization.
 func IsAuthorizable(name appv1.ToolName) bool {
 	return ClassOf(name) == ClassResource
+}
+
+// sandboxOnlyRequestTools is the modification request subset of ClassSubmit.
+//
+// The tools create one atomic ModificationRequest for a human to approve and
+// execute; they write nothing themselves and are never the subject of an
+// authorization. Unlike propose_change they are offered only to sandbox
+// sessions, and a handler refuses a readonly session that calls one.
+var sandboxOnlyRequestTools = []appv1.ToolName{
+	appv1.ToolRequestScaleWorkload,
+	appv1.ToolRequestSetContainerImage,
+	appv1.ToolRequestRestartWorkload,
+	appv1.ToolRequestDeleteWorkload,
+}
+
+// SandboxOnlyRequestTools are the modification request tools: ClassSubmit tools
+// that only a sandbox session may call. Default tool lists use this set so a
+// readonly session is not offered a tool its mode cannot submit.
+//
+// The returned slice is a copy, so a caller mutating it cannot change the
+// package's own list.
+func SandboxOnlyRequestTools() []appv1.ToolName {
+	out := make([]appv1.ToolName, len(sandboxOnlyRequestTools))
+	copy(out, sandboxOnlyRequestTools)
+	return out
+}
+
+// IsSandboxOnlyRequestTool reports whether a tool is one of the modification
+// request tools that only a sandbox session may call.
+func IsSandboxOnlyRequestTool(name appv1.ToolName) bool {
+	for _, tool := range sandboxOnlyRequestTools {
+		if name == tool {
+			return true
+		}
+	}
+	return false
 }
 
 // SessionTools are the tools callable with no object-level authorization. They

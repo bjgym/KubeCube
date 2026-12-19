@@ -339,11 +339,12 @@ func TestGrainSessionIsReadonlyAndRefusesWriteToolsAndTTL(t *testing.T) {
 	groupPath := "/api/v1/cube/resourcegroups/gym/shop-web/sessions?cluster=sit-98"
 
 	for name, body := range map[string]string{
-		"sandbox mode": `{"metadata":{"name":"sess-sandbox"},"spec":{"mode":"sandbox"}}`,
-		"write tool":   `{"metadata":{"name":"sess-write"},"spec":{"mode":"readonly","tools":["get_resource","sandbox_apply"]}}`,
-		"propose tool": `{"metadata":{"name":"sess-propose"},"spec":{"mode":"readonly","tools":["propose_change"]}}`,
-		"request tool": `{"metadata":{"name":"sess-request"},"spec":{"mode":"readonly","tools":["request_permission"]}}`,
-		"sandbox ttl":  `{"metadata":{"name":"sess-ttl"},"spec":{"mode":"readonly","sandbox":{"ttl":"1h"}}}`,
+		"sandbox mode":              `{"metadata":{"name":"sess-sandbox"},"spec":{"mode":"sandbox"}}`,
+		"write tool":                `{"metadata":{"name":"sess-write"},"spec":{"mode":"readonly","tools":["get_resource","sandbox_apply"]}}`,
+		"propose tool":              `{"metadata":{"name":"sess-propose"},"spec":{"mode":"readonly","tools":["propose_change"]}}`,
+		"request tool":              `{"metadata":{"name":"sess-request"},"spec":{"mode":"readonly","tools":["request_permission"]}}`,
+		"modification request tool": `{"metadata":{"name":"sess-modify"},"spec":{"mode":"readonly","tools":["request_scale_workload"]}}`,
+		"sandbox ttl":               `{"metadata":{"name":"sess-ttl"},"spec":{"mode":"readonly","sandbox":{"ttl":"1h"}}}`,
 	} {
 		recorder := perform(router, http.MethodPost, groupPath, grainUser, []byte(body))
 		if recorder.Code != http.StatusBadRequest {

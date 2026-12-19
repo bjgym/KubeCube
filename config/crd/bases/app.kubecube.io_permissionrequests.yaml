@@ -215,6 +215,10 @@ spec:
                   - run_smoke_test
                   - destroy_sandbox
                   - propose_change
+                  - request_scale_workload
+                  - request_set_container_image
+                  - request_restart_workload
+                  - request_delete_workload
                   - agent_environment
                   type: string
                 type: array
@@ -237,6 +241,12 @@ spec:
                     at:
                       description: At is when the approval was recorded.
                       format: date-time
+                      type: string
+                    digest:
+                      description: Digest binds the approval to the request content
+                        that was approved. It is recorded for modification requests
+                        so an audit can show what the approver actually saw; older
+                        ledgers leave it empty.
                       type: string
                     user:
                       description: User is the platform user who approved.

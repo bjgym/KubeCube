@@ -213,6 +213,33 @@ func ChartVersions(chart string) (string, error) {
 // ChangeRequests is where a validated change is proposed for a person to land.
 func ChangeRequests() string { return Prefix + "/change-requests" }
 
+// Modification request actions: the single operation a modification request
+// asks a human to approve and execute. Each is one path segment and one typed
+// operation; the surface cannot ask for an operation outside this list.
+const (
+	ModificationActionScale             = "scale"
+	ModificationActionSetContainerImage = "set-container-image"
+	ModificationActionRestart           = "restart"
+	ModificationActionDelete            = "delete"
+)
+
+// ModificationRequests is where a session asks for one atomic modification to
+// a workload. A person approves it, and the platform executes it once with
+// that person's authority; the request itself grants nothing.
+func ModificationRequests() string { return Prefix + "/modification-requests" }
+
+// ModificationRequestAction is where one modification request is submitted for
+// a human decision. The action is a path segment, so it is escaped like every
+// other segment and refused when empty: a path without it would address the
+// collection rather than one operation.
+func ModificationRequestAction(action string) (string, error) {
+	segment, err := escape("modification request action", action)
+	if err != nil {
+		return "", err
+	}
+	return ModificationRequests() + "/" + segment, nil
+}
+
 // Permissions lists the authorizations in force for the calling session,
 // including the ones a wider authorization covers.
 func Permissions() string { return Prefix + "/permissions" }

@@ -14,17 +14,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package requestregistry answers "where does this request stand" for the three
+// Package requestregistry answers "where does this request stand" for the four
 // things an agent can leave behind, and waits on one of them without holding a
 // connection forever.
 //
-// The three records are different objects with different status shapes: a
-// permission request and a change request each carry a phase on their own status,
-// and a smoke test is one entry in a session's status. A caller polls one id and
-// should not have to know which of the three it is holding, so the adapters here
-// turn all three into one receipt, and the registry here reads that receipt back
-// from the object rather than from a notification: a notification says "look
-// again", and what a look finds is the truth.
+// The four records are different objects with different status shapes: a
+// permission request, a change request and a modification request each carry a
+// phase on their own status, and a smoke test is one entry in a session's
+// status. A caller polls one id and should not have to know which of the four it
+// is holding, so the adapters here turn all four into one receipt, and the
+// registry here reads that receipt back from the object rather than from a
+// notification: a notification says "look again", and what a look finds is the
+// truth.
 package requestregistry
 
 import (
@@ -87,6 +88,30 @@ func ReceiptOfChangeRequest(request *appv1.ChangeRequest) agentapi.Receipt {
 		Kind:      agentapi.RequestKindChange,
 		Phase:     phase,
 		ExpiresAt: expiresAt(request.CreationTimestamp.Time, nil),
+		Message:   request.Status.Message,
+	})
+}
+
+// ReceiptOfModificationRequest is one modification request as a caller reads it.
+//
+// Its expiry is the request's own decision deadline: the approval stages stop
+// being answerable then. The deadline is recorded by the platform rather than
+// derived from creation here, so a request that carried none reports none.
+func ReceiptOfModificationRequest(request *appv1.ModificationRequest) agentapi.Receipt {
+	phase := string(request.Status.Phase)
+	if phase == "" {
+		phase = PendingPhase
+	}
+	var deadlineAt *time.Time
+	if request.Status.DecisionDeadline != nil {
+		deadline := request.Status.DecisionDeadline.Time
+		deadlineAt = &deadline
+	}
+	return receipt(agentapi.Receipt{
+		RequestID: request.Name,
+		Kind:      agentapi.RequestKindModification,
+		Phase:     phase,
+		ExpiresAt: deadlineAt,
 		Message:   request.Status.Message,
 	})
 }

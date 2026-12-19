@@ -87,11 +87,12 @@ func TestRequestEscapesItsId(t *testing.T) {
 }
 
 // The prefix a request is named with is also what a receipt is checked against,
-// so the three prefixes have to exist and be distinct.
+// so the four prefixes have to exist and be distinct.
 func TestRequestPrefixesAreDistinct(t *testing.T) {
 	prefixes := []string{
 		constants.RequestIDPrefixPermission,
 		constants.RequestIDPrefixChange,
+		constants.RequestIDPrefixModification,
 		constants.RequestIDPrefixSmoke,
 	}
 

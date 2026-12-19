@@ -26,6 +26,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
 
 func readySession() Session {
@@ -97,6 +99,10 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"run_smoke_test", ClassSandbox, TierSandboxWrite},
 		{"destroy_sandbox", ClassSandbox, TierSandboxWrite},
 		{"propose_change", ClassSubmit, TierSubmit},
+		{"request_scale_workload", ClassSubmit, TierSubmit},
+		{"request_set_container_image", ClassSubmit, TierSubmit},
+		{"request_restart_workload", ClassSubmit, TierSubmit},
+		{"request_delete_workload", ClassSubmit, TierSubmit},
 		{"agent_environment", ClassSession, TierRead},
 	}
 
@@ -139,7 +145,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 }
 
 // The class counts are the design's own arithmetic:
-// S 9 + R 7 + O 3 + W 4 + T 1 = 24. They are asserted separately because a
+// S 9 + R 7 + O 3 + W 4 + T 5 = 28. They are asserted separately because a
 // wrong class can still leave the total right, and a class misfiled under the
 // wrong rule is exactly the bug the table exists to prevent.
 func TestCatalogueClassCounts(t *testing.T) {
@@ -148,7 +154,7 @@ func TestCatalogueClassCounts(t *testing.T) {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 9, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 1}
+	want := map[Class]int{ClassSession: 9, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 5}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -159,8 +165,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 24 {
-		t.Errorf("the catalogue has %d tools, want 24", total)
+	if total != 28 {
+		t.Errorf("the catalogue has %d tools, want 28", total)
 	}
 }
 
@@ -199,6 +205,18 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},
 		{tool: "destroy_sandbox"},
 		{tool: "propose_change", required: []string{"summary", "changeSet", "idempotencyKey"}},
+		{tool: "request_scale_workload",
+			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey", "replicas"},
+			optional: []string{"requestedTimeout"}},
+		{tool: "request_set_container_image",
+			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey", "container", "image"},
+			optional: []string{"requestedTimeout"}},
+		{tool: "request_restart_workload",
+			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"},
+			optional: []string{"requestedTimeout"}},
+		{tool: "request_delete_workload",
+			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"},
+			optional: []string{"requestedTimeout"}},
 		{tool: "agent_environment"},
 	}
 
@@ -259,6 +277,80 @@ func requiredOf(t *testing.T, tool Tool) map[string]bool {
 		required[name] = true
 	}
 	return required
+}
+
+// The modification request tools share one typed submission contract: each
+// creates a single atomic request for a human and never executes it or grants
+// permission, and each closes its schema around the arguments it reads. A
+// description that promised a direct write, or a replicas argument that
+// accepted a string, would misstate what the tool does.
+func TestModificationRequestToolsAreTypedSubmissions(t *testing.T) {
+	common := []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"}
+	tests := []struct {
+		tool     appv1.ToolName
+		required []string
+		typed    map[string]string
+	}{
+		{
+			tool:     appv1.ToolRequestScaleWorkload,
+			required: []string{"replicas"},
+			typed:    map[string]string{"replicas": "integer"},
+		},
+		{
+			tool:     appv1.ToolRequestSetContainerImage,
+			required: []string{"container", "image"},
+			typed:    map[string]string{"container": "string", "image": "string"},
+		},
+		{tool: appv1.ToolRequestRestartWorkload},
+		{tool: appv1.ToolRequestDeleteWorkload},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.tool), func(t *testing.T) {
+			tool, ok := Lookup(string(tt.tool))
+			if !ok {
+				t.Fatalf("the catalogue does not advertise %s", tt.tool)
+			}
+			if tool.Class != ClassSubmit || tool.Tier != TierSubmit {
+				t.Errorf("%s is class %q at tier %q, want a submission at the submit tier", tool.Name, tool.Class, tool.Tier)
+			}
+			for _, phrase := range []string{"single atomic modification request", "human", "does not execute", "does not grant permission"} {
+				if !strings.Contains(tool.Description, phrase) {
+					t.Errorf("%s description does not say %q: %s", tool.Name, phrase, tool.Description)
+				}
+			}
+
+			properties, ok := tool.InputSchema["properties"].(map[string]interface{})
+			if !ok {
+				t.Fatalf("%s has no properties", tool.Name)
+			}
+			required := requiredOf(t, tool)
+			for _, name := range append(append([]string{}, common...), tt.required...) {
+				if !required[name] {
+					t.Errorf("%s does not require %q", tool.Name, name)
+				}
+			}
+			if required["requestedTimeout"] {
+				t.Errorf("%s requires requestedTimeout, which is optional", tool.Name)
+			}
+			if _, ok := properties["requestedTimeout"]; !ok {
+				t.Errorf("%s does not schematise requestedTimeout", tool.Name)
+			}
+			for name, wantType := range tt.typed {
+				property, ok := properties[name].(map[string]interface{})
+				if !ok {
+					t.Errorf("%s has no %s property", tool.Name, name)
+					continue
+				}
+				if property["type"] != wantType {
+					t.Errorf("%s's %s is type %v, want %s", tool.Name, name, property["type"], wantType)
+				}
+			}
+			if want := len(common) + len(tt.required) + 1; len(properties) != want {
+				t.Errorf("%s schematises %d properties, want %d", tool.Name, len(properties), want)
+			}
+		})
+	}
 }
 
 func TestLookup(t *testing.T) {

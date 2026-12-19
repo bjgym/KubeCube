@@ -45,11 +45,13 @@ import (
 type Kind string
 
 const (
-	KindResourceGroup     Kind = "resourcegroup"
-	KindAgentSession      Kind = "agentsession"
-	KindAgentPermission   Kind = "agentpermission"
-	KindPermissionRequest Kind = "permissionrequest"
-	KindChangeRequest     Kind = "changerequest"
+	KindResourceGroup              Kind = "resourcegroup"
+	KindAgentSession               Kind = "agentsession"
+	KindAgentPermission            Kind = "agentpermission"
+	KindPermissionRequest          Kind = "permissionrequest"
+	KindChangeRequest              Kind = "changerequest"
+	KindModificationRequest        Kind = "modificationrequest"
+	KindModificationApprovalPolicy Kind = "modificationapprovalpolicy"
 )
 
 // Paths are the endpoints the validators are registered on. They are written
@@ -58,11 +60,13 @@ const (
 // deployment.
 func Paths() map[Kind]string {
 	return map[Kind]string{
-		KindResourceGroup:     "/validate-app-kubecube-io-v1-resourcegroup",
-		KindAgentSession:      "/validate-app-kubecube-io-v1-agentsession",
-		KindAgentPermission:   "/validate-app-kubecube-io-v1-agentpermission",
-		KindPermissionRequest: "/validate-app-kubecube-io-v1-permissionrequest",
-		KindChangeRequest:     "/validate-app-kubecube-io-v1-changerequest",
+		KindResourceGroup:              "/validate-app-kubecube-io-v1-resourcegroup",
+		KindAgentSession:               "/validate-app-kubecube-io-v1-agentsession",
+		KindAgentPermission:            "/validate-app-kubecube-io-v1-agentpermission",
+		KindPermissionRequest:          "/validate-app-kubecube-io-v1-permissionrequest",
+		KindChangeRequest:              "/validate-app-kubecube-io-v1-changerequest",
+		KindModificationRequest:        "/validate-app-kubecube-io-v1-modificationrequest",
+		KindModificationApprovalPolicy: "/validate-app-kubecube-io-v1-modificationapprovalpolicy",
 	}
 }
 
@@ -118,6 +122,20 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 			return ValidateChangeRequest(object)
 		}, func(old, current *appv1.ChangeRequest) error {
 			return ValidateChangeRequestUpdate(old, current)
+		})
+
+	case KindModificationRequest:
+		return decodeAndValidate(req, v.decoder, func() *appv1.ModificationRequest { return &appv1.ModificationRequest{} }, func(object *appv1.ModificationRequest) error {
+			return ValidateModificationRequest(object)
+		}, func(old, current *appv1.ModificationRequest) error {
+			return ValidateModificationRequestUpdate(old, current)
+		})
+
+	case KindModificationApprovalPolicy:
+		return decodeAndValidate(req, v.decoder, func() *appv1.ModificationApprovalPolicy { return &appv1.ModificationApprovalPolicy{} }, func(object *appv1.ModificationApprovalPolicy) error {
+			return ValidateModificationApprovalPolicy(object)
+		}, func(old, current *appv1.ModificationApprovalPolicy) error {
+			return ValidateModificationApprovalPolicyUpdate(old, current)
 		})
 
 	default:

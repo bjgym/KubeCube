@@ -52,7 +52,7 @@ type ModificationTarget struct {
 // arbitrary manifests, patches and scripts are not representable.
 type ModificationOperation struct {
 	// Tool is one of the registered request-only modification tools.
-	Tool string `json:"tool"`
+	Tool ToolName `json:"tool"`
 
 	// Version is the tool schema version the arguments were validated against.
 	Version string `json:"version"`
@@ -153,6 +153,10 @@ type ConsentRecord struct {
 	User     string          `json:"user"`
 	Decision ConsentDecision `json:"decision"`
 	At       metav1.Time     `json:"at"`
+
+	// Digest binds the consent to the request content the owner saw.
+	// +optional
+	Digest string `json:"digest,omitempty"`
 
 	// +optional
 	Message string `json:"message,omitempty"`
@@ -259,6 +263,7 @@ type ModificationRequestStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
+// +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-modificationrequest,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=modificationrequests,verbs=create;update,versions=v1,name=vmodificationrequest.app.kubecube.io,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 

@@ -346,6 +346,39 @@ func Catalogue() []Tool {
 			}, []string{"summary", "changeSet", "idempotencyKey"}),
 		},
 		{
+			Name:        "request_scale_workload",
+			Class:       ClassSubmit,
+			Tier:        TierSubmit,
+			Description: "Create a single atomic modification request to scale one Deployment or StatefulSet to the requested replicas, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			InputSchema: modificationRequestSchema(map[string]interface{}{
+				"replicas": integerProp("Desired replica count for the workload."),
+			}, "replicas"),
+		},
+		{
+			Name:        "request_set_container_image",
+			Class:       ClassSubmit,
+			Tier:        TierSubmit,
+			Description: "Create a single atomic modification request to set one existing container's image on one Deployment, StatefulSet or DaemonSet, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			InputSchema: modificationRequestSchema(map[string]interface{}{
+				"container": stringProp("Name of an existing container in the workload."),
+				"image":     stringProp("Validated image reference to set on the container."),
+			}, "container", "image"),
+		},
+		{
+			Name:        "request_restart_workload",
+			Class:       ClassSubmit,
+			Tier:        TierSubmit,
+			Description: "Create a single atomic modification request to restart one Deployment, StatefulSet or DaemonSet, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			InputSchema: modificationRequestSchema(nil),
+		},
+		{
+			Name:        "request_delete_workload",
+			Class:       ClassSubmit,
+			Tier:        TierSubmit,
+			Description: "Create a single atomic modification request to delete one allowlisted workload, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			InputSchema: modificationRequestSchema(nil),
+		},
+		{
 			Name:        "agent_environment",
 			Class:       ClassSession,
 			Tier:        TierRead,
@@ -379,6 +412,29 @@ func schema(properties map[string]interface{}, required []string) map[string]int
 		s["required"] = required
 	}
 	return s
+}
+
+// modificationRequestSchema is the contract every modification request tool
+// shares: which workload is targeted, the caller's reason and idempotency key,
+// and an optional shorter decision window, plus the tool's own typed operation
+// arguments. The schema closes itself with additionalProperties: false through
+// schema, so an argument the platform reads cannot be omitted and one it would
+// ignore cannot be sent.
+func modificationRequestSchema(operation map[string]interface{}, operationRequired ...string) map[string]interface{} {
+	properties := map[string]interface{}{
+		"namespace":        stringProp("Namespace of the target workload."),
+		"apiVersion":       stringProp("API version of the target workload, for example apps/v1."),
+		"kind":             stringProp("Kubernetes kind of the target workload, for example Deployment."),
+		"name":             stringProp("Name of the target workload."),
+		"reason":           stringProp("Why the change is requested. A reviewer reads it as the agent's claim, not as a verified fact."),
+		"idempotencyKey":   stringProp("The caller's key for this submission, so a retry is answered with the same request."),
+		"requestedTimeout": stringProp("Optional shorter decision window, for example 10m. The policy deadline still bounds it."),
+	}
+	for name, property := range operation {
+		properties[name] = property
+	}
+	required := append([]string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"}, operationRequired...)
+	return schema(properties, required)
 }
 
 // targetProp is the selector a permission asks for: which fully qualified

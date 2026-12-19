@@ -73,9 +73,10 @@ type ModificationApprovalPolicySpec struct {
 	// An empty list means no additional restriction, not "allow all" on its own;
 	// the platform catalogue remains the outer allowlist.
 	// +optional
-	AllowedTools []string `json:"allowedTools,omitempty"`
+	AllowedTools []ToolName `json:"allowedTools,omitempty"`
 }
 
+// +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-modificationapprovalpolicy,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=modificationapprovalpolicies,verbs=create;update,versions=v1,name=vmodificationapprovalpolicy.app.kubecube.io,sideEffects=None,admissionReviewVersions=v1
 //+kubebuilder:object:root=true
 
 // ModificationApprovalPolicy is the Schema for the modificationapprovalpolicies

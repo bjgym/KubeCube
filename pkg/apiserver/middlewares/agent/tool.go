@@ -83,6 +83,19 @@ func ToolOf(method, path string) appv1.ToolName {
 		return appv1.ToolDestroySandbox
 	case strings.HasPrefix(rest, "/change-requests"):
 		return appv1.ToolProposeChange
+	case strings.HasPrefix(rest, "/modification-requests/"):
+		switch strings.TrimPrefix(rest, "/modification-requests/") {
+		case agentapi.ModificationActionScale:
+			return appv1.ToolRequestScaleWorkload
+		case agentapi.ModificationActionSetContainerImage:
+			return appv1.ToolRequestSetContainerImage
+		case agentapi.ModificationActionRestart:
+			return appv1.ToolRequestRestartWorkload
+		case agentapi.ModificationActionDelete:
+			return appv1.ToolRequestDeleteWorkload
+		default:
+			return ""
+		}
 	default:
 		return ""
 	}

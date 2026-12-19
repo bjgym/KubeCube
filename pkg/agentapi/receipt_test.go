@@ -64,6 +64,48 @@ func TestTerminalPhases(t *testing.T) {
 	}
 }
 
+// A modification request is decided by the owner and then by the authority, and
+// then executed; only the phases that end it are done, and a record the
+// controller has not looked at yet still waits on the owner.
+func TestModificationRequestPhases(t *testing.T) {
+	terminals := []string{"Applied", "Rejected", "TimedOut", "Cancelled", "Failed", "Unknown"}
+	for _, phase := range terminals {
+		if !Terminal(RequestKindModification, phase) {
+			t.Errorf("Terminal(%q) = false, want true", phase)
+		}
+		if NextActionFor(RequestKindModification, phase) != ActionDone {
+			t.Errorf("NextActionFor(%q) = %q, want done", phase, NextActionFor(RequestKindModification, phase))
+		}
+		if waiting := WaitingOnFor(RequestKindModification, phase); len(waiting) != 0 {
+			t.Errorf("WaitingOnFor(%q) = %v, want nobody", phase, waiting)
+		}
+	}
+
+	waiting := []struct {
+		phase string
+		on    string
+	}{
+		{"PendingUser", "owner"},
+		{"PendingAuthority", "authority"},
+		{"Executing", "execution"},
+		// A record whose phase has not been written is reported as Pending, and
+		// the owner is still the first person who has to act on it.
+		{"", "owner"},
+	}
+	for _, tt := range waiting {
+		if Terminal(RequestKindModification, tt.phase) {
+			t.Errorf("Terminal(%q) = true, want false", tt.phase)
+		}
+		if NextActionFor(RequestKindModification, tt.phase) != ActionAwait {
+			t.Errorf("NextActionFor(%q) = %q, want await", tt.phase, NextActionFor(RequestKindModification, tt.phase))
+		}
+		got := WaitingOnFor(RequestKindModification, tt.phase)
+		if len(got) != 1 || got[0] != tt.on {
+			t.Errorf("WaitingOnFor(%q) = %v, want [%s]", tt.phase, got, tt.on)
+		}
+	}
+}
+
 // An approved permission request is finished from the caller's point of view:
 // the authorization exists, and nothing else will move the request.
 func TestApprovedPermissionIsTerminal(t *testing.T) {
@@ -81,6 +123,16 @@ func TestValidate(t *testing.T) {
 	}
 	if err := good.Validate(); err != nil {
 		t.Fatalf("Validate: %v, want a usable receipt", err)
+	}
+
+	modification := Receipt{
+		RequestID:  "mr-3d91c4a0b7f18e22",
+		Kind:       RequestKindModification,
+		Phase:      "PendingUser",
+		NextAction: ActionAwait,
+	}
+	if err := modification.Validate(); err != nil {
+		t.Errorf("Validate(modification) = %v, want a usable receipt", err)
 	}
 
 	broken := []Receipt{

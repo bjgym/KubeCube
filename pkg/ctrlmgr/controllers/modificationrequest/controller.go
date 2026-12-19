@@ -1,0 +1,204 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package modificationrequest enforces the two bounds a human approval cannot
+// hold open indefinitely: the absolute decision deadline and the lease on the
+// single execution claim.
+//
+// The controller never executes a request. It records a denial (TimedOut) when
+// nobody reached quorum before the deadline, and it records Unknown when an
+// Executing claim stopped reporting before a result was written. The final
+// approval handler performs the write and records its result; this controller
+// only makes the absence of that result explicit.
+package modificationrequest
+
+import (
+	"context"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
+)
+
+// ExecutionLease is how long an Executing claim may run without recording a
+// result before the controller declares the outcome unknown. The final
+// approval handler's member call is bounded well inside this lease.
+const ExecutionLease = 45 * time.Second
+
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=modificationrequests,verbs=create;delete;get;list;patch;update;watch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=modificationrequests/status,verbs=get;patch;update
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=modificationapprovalpolicies,verbs=create;delete;get;list;patch;update;watch
+
+// Reconciler enforces deadlines and execution-claim leases.
+type Reconciler struct {
+	client.Client
+
+	// Now and Lease are optional overrides for tests.
+	Now   func() time.Time
+	Lease time.Duration
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Reconciler) lease() time.Duration {
+	if r.Lease > 0 {
+		return r.Lease
+	}
+	return ExecutionLease
+}
+
+// Reconcile moves a pending request to TimedOut at its deadline, or a stale
+// Executing claim to Unknown after its lease.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	request := &appv1.ModificationRequest{}
+	if err := r.Get(ctx, req.NamespacedName, request); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !request.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	now := r.now()
+	switch request.Status.Phase {
+	case appv1.ModificationRequestPhasePendingUser, appv1.ModificationRequestPhasePendingAuthority:
+		if request.Status.DecisionDeadline == nil {
+			return ctrl.Result{}, nil
+		}
+		if !now.Before(request.Status.DecisionDeadline.Time) {
+			if err := r.timeOut(ctx, req.NamespacedName); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: request.Status.DecisionDeadline.Time.Sub(now)}, nil
+
+	case appv1.ModificationRequestPhaseExecuting:
+		if request.Status.Execution == nil {
+			return ctrl.Result{}, nil
+		}
+		started := request.Status.Execution.StartedAt
+		if started == nil {
+			// A claim without a start time is malformed; the webhook refuses
+			// it, and a record that predates the rule is still made safe by
+			// treating its lease as expired.
+			if err := r.expireExecution(ctx, req.NamespacedName); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
+		}
+		expires := started.Time.Add(r.lease())
+		if !now.Before(expires) {
+			if err := r.expireExecution(ctx, req.NamespacedName); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: expires.Sub(now)}, nil
+
+	default:
+		return ctrl.Result{}, nil
+	}
+}
+
+// timeOut records a pending request as TimedOut unless a human decision
+// reached the ledger first.
+func (r *Reconciler) timeOut(ctx context.Context, key types.NamespacedName) error {
+	changed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		request := &appv1.ModificationRequest{}
+		if err := r.Get(ctx, key, request); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if request.Status.Phase != appv1.ModificationRequestPhasePendingUser &&
+			request.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
+			return nil
+		}
+		if request.Status.DecisionDeadline == nil || r.now().Before(request.Status.DecisionDeadline.Time) {
+			return nil
+		}
+		request.Status.Phase = appv1.ModificationRequestPhaseTimedOut
+		request.Status.Message = "the decision deadline passed before the required approvals were reached"
+		request.Status.ObservedGeneration = request.Generation
+		if err := r.Status().Update(ctx, request); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		requestregistry.Notify(key.Name)
+	}
+	return nil
+}
+
+// expireExecution records Unknown for a claim that stopped reporting. A
+// result already recorded by the handler is never overwritten.
+func (r *Reconciler) expireExecution(ctx context.Context, key types.NamespacedName) error {
+	changed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		request := &appv1.ModificationRequest{}
+		if err := r.Get(ctx, key, request); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if request.Status.Phase != appv1.ModificationRequestPhaseExecuting || request.Status.Execution == nil {
+			return nil
+		}
+		if request.Status.Execution.FinishedAt != nil {
+			return nil
+		}
+		now := metav1.NewTime(r.now())
+		request.Status.Phase = appv1.ModificationRequestPhaseUnknown
+		request.Status.Message = "the execution claim stopped reporting before a result was recorded; the outcome is unknown"
+		request.Status.Execution.Outcome = appv1.ModificationExecutionOutcomeUnknown
+		request.Status.Execution.FinishedAt = &now
+		request.Status.Execution.Message = request.Status.Message
+		request.Status.ObservedGeneration = request.Generation
+		if err := r.Status().Update(ctx, request); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		requestregistry.Notify(key.Name)
+	}
+	return nil
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&appv1.ModificationRequest{}).
+		Complete(&Reconciler{Client: mgr.GetClient()})
+}

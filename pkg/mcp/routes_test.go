@@ -186,6 +186,30 @@ func TestRoutesBuildPaths(t *testing.T) {
 			method: http.MethodPost, path: agentapi.Prefix + "/change-requests",
 		},
 		{
+			tool:      appv1.ToolRequestScaleWorkload,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"web","reason":"release needs more capacity","idempotencyKey":"mr-1","replicas":3}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/modification-requests/scale",
+		},
+		{
+			tool:      appv1.ToolRequestSetContainerImage,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"web","reason":"roll out the fixed image","idempotencyKey":"mr-2","container":"app","image":"registry.example.com/shop-web:1.2.0"}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/modification-requests/set-container-image",
+		},
+		{
+			tool:      appv1.ToolRequestRestartWorkload,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"StatefulSet","name":"db","reason":"pick up the rotated config","idempotencyKey":"mr-3","requestedTimeout":"10m"}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/modification-requests/restart",
+		},
+		{
+			tool:      appv1.ToolRequestDeleteWorkload,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"legacy","reason":"the workload is retired","idempotencyKey":"mr-4"}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/modification-requests/delete",
+		},
+		{
 			tool:      appv1.ToolGetResource,
 			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"ConfigMap","name":"a/b"}`,
 			method:    http.MethodGet,

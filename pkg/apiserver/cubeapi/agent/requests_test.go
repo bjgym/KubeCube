@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
@@ -93,6 +95,47 @@ func newAgentRouter(session *appv1.AgentSession) http.Handler {
 func readPermissionRequestObject(t *testing.T, namespace, name string) *appv1.PermissionRequest {
 	t.Helper()
 	stored := &appv1.PermissionRequest{}
+	if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().Get(
+		context.Background(), clientKey(namespace, name), stored); err != nil {
+		t.Fatalf("reading %s/%s: %v", namespace, name, err)
+	}
+	return stored
+}
+
+func modificationRequestObject(uid, name string, phase appv1.ModificationRequestPhase) *appv1.ModificationRequest {
+	deadline := metav1.NewTime(time.Now().Add(10 * time.Minute).Truncate(time.Second))
+	return &appv1.ModificationRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: testNamespace,
+			UID:       types.UID("mr-uid-" + name),
+		},
+		Spec: appv1.ModificationRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: testNamespace, Name: "sess-1", UID: uid},
+			Target: appv1.ModificationTarget{
+				Cluster:         testCluster,
+				APIVersion:      "apps/v1",
+				Kind:            "Deployment",
+				Namespace:       testNamespace,
+				Name:            "web",
+				UID:             "deploy-uid-1",
+				ResourceVersion: "1",
+			},
+			Operation:      appv1.ModificationOperation{Tool: "request_scale_workload", Version: "v1"},
+			RequestDigest:  "sha256:req",
+			IdempotencyKey: "mod-1",
+			ArgsDigest:     "sha256:args",
+		},
+		Status: appv1.ModificationRequestStatus{
+			Phase:            phase,
+			DecisionDeadline: &deadline,
+		},
+	}
+}
+
+func readModificationRequestObject(t *testing.T, namespace, name string) *appv1.ModificationRequest {
+	t.Helper()
+	stored := &appv1.ModificationRequest{}
 	if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().Get(
 		context.Background(), clientKey(namespace, name), stored); err != nil {
 		t.Fatalf("reading %s/%s: %v", namespace, name, err)
@@ -246,6 +289,37 @@ func TestGetRequestAnswersTheReceipt(t *testing.T) {
 	}
 }
 
+// A modification request's id is addressed the same way, and the receipt says
+// which stage it is at and when the decision stops being answerable.
+func TestGetModificationRequestAnswersTheReceipt(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolGetRequest)
+	request := modificationRequestObject("uid-1", "mr-own", appv1.ModificationRequestPhasePendingAuthority)
+	foreign := modificationRequestObject("uid-other", "mr-foreign", appv1.ModificationRequestPhasePendingUser)
+	startPlatform(t, []client.Object{session, request, foreign}, nil)
+	router := newAgentRouter(session)
+
+	recorder := perform(router, http.MethodGet, agentapi.Prefix+"/requests/mr-own", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET modification request = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer agentapi.Receipt
+	decodeAnswer(t, recorder.Body.Bytes(), &answer)
+	if answer.Kind != agentapi.RequestKindModification || answer.Phase != "PendingAuthority" {
+		t.Errorf("answer = %+v, want the pending-authority modification request", answer)
+	}
+	if len(answer.WaitingOn) != 1 || answer.WaitingOn[0] != "authority" {
+		t.Errorf("waitingOn = %v, want the authority", answer.WaitingOn)
+	}
+	if answer.ExpiresAt == nil {
+		t.Error("the answer carries no decision deadline")
+	}
+
+	hidden := perform(router, http.MethodGet, agentapi.Prefix+"/requests/mr-foreign", "", nil)
+	if hidden.Code != http.StatusNotFound {
+		t.Errorf("GET another session's modification request = %d, want 404: %s", hidden.Code, hidden.Body.String())
+	}
+}
+
 // A finished receipt stays readable: reading it is not an authorization question,
 // and a grant revoked afterwards does not rewrite what happened.
 func TestTerminalReceiptIsReadableAfterTheGrantIsRevoked(t *testing.T) {
@@ -317,6 +391,54 @@ func TestListRequestsIsFilteredBySessionAndKind(t *testing.T) {
 	badKind := perform(router, http.MethodGet, agentapi.Requests()+"?kind=Nonsense", "", nil)
 	if badKind.Code != http.StatusBadRequest {
 		t.Errorf("an unknown kind filter = %d, want 400: %s", badKind.Code, badKind.Body.String())
+	}
+}
+
+// The list carries the session's modification requests beside its other records,
+// and the kind and phase filters narrow to them without leaking another session's.
+func TestListRequestsIncludesModificationRequests(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolListRequests)
+	own := modificationRequestObject("uid-1", "mr-own", appv1.ModificationRequestPhasePendingUser)
+	authority := modificationRequestObject("uid-1", "mr-authority", appv1.ModificationRequestPhasePendingAuthority)
+	foreign := modificationRequestObject("uid-other", "mr-foreign", appv1.ModificationRequestPhasePendingUser)
+	startPlatform(t, []client.Object{session, own, authority, foreign}, nil)
+	router := newAgentRouter(session)
+
+	recorder := perform(router, http.MethodGet, agentapi.Requests(), "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	var all struct {
+		Total int                `json:"total"`
+		Items []agentapi.Receipt `json:"items"`
+	}
+	decodeAnswer(t, recorder.Body.Bytes(), &all)
+	if all.Total != 2 {
+		t.Errorf("total = %d, want the session's two modification requests", all.Total)
+	}
+	for _, item := range all.Items {
+		if item.Kind != agentapi.RequestKindModification {
+			t.Errorf("the list answered a %q among the modification requests", item.Kind)
+		}
+		if item.RequestID == "mr-foreign" {
+			t.Error("another session's modification request appeared in the list")
+		}
+	}
+
+	filtered := perform(router, http.MethodGet, agentapi.Requests()+"?kind=ModificationRequest&phase=PendingAuthority", "", nil)
+	if filtered.Code != http.StatusOK {
+		t.Fatalf("GET modification requests with a kind and phase filter = %d, want 200: %s", filtered.Code, filtered.Body.String())
+	}
+	var narrowed struct {
+		Total int                `json:"total"`
+		Items []agentapi.Receipt `json:"items"`
+	}
+	decodeAnswer(t, filtered.Body.Bytes(), &narrowed)
+	if narrowed.Total != 1 || narrowed.Items[0].RequestID != "mr-authority" {
+		t.Errorf("filtered list = %+v, want the pending-authority request", narrowed)
+	}
+	if len(narrowed.Items[0].WaitingOn) != 1 || narrowed.Items[0].WaitingOn[0] != "authority" {
+		t.Errorf("waitingOn = %v, want the authority", narrowed.Items[0].WaitingOn)
 	}
 }
 
@@ -512,6 +634,127 @@ func TestCancelChangeRequestUsesTheStateMachine(t *testing.T) {
 	recorder = perform(router, http.MethodPost, agentapi.Prefix+"/requests/cr-accepted/cancel", "", nil)
 	if recorder.Code != http.StatusConflict {
 		t.Errorf("cancel an accepted change = %d, want 409: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// A modification request is withdrawn only before execution starts, by the
+// session that made it, and the record says who withdrew it.
+func TestCancelModificationRequest(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	pendingUser := modificationRequestObject("uid-1", "mr-pending-user", appv1.ModificationRequestPhasePendingUser)
+	pendingAuthority := modificationRequestObject("uid-1", "mr-pending-authority", appv1.ModificationRequestPhasePendingAuthority)
+	unobserved := modificationRequestObject("uid-1", "mr-unobserved", "")
+	startPlatform(t, []client.Object{session, pendingUser, pendingAuthority, unobserved}, nil)
+	router := newAgentRouter(session)
+
+	for _, id := range []string{"mr-pending-user", "mr-pending-authority", "mr-unobserved"} {
+		recorder := perform(router, http.MethodPost, agentapi.Prefix+"/requests/"+id+"/cancel", "", nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("cancel %s = %d, want 200: %s", id, recorder.Code, recorder.Body.String())
+		}
+		var answer agentapi.Receipt
+		decodeAnswer(t, recorder.Body.Bytes(), &answer)
+		if answer.Kind != agentapi.RequestKindModification || answer.Phase != "Cancelled" {
+			t.Errorf("cancel %s answered %+v, want a cancelled modification request", id, answer)
+		}
+		if answer.NextAction != agentapi.ActionDone {
+			t.Errorf("cancel %s next action = %q, want done", id, answer.NextAction)
+		}
+		if answer.Message != "withdrawn by the session" {
+			t.Errorf("cancel %s message = %q, want the withdrawal notice", id, answer.Message)
+		}
+
+		stored := readModificationRequestObject(t, testNamespace, id)
+		if stored.Status.Phase != appv1.ModificationRequestPhaseCancelled || stored.Status.Message != "withdrawn by the session" {
+			t.Errorf("stored %s = %+v, want the cancelled phase and message", id, stored.Status)
+		}
+	}
+
+	again := perform(router, http.MethodPost, agentapi.Prefix+"/requests/mr-pending-user/cancel", "", nil)
+	if again.Code != http.StatusConflict {
+		t.Errorf("cancelling a cancelled modification request = %d, want 409: %s", again.Code, again.Body.String())
+	}
+}
+
+// Once execution has started, or the record has ended, withdrawing it is not
+// this call, and the handler leaves the record as it was.
+func TestCancelModificationRequestRefusesExecutingAndTerminal(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	cases := []struct {
+		id    string
+		phase appv1.ModificationRequestPhase
+	}{
+		{"mr-executing", appv1.ModificationRequestPhaseExecuting},
+		{"mr-applied", appv1.ModificationRequestPhaseApplied},
+		{"mr-rejected", appv1.ModificationRequestPhaseRejected},
+		{"mr-timed-out", appv1.ModificationRequestPhaseTimedOut},
+		{"mr-cancelled", appv1.ModificationRequestPhaseCancelled},
+		{"mr-failed", appv1.ModificationRequestPhaseFailed},
+		{"mr-unknown", appv1.ModificationRequestPhaseUnknown},
+	}
+	objects := []client.Object{session}
+	for _, tc := range cases {
+		objects = append(objects, modificationRequestObject("uid-1", tc.id, tc.phase))
+	}
+	startPlatform(t, objects, nil)
+	router := newAgentRouter(session)
+
+	for _, tc := range cases {
+		recorder := perform(router, http.MethodPost, agentapi.Prefix+"/requests/"+tc.id+"/cancel", "", nil)
+		if recorder.Code != http.StatusConflict {
+			t.Errorf("cancel %s = %d, want 409: %s", tc.id, recorder.Code, recorder.Body.String())
+		}
+		stored := readModificationRequestObject(t, testNamespace, tc.id)
+		if stored.Status.Phase != tc.phase {
+			t.Errorf("cancel %s moved its phase to %q, want %q", tc.id, stored.Status.Phase, tc.phase)
+		}
+	}
+}
+
+// Another session's modification request is not there to withdraw, and its
+// record is left untouched.
+func TestCancelModificationRequestIsHiddenFromAnotherSession(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	foreign := modificationRequestObject("uid-other", "mr-foreign", appv1.ModificationRequestPhasePendingUser)
+	startPlatform(t, []client.Object{session, foreign}, nil)
+
+	recorder := perform(newAgentRouter(session), http.MethodPost, agentapi.Prefix+"/requests/mr-foreign/cancel", "", nil)
+	if recorder.Code != http.StatusNotFound {
+		t.Errorf("cancel another session's modification request = %d, want 404: %s", recorder.Code, recorder.Body.String())
+	}
+	stored := readModificationRequestObject(t, testNamespace, "mr-foreign")
+	if stored.Status.Phase != appv1.ModificationRequestPhasePendingUser {
+		t.Errorf("the foreign request's phase = %q, want it untouched", stored.Status.Phase)
+	}
+}
+
+// The write checks the session reference on the record itself, so a request
+// that reached the helper for another session is refused even when a lookup
+// would have admitted the id.
+func TestCancelModificationRequestChecksTheRecordSession(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	foreign := modificationRequestObject("uid-other", "mr-foreign", appv1.ModificationRequestPhasePendingUser)
+	startPlatform(t, []client.Object{session, foreign}, nil)
+	cli, err := pivot()
+	if err != nil {
+		t.Fatalf("pivot: %v", err)
+	}
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+
+	if _, err := cancelModificationRequest(c, cli, *session, "mr-foreign"); err == nil {
+		t.Fatal("cancelModificationRequest = nil, want a refusal for another session's record")
+	} else {
+		var conflict *cancelConflict
+		if !errors.As(err, &conflict) {
+			t.Errorf("cancelModificationRequest error = %v, want a cancelConflict", err)
+		}
+	}
+
+	stored := readModificationRequestObject(t, testNamespace, "mr-foreign")
+	if stored.Status.Phase != appv1.ModificationRequestPhasePendingUser {
+		t.Errorf("the foreign request's phase = %q, want it untouched", stored.Status.Phase)
 	}
 }
 

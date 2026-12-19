@@ -159,6 +159,7 @@ func TestKindOfID(t *testing.T) {
 	}{
 		{"pr-3d91c4a0b7f18e22", RequestKindPermission},
 		{"cr-3d91c4a0b7f18e22", RequestKindChange},
+		{"mr-3d91c4a0b7f18e22", RequestKindModification},
 		{"st-3d91c4a0b7f18e22", RequestKindSmoke},
 	}
 	for _, c := range cases {
@@ -172,7 +173,7 @@ func TestKindOfID(t *testing.T) {
 		}
 	}
 
-	for _, id := range []string{"", "garbage", "pr", "xx-1"} {
+	for _, id := range []string{"", "garbage", "pr", "mr", "xx-1"} {
 		if kind, ok := KindOfID(id); ok {
 			t.Errorf("KindOfID(%q) = %q, want no kind", id, kind)
 		}

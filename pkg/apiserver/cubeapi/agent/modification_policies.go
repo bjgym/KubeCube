@@ -1,0 +1,258 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
+)
+
+func canManageModificationPolicy(user *userv1.User, policy *appv1.ModificationApprovalPolicy) bool {
+	if user == nil || policy == nil {
+		return false
+	}
+	switch policy.Spec.Scope {
+	case appv1.ModificationPolicyScopeOwner:
+		return user.Name == policy.Spec.Owner
+	case appv1.ModificationPolicyScopeTenant:
+		if policy.Spec.Tenant == "" {
+			return false
+		}
+		for _, binding := range user.Spec.ScopeBindings {
+			if binding.ScopeType == userv1.TenantScope && binding.ScopeName == policy.Spec.Tenant && binding.Role == constants.TenantAdmin {
+				return true
+			}
+		}
+	case appv1.ModificationPolicyScopeProject:
+		if policy.Spec.Project == "" {
+			return false
+		}
+		for _, binding := range user.Spec.ScopeBindings {
+			if binding.ScopeType == userv1.ProjectScope && binding.ScopeName == policy.Spec.Project && binding.Role == constants.ProjectAdmin {
+				return true
+			}
+		}
+	case appv1.ModificationPolicyScopePlatform:
+		return user.Status.PlatformAdmin
+	}
+	return false
+}
+
+func (h *Handler) listModificationPolicies(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	user := callerUser(c.Request.Context(), caller)
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	list := &appv1.ModificationApprovalPolicyList{}
+	if err := cli.Direct().List(c.Request.Context(), list, client.InNamespace(env.CubeNamespace())); err != nil {
+		fail(c, http.StatusInternalServerError, "listing modification approval policies: %s", err.Error())
+		return
+	}
+	items := make([]appv1.ModificationApprovalPolicy, 0, len(list.Items))
+	for i := range list.Items {
+		if canManageModificationPolicy(user, &list.Items[i]) {
+			items = append(items, list.Items[i])
+		}
+	}
+	succeed(c, listResult{Total: len(items), Items: items})
+}
+
+func (h *Handler) createModificationPolicy(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	user := callerUser(c.Request.Context(), caller)
+	// Decode the policy spec with the same strict JSON discipline as a
+	// modification submission: an unknown policy field is a refusal, not a
+	// silently dropped restriction.
+	body := &struct {
+		Spec *appv1.ModificationApprovalPolicySpec `json:"spec"`
+	}{}
+	if err := decodePolicyBody(c, body); err != nil {
+		fail(c, http.StatusBadRequest, "the policy could not be read: %s", err.Error())
+		return
+	}
+	if body.Spec == nil {
+		fail(c, http.StatusBadRequest, "the policy body must carry a spec")
+		return
+	}
+	policy := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: env.CubeNamespace()},
+		Spec:       *body.Spec,
+	}
+	if err := modification.ValidatePolicy(policy); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	if !canManageModificationPolicy(user, policy) {
+		fail(c, http.StatusForbidden, "you may not manage a modification approval policy in this scope")
+		return
+	}
+	policy.Name = modification.PolicyName(policy.Spec.Scope, modification.PolicyKey(policy))
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if err := cli.Direct().Create(c.Request.Context(), policy); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			fail(c, http.StatusConflict, "a policy for this scope already exists; update it instead")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "creating the modification approval policy: %s", err.Error())
+		return
+	}
+	audit.SetAuditInfo(c, audit.CreateModificationApprovalPolicy, policy.Name, nil)
+	succeed(c, policy)
+}
+
+func (h *Handler) updateModificationPolicy(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	user := callerUser(c.Request.Context(), caller)
+	name := c.Param("name")
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	existing := &appv1.ModificationApprovalPolicy{}
+	if err := cli.Direct().Get(c.Request.Context(), types.NamespacedName{Namespace: env.CubeNamespace(), Name: name}, existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "the modification approval policy was not found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "reading the modification approval policy: %s", err.Error())
+		return
+	}
+	if !canManageModificationPolicy(user, existing) {
+		fail(c, http.StatusForbidden, "you may not manage this modification approval policy")
+		return
+	}
+	body := &struct {
+		Spec *appv1.ModificationApprovalPolicySpec `json:"spec"`
+	}{}
+	if err := decodePolicyBody(c, body); err != nil {
+		fail(c, http.StatusBadRequest, "the policy could not be read: %s", err.Error())
+		return
+	}
+	if body.Spec == nil {
+		fail(c, http.StatusBadRequest, "the policy body must carry a spec")
+		return
+	}
+	updated := existing.DeepCopy()
+	updated.Spec = *body.Spec
+	if err := modification.ValidatePolicy(updated); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	if updated.Spec.Scope != existing.Spec.Scope || modification.PolicyKey(updated) != modification.PolicyKey(existing) {
+		fail(c, http.StatusBadRequest, "a policy's scope and scope identity are immutable; delete and create another policy instead")
+		return
+	}
+	if !canManageModificationPolicy(user, updated) {
+		fail(c, http.StatusForbidden, "you may not manage a modification approval policy in this scope")
+		return
+	}
+	if err := cli.Direct().Update(c.Request.Context(), updated); err != nil {
+		if apierrors.IsConflict(err) {
+			fail(c, http.StatusConflict, "the policy changed concurrently; refresh and try again")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "updating the modification approval policy: %s", err.Error())
+		return
+	}
+	audit.SetAuditInfo(c, audit.UpdateModificationApprovalPolicy, updated.Name, nil)
+	succeed(c, updated)
+}
+
+func (h *Handler) deleteModificationPolicy(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	user := callerUser(c.Request.Context(), caller)
+	name := c.Param("name")
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	existing := &appv1.ModificationApprovalPolicy{}
+	if err := cli.Direct().Get(c.Request.Context(), types.NamespacedName{Namespace: env.CubeNamespace(), Name: name}, existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "the modification approval policy was not found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "reading the modification approval policy: %s", err.Error())
+		return
+	}
+	if !canManageModificationPolicy(user, existing) {
+		fail(c, http.StatusForbidden, "you may not manage this modification approval policy")
+		return
+	}
+	if err := cli.Direct().Delete(c.Request.Context(), existing); err != nil {
+		fail(c, http.StatusInternalServerError, "deleting the modification approval policy: %s", err.Error())
+		return
+	}
+	audit.SetAuditInfo(c, audit.DeleteModificationApprovalPolicy, existing.Name, nil)
+	succeed(c, gin.H{"deleted": true, "name": existing.Name})
+}
+
+func decodePolicyBody(c *gin.Context, into interface{}) error {
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxModificationBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxModificationBodyBytes {
+		return fmt.Errorf("the policy body is larger than %d bytes", maxModificationBodyBytes)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(into); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("the body carries more than one JSON value")
+	}
+	return nil
+}

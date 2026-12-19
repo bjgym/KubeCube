@@ -89,6 +89,10 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	group.GET("/requests/:id", getAgentRequest)
 	group.POST("/requests/:id/await", awaitAgentRequest)
 	group.POST("/requests/:id/cancel", cancelAgentRequest)
+
+	// The request-only modification tools: each typed tool records one atomic
+	// change for a human, and never writes to the member cluster itself.
+	AddModificationRequestApisTo(group)
 }
 
 // relative turns a path from the contract package into one a group can register,

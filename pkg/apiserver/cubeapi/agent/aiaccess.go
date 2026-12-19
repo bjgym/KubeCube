@@ -138,9 +138,9 @@ type aiSessionView struct {
 }
 
 // aiAnalyzeTools is what the readonly analysis preset offers: session reads
-// and control, and the group's read tools. It deliberately omits validation and
-// submission, because those need a sandbox, and every sandbox write and direct
-// operation.
+// and control, and the group's read tools. It deliberately omits validation,
+// submission and the sandbox-only modification request tools, because those
+// need a sandbox, and every sandbox write and direct operation.
 //
 // The list is spelled out rather than derived so that a tool added to the
 // catalogue has to be classified into this preset explicitly; a new read tool
@@ -168,8 +168,9 @@ func aiAnalyzeTools() []appv1.ToolName {
 
 // aiSandboxTools is what the trial preset offers: every tool except the
 // direct-operation class. A sandbox session may write its own disposable copy
-// and submit a change request, but direct production operations stay outside
-// this preset whatever authorization an administrator writes.
+// and submit a change request or a modification request, but direct production
+// operations stay outside this preset whatever authorization an administrator
+// writes.
 func aiSandboxTools() []appv1.ToolName {
 	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
 	for _, name := range appv1.ToolNames() {

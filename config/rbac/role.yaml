@@ -93,6 +93,38 @@ rules:
 - apiGroups:
   - app.kubecube.io
   resources:
+  - modificationapprovalpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - modificationrequests
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
+  - modificationrequests/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - app.kubecube.io
+  resources:
   - permissionrequests
   verbs:
   - get

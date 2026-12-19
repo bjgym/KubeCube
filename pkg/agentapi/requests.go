@@ -24,8 +24,8 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
-// RequestKind is what kind of thing a receipt describes. The three exist
-// because an agent can leave three different records behind, and a caller that
+// RequestKind is what kind of thing a receipt describes. The four exist
+// because an agent can leave four different records behind, and a caller that
 // polls one has to know which it is holding.
 type RequestKind string
 
@@ -37,6 +37,11 @@ const (
 	// RequestKindChange is a change request: a validated change handed to a
 	// person to land.
 	RequestKindChange RequestKind = "ChangeRequest"
+
+	// RequestKindModification is a modification request: a typed change to one
+	// observed object, decided by the session's owner and then by the authority
+	// the approval policy names.
+	RequestKindModification RequestKind = "ModificationRequest"
 
 	// RequestKindSmoke is a smoke test: a Job inside the sandbox whose result
 	// arrives later.
@@ -134,6 +139,12 @@ func Terminal(kind RequestKind, phase string) bool {
 			return true
 		}
 		return false
+	case RequestKindModification:
+		switch phase {
+		case "Applied", "Rejected", "TimedOut", "Cancelled", "Failed", "Unknown":
+			return true
+		}
+		return false
 	case RequestKindSmoke:
 		switch phase {
 		case "Succeeded", "Failed", "Cancelled":
@@ -169,6 +180,17 @@ func WaitingOnFor(kind RequestKind, phase string) []string {
 			return []string{"lander"}
 		}
 		return []string{"reviewer"}
+	case RequestKindModification:
+		switch phase {
+		case "PendingAuthority":
+			return []string{"authority"}
+		case "Executing":
+			return []string{"execution"}
+		default:
+			// PendingUser, and the Pending a receipt reports before the controller
+			// writes a phase, both wait on the session's owner.
+			return []string{"owner"}
+		}
 	case RequestKindSmoke:
 		return []string{"platform"}
 	default:
@@ -179,7 +201,7 @@ func WaitingOnFor(kind RequestKind, phase string) []string {
 // KindOfID answers which kind of record one request id names, by the prefix the
 // platform names requests with.
 //
-// The id is the only thing a route receives, and the three kinds live in three
+// The id is the only thing a route receives, and the four kinds live in four
 // different objects, so the prefix is what says where to look. An id with no
 // known prefix names nothing this platform issued, which is answered as "not
 // found" rather than guessed at.
@@ -189,6 +211,8 @@ func KindOfID(id string) (RequestKind, bool) {
 		return RequestKindPermission, true
 	case hasPrefix(id, constants.RequestIDPrefixChange):
 		return RequestKindChange, true
+	case hasPrefix(id, constants.RequestIDPrefixModification):
+		return RequestKindModification, true
 	case hasPrefix(id, constants.RequestIDPrefixSmoke):
 		return RequestKindSmoke, true
 	default:
@@ -211,7 +235,7 @@ func (r Receipt) Validate() error {
 		return fmt.Errorf("a receipt with no id names no record to poll")
 	}
 	switch r.Kind {
-	case RequestKindPermission, RequestKindChange, RequestKindSmoke:
+	case RequestKindPermission, RequestKindChange, RequestKindModification, RequestKindSmoke:
 	default:
 		return fmt.Errorf("the receipt names the unknown kind %q", r.Kind)
 	}

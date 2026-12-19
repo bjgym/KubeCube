@@ -426,13 +426,17 @@ func validateTools(tools []appv1.ToolName) error {
 
 // defaultSessionTools is the tool list a session gets when it does not choose
 // one: every tool its mode can reach. A read-only session is not offered the
-// sandbox writes, because a list that named them would describe an ability the
-// mode refuses anyway.
+// sandbox writes, direct operations or modification request tools, because a
+// list that named them would describe an ability the mode refuses anyway;
+// propose_change and request_permission stay on it because a readonly session
+// may still propose a change and ask for scope.
 func defaultSessionTools(mode appv1.SessionMode) []appv1.ToolName {
 	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
 	for _, name := range appv1.ToolNames() {
 		if mode != appv1.SessionModeSandbox &&
-			(permission.ClassOf(name) == permission.ClassSandboxWrite || permission.ClassOf(name) == permission.ClassOperation) {
+			(permission.ClassOf(name) == permission.ClassSandboxWrite ||
+				permission.ClassOf(name) == permission.ClassOperation ||
+				permission.IsSandboxOnlyRequestTool(name)) {
 			continue
 		}
 		out = append(out, name)

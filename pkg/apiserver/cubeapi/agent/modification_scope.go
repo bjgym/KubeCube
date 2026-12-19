@@ -1,0 +1,304 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	clusterv1 "github.com/kubecube-io/kubecube/pkg/apis/cluster/v1"
+	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
+	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
+	cubeclients "github.com/kubecube-io/kubecube/pkg/clients"
+	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/ownership"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
+)
+
+// modificationTargetScope is the live tenancy location of one target
+// namespace. Authority is checked against it at the moment of the decision.
+type modificationTargetScope struct {
+	Tenant        string
+	Project       string
+	PlatformOwned bool
+}
+
+func (s modificationTargetScope) String() string {
+	if s.PlatformOwned {
+		return "platform-owned"
+	}
+	if s.Project != "" {
+		return s.Tenant + "/" + s.Project
+	}
+	return s.Tenant
+}
+
+// platformMemberClient returns the platform's direct client for one cluster.
+// The agent never receives this client or any content it reads.
+func platformMemberClient(cluster string) (client.Client, error) {
+	if cluster == "" {
+		return nil, fmt.Errorf("no cluster was given")
+	}
+	cli := cubeclients.Interface().Kubernetes(cluster)
+	if cli == nil {
+		return nil, fmt.Errorf("the cluster %q has no platform client", cluster)
+	}
+	return cli.Direct(), nil
+}
+
+func readMemberNamespace(ctx context.Context, cluster, namespace string) (*corev1.Namespace, error) {
+	cli, err := platformMemberClient(cluster)
+	if err != nil {
+		return nil, err
+	}
+	ns := &corev1.Namespace{}
+	if err := cli.Get(ctx, types.NamespacedName{Name: namespace}, ns); err != nil {
+		return nil, err
+	}
+	return ns, nil
+}
+
+func scopeOfMemberNamespace(ns *corev1.Namespace) (modificationTargetScope, error) {
+	if ns == nil {
+		return modificationTargetScope{}, fmt.Errorf("the target namespace was not read")
+	}
+	if reason := ownership.Inconsistency(ns.Labels); reason != "" {
+		return modificationTargetScope{}, fmt.Errorf("target namespace ownership is inconsistent: %s", reason)
+	}
+	if !ownership.Managed(ns) {
+		return modificationTargetScope{PlatformOwned: true}, nil
+	}
+	tenant, ok := ownership.TenantOf(ns)
+	if !ok || tenant == "" {
+		return modificationTargetScope{}, fmt.Errorf("target namespace is owned but names no tenant")
+	}
+	scope := modificationTargetScope{Tenant: tenant}
+	if project, ok := ownership.ProjectOf(ns); ok {
+		scope.Project = project
+	}
+	return scope, nil
+}
+
+func memberScope(ctx context.Context, cluster, namespace string) (modificationTargetScope, error) {
+	ns, err := readMemberNamespace(ctx, cluster, namespace)
+	if err != nil {
+		return modificationTargetScope{}, err
+	}
+	return scopeOfMemberNamespace(ns)
+}
+
+// sameModificationBoundary enforces the v1 target boundary: same cluster,
+// same tenant or both platform-owned. Cross-project within one tenant is allowed.
+func sameModificationBoundary(group, target modificationTargetScope) error {
+	if group.PlatformOwned != target.PlatformOwned {
+		return fmt.Errorf("the target is not in the same tenancy boundary as the session's group")
+	}
+	if group.PlatformOwned {
+		return nil
+	}
+	if group.Tenant == "" || target.Tenant == "" || group.Tenant != target.Tenant {
+		return fmt.Errorf("the target is outside the session group's tenant")
+	}
+	return nil
+}
+
+func modificationEnvironment(ctx context.Context, cluster, namespace string, nsLabels map[string]string, scope modificationTargetScope) appv1.Environment {
+	var projectLabels, clusterLabels map[string]string
+	cli, err := pivot()
+	if err != nil {
+		return resourcegroup.DeriveEnvironment(nsLabels)
+	}
+	if scope.Project != "" {
+		project := &tenantv1.Project{}
+		if err := cli.Direct().Get(ctx, types.NamespacedName{Name: scope.Project}, project); err == nil {
+			projectLabels = project.Labels
+		}
+	}
+	clusterObj := &clusterv1.Cluster{}
+	if err := cli.Direct().Get(ctx, types.NamespacedName{Name: cluster}, clusterObj); err == nil {
+		clusterLabels = clusterObj.Labels
+	}
+	return resourcegroup.DeriveEnvironment(nsLabels, projectLabels, clusterLabels)
+}
+
+func resolveModificationTarget(ctx context.Context, cluster string, target *appv1.ModificationTarget) (*unstructured.Unstructured, error) {
+	cli, err := platformMemberClient(cluster)
+	if err != nil {
+		return nil, err
+	}
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: target.Kind})
+	if err := cli.Get(ctx, types.NamespacedName{Namespace: target.Namespace, Name: target.Name}, obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func loadModificationPolicies(ctx context.Context) ([]appv1.ModificationApprovalPolicy, error) {
+	cli, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	list := &appv1.ModificationApprovalPolicyList{}
+	if err := cli.Direct().List(ctx, list, client.InNamespace(env.CubeNamespace())); err != nil {
+		return nil, fmt.Errorf("listing modification approval policies: %w", err)
+	}
+	return list.Items, nil
+}
+
+// authorizeModificationRBAC is the live member RBAC check for one exact tool
+// action. It is a variable so unit tests can supply the member's authorizer.
+var authorizeModificationRBAC = func(ctx context.Context, cluster, user, verb, group, version, resource, subresource, namespace string) (bool, error) {
+	if user == "" {
+		return false, fmt.Errorf("no user was given")
+	}
+	cli := cubeclients.Interface().Kubernetes(cluster)
+	if cli == nil || cli.ClientSet() == nil {
+		return false, fmt.Errorf("the cluster %q has no client set", cluster)
+	}
+	review := &authorizationv1.SubjectAccessReview{
+		Spec: authorizationv1.SubjectAccessReviewSpec{
+			User: user,
+			ResourceAttributes: &authorizationv1.ResourceAttributes{
+				Namespace:   namespace,
+				Verb:        verb,
+				Group:       group,
+				Version:     version,
+				Resource:    resource,
+				Subresource: subresource,
+			},
+		},
+	}
+	result, err := cli.ClientSet().AuthorizationV1().SubjectAccessReviews().Create(ctx, review, metav1.CreateOptions{})
+	if err != nil {
+		return false, err
+	}
+	return result.Status.Allowed, nil
+}
+
+func targetRBAC(ctx context.Context, cluster, user string, tool appv1.ToolName, kind, namespace string) (bool, error) {
+	verb, resource, subresource, err := modification.RBACAction(tool, kind)
+	if err != nil {
+		return false, err
+	}
+	return authorizeModificationRBAC(ctx, cluster, user, verb, modificationTargetGroup, modificationTargetVersion, resource, subresource, namespace)
+}
+
+const (
+	modificationTargetGroup   = "apps"
+	modificationTargetVersion = "v1"
+)
+
+// governsModificationTarget reports whether the user holds target governance.
+// Platform administrators govern only platform-owned targets; reviewer
+// bindings never count as authority for a modification request.
+func governsModificationTarget(user *userv1.User, scope modificationTargetScope) bool {
+	if user == nil {
+		return false
+	}
+	if scope.PlatformOwned {
+		if user.Status.PlatformAdmin {
+			return true
+		}
+		for _, binding := range user.Spec.ScopeBindings {
+			if binding.ScopeType == userv1.PlatformScope && binding.Role == constants.PlatformAdmin {
+				return true
+			}
+		}
+		return false
+	}
+	for _, binding := range user.Spec.ScopeBindings {
+		switch binding.ScopeType {
+		case userv1.TenantScope:
+			if scope.Tenant != "" && binding.ScopeName == scope.Tenant && binding.Role == constants.TenantAdmin {
+				return true
+			}
+		case userv1.ProjectScope:
+			if scope.Project != "" && binding.ScopeName == scope.Project && binding.Role == constants.ProjectAdmin {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// authorityForRequest checks the full authority rule: governance AND live RBAC
+// for the exact operation. The owner's own consent may count with only live
+// RBAC, which callers handle separately.
+func authorityForRequest(ctx context.Context, user *userv1.User, request *appv1.ModificationRequest, scope modificationTargetScope) (bool, string) {
+	if user == nil {
+		return false, "the caller is not a platform user"
+	}
+	if !governsModificationTarget(user, scope) {
+		if scope.PlatformOwned {
+			return false, "only a platform administrator may decide a platform-owned target"
+		}
+		return false, fmt.Sprintf("the target namespace %s belongs to no scope you govern", request.Spec.Target.Namespace)
+	}
+	allowed, err := targetRBAC(ctx, request.Spec.Target.Cluster, user.Name, request.Spec.Operation.Tool, request.Spec.Target.Kind, request.Spec.Target.Namespace)
+	if err != nil {
+		return false, fmt.Sprintf("the target RBAC could not be checked: %v", err)
+	}
+	if !allowed {
+		return false, "you do not hold the live modification RBAC for this exact target and operation"
+	}
+	return true, ""
+}
+
+func ownerCanExecute(ctx context.Context, request *appv1.ModificationRequest, owner string) (bool, string) {
+	allowed, err := targetRBAC(ctx, request.Spec.Target.Cluster, owner, request.Spec.Operation.Tool, request.Spec.Target.Kind, request.Spec.Target.Namespace)
+	if err != nil {
+		return false, fmt.Sprintf("the target RBAC could not be checked: %v", err)
+	}
+	if !allowed {
+		return false, "the session owner does not hold the live modification RBAC for this operation"
+	}
+	return true, ""
+}
+
+func targetScopeOfRequest(ctx context.Context, request *appv1.ModificationRequest) (modificationTargetScope, error) {
+	return memberScope(ctx, request.Spec.Target.Cluster, request.Spec.Target.Namespace)
+}
+
+func userByUIDOrName(ctx context.Context, name string) *userv1.User {
+	return callerUser(ctx, name)
+}
+
+func decisionDeadlineIsPast(deadline *metav1.Time) bool {
+	return deadline != nil && !time.Now().Before(deadline.Time)
+}
+
+func modificationNotFoundMessage(name string) string {
+	return fmt.Sprintf("modification request %q was not found", name)
+}
+
+func isNotFound(err error) bool {
+	return apierrors.IsNotFound(err)
+}

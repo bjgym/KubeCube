@@ -94,6 +94,110 @@ func TestAcceptedChangeReceiptAwaitsTheLander(t *testing.T) {
 	}
 }
 
+// A modification request records the deadline the approval stages share and the
+// stage it is at, so a receipt says who it waits for and when it stops being
+// answerable.
+func TestModificationRequestReceipt(t *testing.T) {
+	deadline := metav1.NewTime(time.Now().Add(10 * time.Minute).Truncate(time.Second))
+	stages := []struct {
+		phase     appv1.ModificationRequestPhase
+		waitingOn string
+	}{
+		{appv1.ModificationRequestPhasePendingUser, "owner"},
+		{appv1.ModificationRequestPhasePendingAuthority, "authority"},
+		{appv1.ModificationRequestPhaseExecuting, "execution"},
+	}
+
+	for _, stage := range stages {
+		request := &appv1.ModificationRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "mr-0001"},
+			Status: appv1.ModificationRequestStatus{
+				Phase:            stage.phase,
+				DecisionDeadline: &deadline,
+				Message:          "waiting for " + stage.waitingOn,
+			},
+		}
+
+		receipt := ReceiptOfModificationRequest(request)
+
+		if receipt.RequestID != "mr-0001" || receipt.Kind != agentapi.RequestKindModification {
+			t.Errorf("receipt names %q/%q, want mr-0001 as a modification request", receipt.RequestID, receipt.Kind)
+		}
+		if receipt.Phase != string(stage.phase) || receipt.Message != "waiting for "+stage.waitingOn {
+			t.Errorf("receipt phase/message = %q/%q, want the recorded stage", receipt.Phase, receipt.Message)
+		}
+		if receipt.NextAction != agentapi.ActionAwait {
+			t.Errorf("next action = %q, want await", receipt.NextAction)
+		}
+		if len(receipt.WaitingOn) != 1 || receipt.WaitingOn[0] != stage.waitingOn {
+			t.Errorf("WaitingOn(%q) = %v, want [%s]", stage.phase, receipt.WaitingOn, stage.waitingOn)
+		}
+		if receipt.ExpiresAt == nil || !receipt.ExpiresAt.Equal(deadline.Time) {
+			t.Errorf("expiresAt = %v, want the recorded decision deadline %v", receipt.ExpiresAt, deadline.Time)
+		}
+		if receipt.RetryAfterSeconds == nil || *receipt.RetryAfterSeconds != RetryAfterSeconds {
+			t.Errorf("retryAfterSeconds = %v, want %d", receipt.RetryAfterSeconds, RetryAfterSeconds)
+		}
+	}
+}
+
+// A modification request with no phase yet is pending at the owner's first
+// stage, and one that recorded no deadline carries no expiry.
+func TestModificationRequestReceiptDefaultsToPending(t *testing.T) {
+	receipt := ReceiptOfModificationRequest(&appv1.ModificationRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "mr-0001"},
+	})
+
+	if receipt.Phase != PendingPhase || receipt.NextAction != agentapi.ActionAwait {
+		t.Errorf("receipt = %+v, want a pending modification request", receipt)
+	}
+	if len(receipt.WaitingOn) != 1 || receipt.WaitingOn[0] != "owner" {
+		t.Errorf("waitingOn = %v, want the owner", receipt.WaitingOn)
+	}
+	if receipt.ExpiresAt != nil {
+		t.Errorf("expiresAt = %v, want none without a recorded deadline", receipt.ExpiresAt)
+	}
+}
+
+// A phase that ends the request stops suggesting a retry and names nobody.
+func TestTerminalModificationRequestReceiptIsDone(t *testing.T) {
+	deadline := metav1.NewTime(time.Now())
+	terminals := []appv1.ModificationRequestPhase{
+		appv1.ModificationRequestPhaseApplied,
+		appv1.ModificationRequestPhaseRejected,
+		appv1.ModificationRequestPhaseTimedOut,
+		appv1.ModificationRequestPhaseCancelled,
+		appv1.ModificationRequestPhaseFailed,
+		appv1.ModificationRequestPhaseUnknown,
+	}
+
+	for _, phase := range terminals {
+		request := &appv1.ModificationRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "mr-0001"},
+			Status: appv1.ModificationRequestStatus{
+				Phase:            phase,
+				DecisionDeadline: &deadline,
+				Message:          "ended",
+			},
+		}
+
+		receipt := ReceiptOfModificationRequest(request)
+
+		if receipt.NextAction != agentapi.ActionDone {
+			t.Errorf("receipt for %q = %+v, want done", phase, receipt)
+		}
+		if receipt.RetryAfterSeconds != nil {
+			t.Errorf("a terminal receipt for %q still suggests a retry after %d", phase, *receipt.RetryAfterSeconds)
+		}
+		if len(receipt.WaitingOn) != 0 {
+			t.Errorf("a terminal receipt for %q still waits on %v", phase, receipt.WaitingOn)
+		}
+		if receipt.Message != "ended" {
+			t.Errorf("message = %q, want the recorded message", receipt.Message)
+		}
+	}
+}
+
 func TestSmokeTestReceipt(t *testing.T) {
 	pending := ReceiptOfSmokeTest(appv1.SmokeTestRecord{Name: "st-0001"})
 	if pending.Kind != agentapi.RequestKindSmoke || pending.Phase != PendingPhase {

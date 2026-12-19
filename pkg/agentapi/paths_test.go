@@ -39,6 +39,7 @@ func TestPaths(t *testing.T) {
 		{name: "the change sets", path: ChangeSets(), want: constants.ApiPathRoot + "/agent/sandbox/changesets"},
 		{name: "the smoke tests", path: SmokeTests(), want: constants.ApiPathRoot + "/agent/sandbox/smoke-tests"},
 		{name: "the change requests", path: ChangeRequests(), want: constants.ApiPathRoot + "/agent/change-requests"},
+		{name: "the modification requests", path: ModificationRequests(), want: constants.ApiPathRoot + "/agent/modification-requests"},
 	}
 
 	for _, tt := range tests {
@@ -79,6 +80,31 @@ func TestObjectPaths(t *testing.T) {
 	}
 }
 
+// Every action is one path segment under the modification requests collection,
+// so the route table and the handlers can address one operation without
+// spelling its path themselves.
+func TestModificationRequestActionPaths(t *testing.T) {
+	tests := []struct {
+		action string
+		want   string
+	}{
+		{ModificationActionScale, constants.ApiPathRoot + "/agent/modification-requests/scale"},
+		{ModificationActionSetContainerImage, constants.ApiPathRoot + "/agent/modification-requests/set-container-image"},
+		{ModificationActionRestart, constants.ApiPathRoot + "/agent/modification-requests/restart"},
+		{ModificationActionDelete, constants.ApiPathRoot + "/agent/modification-requests/delete"},
+	}
+
+	for _, tt := range tests {
+		path, err := ModificationRequestAction(tt.action)
+		if err != nil {
+			t.Fatalf("ModificationRequestAction(%q): %v", tt.action, err)
+		}
+		if path != tt.want {
+			t.Errorf("ModificationRequestAction(%q) = %q, want %q", tt.action, path, tt.want)
+		}
+	}
+}
+
 // A name is escaped rather than pasted: a name with a slash in it would
 // otherwise add a segment and address something else entirely.
 func TestPathsEscapeWhatTheyCarry(t *testing.T) {
@@ -97,6 +123,14 @@ func TestPathsEscapeWhatTheyCarry(t *testing.T) {
 	if rollback != Prefix+"/sandbox/changesets/change%200001/rollback" {
 		t.Errorf("ChangeSetRollback = %q, want the name escaped", rollback)
 	}
+
+	action, err := ModificationRequestAction("scale/force")
+	if err != nil {
+		t.Fatalf("ModificationRequestAction: %v", err)
+	}
+	if action != Prefix+"/modification-requests/scale%2Fforce" {
+		t.Errorf("ModificationRequestAction = %q, want the action escaped", action)
+	}
 }
 
 // A path built without a segment addresses a collection where the caller meant
@@ -113,6 +147,9 @@ func TestPathsRefuseAnEmptySegment(t *testing.T) {
 	}
 	if path, err := ChangeSetRollback(""); err == nil {
 		t.Errorf("ChangeSetRollback = %q, want a refusal", path)
+	}
+	if path, err := ModificationRequestAction(""); err == nil {
+		t.Errorf("ModificationRequestAction = %q, want a refusal", path)
 	}
 }
 

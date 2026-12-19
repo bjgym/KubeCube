@@ -72,6 +72,46 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
+      path: /validate-app-kubecube-io-v1-modificationapprovalpolicy
+  failurePolicy: Fail
+  name: vmodificationapprovalpolicy.app.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - modificationapprovalpolicies
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-app-kubecube-io-v1-modificationrequest
+  failurePolicy: Fail
+  name: vmodificationrequest.app.kubecube.io
+  rules:
+  - apiGroups:
+    - app.kubecube.io
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - modificationrequests
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
       path: /validate-app-kubecube-io-v1-permissionrequest
   failurePolicy: Fail
   name: vpermissionrequest.kubecube.io

@@ -89,13 +89,15 @@ const (
 	// the owner's own.
 	AgentGroupPrefix = "kubecube:agent:"
 
-	// RequestIDPrefixPermission, RequestIDPrefixChange and RequestIDPrefixSmoke
-	// begin the names of the three kinds of request an agent can leave behind.
-	// The prefix is part of the name a receipt is addressed by, so a receipt can
-	// be checked against the kind it claims to be.
-	RequestIDPrefixPermission = "pr"
-	RequestIDPrefixChange     = "cr"
-	RequestIDPrefixSmoke      = "st"
+	// RequestIDPrefixPermission, RequestIDPrefixChange, RequestIDPrefixSmoke and
+	// RequestIDPrefixModification begin the names of the four kinds of request
+	// an agent can leave behind. The prefix is part of the name a receipt is
+	// addressed by, so a receipt can be checked against the kind it claims to
+	// be.
+	RequestIDPrefixPermission   = "pr"
+	RequestIDPrefixChange       = "cr"
+	RequestIDPrefixSmoke        = "st"
+	RequestIDPrefixModification = "mr"
 
 	// LabelSessionUID marks the objects that belong to one session. It is how a
 	// list of requests is narrowed to the session that made them, without

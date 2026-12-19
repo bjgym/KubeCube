@@ -359,6 +359,10 @@ func TestEnumValues(t *testing.T) {
 		{"request rejected", string(PermissionRequestPhaseRejected), "Rejected"},
 		{"request expired", string(PermissionRequestPhaseExpired), "Expired"},
 		{"request cancelled", string(PermissionRequestPhaseCancelled), "Cancelled"},
+		{"tool request scale", string(ToolRequestScaleWorkload), "request_scale_workload"},
+		{"tool request set image", string(ToolRequestSetContainerImage), "request_set_container_image"},
+		{"tool request restart", string(ToolRequestRestartWorkload), "request_restart_workload"},
+		{"tool request delete", string(ToolRequestDeleteWorkload), "request_delete_workload"},
 	}
 
 	for _, tt := range tests {
@@ -389,8 +393,8 @@ func TestAnEmptyEvidenceResultIsNotAPass(t *testing.T) {
 // the API server refuses before any code can explain why.
 func TestToolNamesCoverTheCatalogue(t *testing.T) {
 	names := ToolNames()
-	if len(names) != 24 {
-		t.Fatalf("len(ToolNames()) = %d, want the 24 tools the design names", len(names))
+	if len(names) != 28 {
+		t.Fatalf("len(ToolNames()) = %d, want the 28 tools the design names", len(names))
 	}
 
 	seen := make(map[ToolName]bool, len(names))
@@ -399,5 +403,33 @@ func TestToolNamesCoverTheCatalogue(t *testing.T) {
 			t.Errorf("%s is listed twice", name)
 		}
 		seen[name] = true
+	}
+
+	// The modification request tools belong to the submission group, directly
+	// after propose_change and before the agent environment.
+	start := -1
+	for i, name := range names {
+		if name == ToolProposeChange {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatal("ToolNames does not carry propose_change")
+	}
+	wantSubmission := []ToolName{
+		ToolProposeChange,
+		ToolRequestScaleWorkload,
+		ToolRequestSetContainerImage,
+		ToolRequestRestartWorkload,
+		ToolRequestDeleteWorkload,
+	}
+	if start+len(wantSubmission) > len(names) {
+		t.Fatalf("ToolNames ends before the submission group does")
+	}
+	for i, want := range wantSubmission {
+		if got := names[start+i]; got != want {
+			t.Errorf("ToolNames()[%d] = %s, want %s in the submission group", start+i, got, want)
+		}
 	}
 }

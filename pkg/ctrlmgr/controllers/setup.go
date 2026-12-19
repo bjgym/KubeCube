@@ -27,6 +27,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/binding"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/changerequest"
 	cluster "github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/cluster"
+	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/modificationrequest"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/permissionrequest"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/quota"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/controllers/resourcegroup"
@@ -57,6 +58,9 @@ func init() {
 	// advances a change request once enough people have approved it, and marks
 	// it applied once a person records landing it
 	setupFns["changerequest"] = changerequest.SetupWithManager
+	// times out an undecided modification request and marks a stale execution
+	// claim Unknown; it never executes a member write
+	setupFns["modificationrequest"] = modificationrequest.SetupWithManager
 }
 
 // SetupWithManager set up controllers into manager

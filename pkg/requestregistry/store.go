@@ -110,6 +110,19 @@ func (s *ClientStore) Lookup(ctx context.Context, scope Scope, id string) (agent
 		}
 		return ReceiptOfChangeRequest(request), true, nil
 
+	case agentapi.RequestKindModification:
+		request := &appv1.ModificationRequest{}
+		if err := s.Client.Get(ctx, types.NamespacedName{Namespace: scope.Namespace, Name: id}, request); err != nil {
+			if apierrors.IsNotFound(err) {
+				return agentapi.Receipt{}, false, nil
+			}
+			return agentapi.Receipt{}, false, err
+		}
+		if !belongsToSession(request.Spec.SessionRef, scope) {
+			return agentapi.Receipt{}, false, nil
+		}
+		return ReceiptOfModificationRequest(request), true, nil
+
 	case agentapi.RequestKindSmoke:
 		session := &appv1.AgentSession{}
 		key := types.NamespacedName{Namespace: scope.Namespace, Name: scope.SessionName}

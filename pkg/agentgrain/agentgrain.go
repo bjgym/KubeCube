@@ -81,13 +81,14 @@ type Address struct {
 // reads, the group reads and the resource reads that run on the stored member
 // credential. It deliberately omits:
 //
-//   - every sandbox write and propose_change: a grain has no sandbox namespace
-//     and the platform does not install a member-side webhook for one;
+//   - every sandbox write, propose_change and the modification request tools:
+//     a grain has no sandbox namespace and the platform does not install a
+//     member-side webhook for one;
 //   - validate_change: its handler requires a sandbox session, so on a readonly
 //     grain session it could never succeed;
-//   - the request_* tools: permission requests and approvals are not supported
-//     for a grain workspace in this version, and offering a tool whose route is
-//     disabled would be a clickable dead end.
+//   - request_permission and the receipt tools: permission requests and
+//     approvals are not supported for a grain workspace in this version, and
+//     offering a tool whose route is disabled would be a clickable dead end.
 var grainTools = []appv1.ToolName{
 	appv1.ToolListGroupResources,
 	appv1.ToolListPermissions,

@@ -112,6 +112,69 @@ func TestRequestPermissionNeedsNoAuthorization(t *testing.T) {
 	}
 }
 
+// The modification request tools are submissions: they write nothing, so no
+// authorization can name them, and a handler refuses one outside a sandbox
+// session. They are not session tools either, so a readonly session is not
+// offered them by default.
+func TestModificationRequestToolsAreSubmitAndNotAuthorizable(t *testing.T) {
+	want := []appv1.ToolName{
+		appv1.ToolRequestScaleWorkload,
+		appv1.ToolRequestSetContainerImage,
+		appv1.ToolRequestRestartWorkload,
+		appv1.ToolRequestDeleteWorkload,
+	}
+	got := SandboxOnlyRequestTools()
+	if len(got) != len(want) {
+		t.Fatalf("SandboxOnlyRequestTools() = %v, want the four modification request tools", got)
+	}
+	for i, name := range want {
+		if got[i] != name {
+			t.Errorf("SandboxOnlyRequestTools()[%d] = %s, want %s", i, got[i], name)
+		}
+		if class := ClassOf(name); class != ClassSubmit {
+			t.Errorf("ClassOf(%s) = %q, want %q", name, class, ClassSubmit)
+		}
+		if IsAuthorizable(name) {
+			t.Errorf("IsAuthorizable(%s) = true, want false: a modification request is decided by a human, not a grant", name)
+		}
+		if !IsSandboxOnlyRequestTool(name) {
+			t.Errorf("IsSandboxOnlyRequestTool(%s) = false, want true", name)
+		}
+		for _, listed := range AuthorizableTools() {
+			if listed == name {
+				t.Errorf("AuthorizableTools lists %s", name)
+			}
+		}
+		for _, listed := range SessionTools() {
+			if listed == name {
+				t.Errorf("SessionTools lists %s, but a readonly session may not submit a modification request", name)
+			}
+		}
+	}
+
+	// The returned list is a copy: a caller mutating it cannot change what the
+	// package reports next.
+	got[0] = appv1.ToolProposeChange
+	if SandboxOnlyRequestTools()[0] != appv1.ToolRequestScaleWorkload {
+		t.Error("SandboxOnlyRequestTools returned an aliased slice")
+	}
+
+	// Existing tools keep their classes: a readonly session may still propose a
+	// change and ask for scope.
+	if class := ClassOf(appv1.ToolProposeChange); class != ClassSubmit {
+		t.Errorf("ClassOf(propose_change) = %q, want %q", class, ClassSubmit)
+	}
+	if IsSandboxOnlyRequestTool(appv1.ToolProposeChange) {
+		t.Error("propose_change is classified as sandbox-only, and a readonly session may still propose a change")
+	}
+	if class := ClassOf(appv1.ToolRequestPermission); class != ClassSession {
+		t.Errorf("ClassOf(request_permission) = %q, want %q", class, ClassSession)
+	}
+	if IsSandboxOnlyRequestTool(appv1.ToolRequestPermission) {
+		t.Error("request_permission is classified as sandbox-only, and a fresh session must be able to ask for scope")
+	}
+}
+
 func TestParseKind(t *testing.T) {
 	tests := []struct {
 		in   string

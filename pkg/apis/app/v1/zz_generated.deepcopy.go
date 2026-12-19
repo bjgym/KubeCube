@@ -742,7 +742,7 @@ func (in *ModificationApprovalPolicySpec) DeepCopyInto(out *ModificationApproval
 	}
 	if in.AllowedTools != nil {
 		in, out := &in.AllowedTools, &out.AllowedTools
-		*out = make([]string, len(*in))
+		*out = make([]ToolName, len(*in))
 		copy(*out, *in)
 	}
 }

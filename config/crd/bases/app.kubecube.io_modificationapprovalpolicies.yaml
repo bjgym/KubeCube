@@ -58,6 +58,43 @@ spec:
                   not "allow all" on its own; the platform catalogue remains the outer
                   allowlist.
                 items:
+                  description: "ToolName is one MCP tool a session may be granted.
+                    \n The list is the whole catalogue: a tool a session asks for
+                    but this enum does not carry would be refused by the API server
+                    rather than by the code that checks it, which is the failure worth
+                    avoiding. The names are grouped the way the authorization rules
+                    read them — session control, group reads, sandbox writes, submission
+                    — because a session's allowlist is a subset of this one list whatever
+                    class each name belongs to."
+                  enum:
+                  - list_group_resources
+                  - list_permissions
+                  - describe_group
+                  - request_permission
+                  - get_request
+                  - list_requests
+                  - await_request
+                  - cancel_request
+                  - get_resource
+                  - list_resources
+                  - get_events
+                  - get_logs
+                  - render_member
+                  - validate_change
+                  - list_chart_versions
+                  - resource_apply
+                  - resource_delete
+                  - pod_exec
+                  - sandbox_apply
+                  - sandbox_rollback
+                  - run_smoke_test
+                  - destroy_sandbox
+                  - propose_change
+                  - request_scale_workload
+                  - request_set_container_image
+                  - request_restart_workload
+                  - request_delete_workload
+                  - agent_environment
                   type: string
                 type: array
               decisionTimeout:

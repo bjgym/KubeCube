@@ -62,6 +62,22 @@ func TestToolOf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	scale, err := agentapi.ModificationRequestAction(agentapi.ModificationActionScale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setImage, err := agentapi.ModificationRequestAction(agentapi.ModificationActionSetContainerImage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restart, err := agentapi.ModificationRequestAction(agentapi.ModificationActionRestart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remove, err := agentapi.ModificationRequestAction(agentapi.ModificationActionDelete)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cases := []struct {
 		method string
@@ -88,6 +104,10 @@ func TestToolOf(t *testing.T) {
 		{"POST", agentapi.SmokeTests(), appv1.ToolRunSmokeTest},
 		{"DELETE", agentapi.Sandbox(), appv1.ToolDestroySandbox},
 		{"POST", agentapi.ChangeRequests(), appv1.ToolProposeChange},
+		{"POST", scale, appv1.ToolRequestScaleWorkload},
+		{"POST", setImage, appv1.ToolRequestSetContainerImage},
+		{"POST", restart, appv1.ToolRequestRestartWorkload},
+		{"POST", remove, appv1.ToolRequestDeleteWorkload},
 	}
 
 	for _, tt := range cases {
@@ -98,6 +118,19 @@ func TestToolOf(t *testing.T) {
 
 	if got := ToolOf("GET", "/api/v1/cube/login"); got != "" {
 		t.Errorf("a console route named the tool %q", got)
+	}
+
+	// Only the four known actions name a tool. The bare collection and an
+	// unknown action are not tool calls, so the audit record ignores them rather
+	// than naming a tool nobody called.
+	for _, path := range []string{
+		agentapi.ModificationRequests(),
+		agentapi.ModificationRequests() + "/unknown",
+		agentapi.ModificationRequests() + "/scale/force",
+	} {
+		if got := ToolOf("POST", path); got != "" {
+			t.Errorf("ToolOf(POST %s) = %q, want none", path, got)
+		}
 	}
 }
 

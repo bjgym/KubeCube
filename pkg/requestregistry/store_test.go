@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
 
@@ -73,6 +74,20 @@ func permissionRequestOf(uid, name string) *appv1.PermissionRequest {
 		Spec: appv1.PermissionRequestSpec{
 			SessionRef: appv1.ObjectRef{Namespace: storeNamespace, Name: storeSession, UID: uid},
 			TTL:        &metav1.Duration{Duration: time.Hour},
+		},
+	}
+}
+
+func modificationRequestOf(uid, name string, phase appv1.ModificationRequestPhase) *appv1.ModificationRequest {
+	deadline := metav1.NewTime(time.Now().Add(10 * time.Minute).Truncate(time.Second))
+	return &appv1.ModificationRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: storeNamespace},
+		Spec: appv1.ModificationRequestSpec{
+			SessionRef: appv1.ObjectRef{Namespace: storeNamespace, Name: storeSession, UID: uid},
+		},
+		Status: appv1.ModificationRequestStatus{
+			Phase:            phase,
+			DecisionDeadline: &deadline,
 		},
 	}
 }
@@ -131,6 +146,40 @@ func TestStoreReadsAChangeRequest(t *testing.T) {
 	}
 }
 
+func TestStoreReadsAModificationRequest(t *testing.T) {
+	store := storeClient(t, modificationRequestOf(storeSessionID, "mr-0001", appv1.ModificationRequestPhasePendingAuthority))
+
+	receipt, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: storeSessionID, SessionName: storeSession,
+	}, "mr-0001")
+	if err != nil || !found {
+		t.Fatalf("Lookup = found:%v err:%v, want the request", found, err)
+	}
+	if receipt.Kind != agentapi.RequestKindModification || receipt.Phase != "PendingAuthority" {
+		t.Errorf("receipt = %+v, want a pending-authority modification request", receipt)
+	}
+	if len(receipt.WaitingOn) != 1 || receipt.WaitingOn[0] != "authority" {
+		t.Errorf("waitingOn = %v, want the authority", receipt.WaitingOn)
+	}
+	if receipt.ExpiresAt == nil {
+		t.Error("the recorded decision deadline did not become an expiry")
+	}
+}
+
+func TestStoreDoesNotReadAnotherSessionsModificationRequest(t *testing.T) {
+	store := storeClient(t, modificationRequestOf("uid-other", "mr-0001", appv1.ModificationRequestPhasePendingUser))
+
+	_, found, err := store.Lookup(context.Background(), Scope{
+		Namespace: storeNamespace, SessionUID: storeSessionID, SessionName: storeSession,
+	}, "mr-0001")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	if found {
+		t.Error("another session's modification request was readable")
+	}
+}
+
 // A smoke test is one entry in the asking session's status, so it is addressed
 // through the session rather than by a name of its own in the cluster.
 func TestStoreReadsASmokeTestRecord(t *testing.T) {
@@ -163,7 +212,7 @@ func TestStoreDoesNotReadASmokeTestOfAnotherSession(t *testing.T) {
 
 func TestStoreDoesNotReadAnUnknownId(t *testing.T) {
 	store := storeClient(t)
-	for _, id := range []string{"", "not-a-request", "pr-missing"} {
+	for _, id := range []string{"", "not-a-request", "pr-missing", "mr-missing"} {
 		if _, found, err := store.Lookup(context.Background(), Scope{Namespace: storeNamespace}, id); err != nil || found {
 			t.Errorf("Lookup(%q) = found:%v err:%v, want not found", id, found, err)
 		}

@@ -1,0 +1,595 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
+)
+
+const (
+	maxDecisionMessageRunes = 500
+	executionCallTimeout    = 20 * time.Second
+)
+
+type modificationFailure struct {
+	code    int
+	message string
+}
+
+func (e *modificationFailure) Error() string { return e.message }
+
+func modFail(code int, format string, args ...interface{}) error {
+	return &modificationFailure{code: code, message: fmt.Sprintf(format, args...)}
+}
+
+func writeModificationError(c *gin.Context, err error) {
+	var failure *modificationFailure
+	if errors.As(err, &failure) {
+		fail(c, failure.code, "%s", failure.message)
+		return
+	}
+	if apierrors.IsNotFound(err) {
+		fail(c, http.StatusNotFound, "the modification request was not found")
+		return
+	}
+	if apierrors.IsConflict(err) {
+		fail(c, http.StatusConflict, "the modification request changed concurrently; refresh and try again")
+		return
+	}
+	fail(c, http.StatusInternalServerError, "%s", err.Error())
+}
+
+// mutateModificationRequest performs one server-owned status transition with
+// optimistic concurrency. A final approval and its Executing claim are one
+// status update, so two final approvers can never both claim the execution.
+func mutateModificationRequest(ctx context.Context, namespace, name string, mutate func(*appv1.ModificationRequest) (bool, error)) (*appv1.ModificationRequest, bool, error) {
+	cli, err := pivot()
+	if err != nil {
+		return nil, false, err
+	}
+	var updated *appv1.ModificationRequest
+	claimed := false
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.ModificationRequest{}
+		if err := cli.Direct().Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, current); err != nil {
+			return err
+		}
+		claim, err := mutate(current)
+		if err != nil {
+			return err
+		}
+		if err := cli.Direct().Status().Update(ctx, current); err != nil {
+			return err
+		}
+		updated = current.DeepCopy()
+		claimed = claim
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return updated, claimed, nil
+}
+
+func expireModificationIfDue(request *appv1.ModificationRequest) bool {
+	if request.Status.DecisionDeadline == nil {
+		return false
+	}
+	if time.Now().Before(request.Status.DecisionDeadline.Time) {
+		return false
+	}
+	if request.Status.Phase != appv1.ModificationRequestPhasePendingUser && request.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
+		return false
+	}
+	request.Status.Phase = appv1.ModificationRequestPhaseTimedOut
+	request.Status.Message = "the decision deadline passed before the required approvals were reached"
+	request.Status.Execution = nil
+	return true
+}
+
+func isTerminalModificationPhase(phase appv1.ModificationRequestPhase) bool {
+	switch phase {
+	case appv1.ModificationRequestPhasePendingUser, appv1.ModificationRequestPhasePendingAuthority, appv1.ModificationRequestPhaseExecuting:
+		return false
+	default:
+		return true
+	}
+}
+
+func claimModificationExecution(request *appv1.ModificationRequest, executor string, now metav1.Time) {
+	request.Status.Phase = appv1.ModificationRequestPhaseExecuting
+	request.Status.Execution = &appv1.ModificationExecution{
+		AttemptUID: uuid.New().String(),
+		Executor:   executor,
+		StartedAt:  &now,
+	}
+	request.Status.Message = "the final approval claimed the one execution attempt"
+}
+
+func decodeDecisionBody(c *gin.Context, into interface{}, allowEmpty bool) error {
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 16<<10))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("the request carries no body")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(into); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDecisionMessage(message string) error {
+	if len([]rune(message)) > maxDecisionMessageRunes {
+		return fmt.Errorf("the message is longer than %d characters", maxDecisionMessageRunes)
+	}
+	return nil
+}
+
+type consentBody struct {
+	Decision appv1.ConsentDecision `json:"decision"`
+	Message  string                `json:"message"`
+}
+
+func (h *Handler) consentModificationRequest(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	body := &consentBody{}
+	if err := decodeDecisionBody(c, body, false); err != nil {
+		fail(c, http.StatusBadRequest, "the consent decision could not be read: %s", err.Error())
+		return
+	}
+	if body.Decision != appv1.ConsentDecisionApprove && body.Decision != appv1.ConsentDecisionReject {
+		fail(c, http.StatusBadRequest, "decision must be approve or reject")
+		return
+	}
+	if err := validateDecisionMessage(body.Message); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+	ctx := c.Request.Context()
+	request, claimed, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+		if expireModificationIfDue(req) {
+			return false, nil
+		}
+		if req.Status.Phase != appv1.ModificationRequestPhasePendingUser {
+			return false, modFail(http.StatusConflict, "the request is %s; owner consent is only accepted while PendingUser", req.Status.Phase)
+		}
+		if req.Status.Owner == "" || req.Status.Owner != caller {
+			return false, modFail(http.StatusForbidden, "only the session owner may consent to this request")
+		}
+		if req.Status.Consent != nil {
+			return false, modFail(http.StatusConflict, "the owner consent is already recorded")
+		}
+		now := metav1.Now()
+		if body.Decision == appv1.ConsentDecisionReject {
+			req.Status.Consent = &appv1.ConsentRecord{User: caller, Decision: appv1.ConsentDecisionReject, At: now, Digest: req.Spec.RequestDigest, Message: body.Message}
+			req.Status.Phase = appv1.ModificationRequestPhaseRejected
+			req.Status.Message = body.Message
+			if req.Status.Message == "" {
+				req.Status.Message = "the session owner rejected the modification request"
+			}
+			return false, nil
+		}
+		req.Status.Consent = &appv1.ConsentRecord{User: caller, Decision: appv1.ConsentDecisionApprove, At: now, Digest: req.Spec.RequestDigest, Message: body.Message}
+		eligible, why := ownerCanExecute(ctx, req, caller)
+		if eligible {
+			req.Status.Approvals = append(req.Status.Approvals, appv1.ApprovalRecord{User: caller, At: now, Digest: req.Spec.RequestDigest})
+		}
+		if eligible && len(req.Status.Approvals) >= req.Status.RequiredAuthorityApprovers {
+			claimModificationExecution(req, caller, now)
+			return true, nil
+		}
+		req.Status.Phase = appv1.ModificationRequestPhasePendingAuthority
+		reason := "InsufficientAuthority"
+		req.Status.Message = "the session owner lacks live target modification RBAC; authority approval is required"
+		if eligible {
+			reason = "QuorumNotMet"
+			req.Status.Message = "the session owner's approval counts; another distinct target authority is required"
+		} else if why != "" {
+			req.Status.Message = why
+		}
+		req.Status.Escalation = &appv1.EscalationRecord{Reason: reason, At: now}
+		return false, nil
+	})
+	if err != nil {
+		writeModificationError(c, err)
+		return
+	}
+	h.afterModificationDecision(c, caller, request, claimed, audit.ConsentModificationRequest)
+}
+
+func (h *Handler) approveModificationRequest(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+	ctx := c.Request.Context()
+	request, claimed, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+		if expireModificationIfDue(req) {
+			return false, nil
+		}
+		if req.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
+			if req.Status.Phase == appv1.ModificationRequestPhasePendingUser {
+				return false, modFail(http.StatusConflict, "the session owner has not consented; an authority may not approve before that")
+			}
+			return false, modFail(http.StatusConflict, "the request is %s and cannot be approved", req.Status.Phase)
+		}
+		if req.Status.Consent == nil || req.Status.Consent.Decision != appv1.ConsentDecisionApprove {
+			return false, modFail(http.StatusConflict, "the session owner has not approved this request")
+		}
+		user := callerUser(ctx, caller)
+		if user == nil {
+			return false, modFail(http.StatusForbidden, "the caller is not a platform user")
+		}
+		scope, err := targetScopeOfRequest(ctx, req)
+		if err != nil {
+			return false, modFail(http.StatusServiceUnavailable, "the target scope could not be read: %s", err.Error())
+		}
+		eligible, why := authorityForRequest(ctx, user, req, scope)
+		if !eligible {
+			return false, modFail(http.StatusForbidden, "%s", why)
+		}
+		for _, approval := range req.Status.Approvals {
+			if approval.User == caller {
+				return false, modFail(http.StatusConflict, "you have already approved this request")
+			}
+		}
+		now := metav1.Now()
+		req.Status.Approvals = append(req.Status.Approvals, appv1.ApprovalRecord{User: caller, At: now, Digest: req.Spec.RequestDigest})
+		if len(req.Status.Approvals) >= req.Status.RequiredAuthorityApprovers {
+			claimModificationExecution(req, caller, now)
+			return true, nil
+		}
+		remaining := req.Status.RequiredAuthorityApprovers - len(req.Status.Approvals)
+		req.Status.Message = fmt.Sprintf("approval recorded; %d more distinct authority approver(s) required", remaining)
+		return false, nil
+	})
+	if err != nil {
+		writeModificationError(c, err)
+		return
+	}
+	h.afterModificationDecision(c, caller, request, claimed, audit.ApproveModificationRequest)
+}
+
+func (h *Handler) rejectModificationRequest(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	body := &struct {
+		Message string `json:"message"`
+	}{}
+	if err := decodeDecisionBody(c, body, true); err != nil {
+		fail(c, http.StatusBadRequest, "the rejection could not be read: %s", err.Error())
+		return
+	}
+	if err := validateDecisionMessage(body.Message); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+	ctx := c.Request.Context()
+	request, claimed, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+		if expireModificationIfDue(req) {
+			return false, nil
+		}
+		if req.Status.Phase == appv1.ModificationRequestPhasePendingUser {
+			if req.Status.Owner != caller {
+				return false, modFail(http.StatusForbidden, "only the session owner may reject before authority approval")
+			}
+			now := metav1.Now()
+			req.Status.Consent = &appv1.ConsentRecord{User: caller, Decision: appv1.ConsentDecisionReject, At: now, Digest: req.Spec.RequestDigest, Message: body.Message}
+			req.Status.Phase = appv1.ModificationRequestPhaseRejected
+			req.Status.Message = body.Message
+			if req.Status.Message == "" {
+				req.Status.Message = "the session owner rejected the modification request"
+			}
+			return false, nil
+		}
+		if req.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
+			return false, modFail(http.StatusConflict, "the request is %s and cannot be rejected now", req.Status.Phase)
+		}
+		user := callerUser(ctx, caller)
+		if user == nil {
+			return false, modFail(http.StatusForbidden, "the caller is not a platform user")
+		}
+		scope, err := targetScopeOfRequest(ctx, req)
+		if err != nil {
+			return false, modFail(http.StatusServiceUnavailable, "the target scope could not be read: %s", err.Error())
+		}
+		eligible, why := authorityForRequest(ctx, user, req, scope)
+		if !eligible {
+			return false, modFail(http.StatusForbidden, "%s", why)
+		}
+		if userAlreadyInApprovals(req, caller) {
+			return false, modFail(http.StatusConflict, "you have already approved this request and cannot now reject it")
+		}
+		req.Status.Phase = appv1.ModificationRequestPhaseRejected
+		req.Status.Message = body.Message
+		if req.Status.Message == "" {
+			req.Status.Message = "a target authority rejected the modification request"
+		}
+		return false, nil
+	})
+	if err != nil {
+		writeModificationError(c, err)
+		return
+	}
+	h.afterModificationDecision(c, caller, request, claimed, audit.RejectModificationRequest)
+}
+
+func (h *Handler) cancelModificationRequest(c *gin.Context) {
+	caller, ok := requireCaller(c)
+	if !ok {
+		return
+	}
+	body := &struct {
+		Message string `json:"message"`
+	}{}
+	if err := decodeDecisionBody(c, body, true); err != nil {
+		fail(c, http.StatusBadRequest, "the cancellation could not be read: %s", err.Error())
+		return
+	}
+	namespace, name := c.Param("namespace"), c.Param("name")
+	ctx := c.Request.Context()
+	request, _, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+		if expireModificationIfDue(req) {
+			return false, nil
+		}
+		if req.Status.Phase != appv1.ModificationRequestPhasePendingUser && req.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
+			return false, modFail(http.StatusConflict, "the request is %s and cannot be cancelled", req.Status.Phase)
+		}
+		allowed := req.Status.Owner == caller
+		if !allowed && req.Status.Phase == appv1.ModificationRequestPhasePendingAuthority {
+			user := callerUser(ctx, caller)
+			if user != nil {
+				if scope, err := targetScopeOfRequest(ctx, req); err == nil {
+					eligible, _ := authorityForRequest(ctx, user, req, scope)
+					allowed = eligible && !userAlreadyInApprovals(req, caller)
+				}
+			}
+		}
+		if !allowed {
+			return false, modFail(http.StatusForbidden, "only the session owner or an eligible target authority may cancel this request")
+		}
+		req.Status.Phase = appv1.ModificationRequestPhaseCancelled
+		req.Status.Message = body.Message
+		if req.Status.Message == "" {
+			req.Status.Message = "the modification request was withdrawn before execution"
+		}
+		return false, nil
+	})
+	if err != nil {
+		writeModificationError(c, err)
+		return
+	}
+	h.afterModificationDecision(c, caller, request, false, audit.CancelModificationRequest)
+}
+
+func (h *Handler) afterModificationDecision(c *gin.Context, caller string, request *appv1.ModificationRequest, claimed bool, event *audit.EventInfo) {
+	if request == nil {
+		fail(c, http.StatusInternalServerError, "the modification request was not read back")
+		return
+	}
+	if claimed {
+		result := executeModificationRequest(request)
+		finished, err := finishModificationExecution(request, result)
+		if err != nil {
+			clog.Warn("modification request %s/%s: recording execution result: %v", request.Namespace, request.Name, err)
+		} else if finished != nil {
+			request = finished
+		}
+		requestregistry.Notify(request.Name)
+		_ = event
+		c = audit.SetAuditInfo(c, audit.ExecuteModificationRequest, request.Name, nil)
+	}
+	if request.Name == "" {
+		return
+	}
+	current, err := h.getModificationRequestFor(c.Request.Context(), request.Namespace, request.Name)
+	if err != nil {
+		writeModificationError(c, err)
+		return
+	}
+	view, visible := modificationViewOf(c.Request.Context(), caller, current)
+	if !visible {
+		fail(c, http.StatusForbidden, "you have no relation to this modification request")
+		return
+	}
+	if !claimed && event != nil {
+		c = audit.SetAuditInfo(c, event, request.Name, nil)
+	}
+	succeed(c, view)
+}
+
+func finishModificationExecution(request *appv1.ModificationRequest, result modificationExecutionResult) (*appv1.ModificationRequest, error) {
+	cli, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	var finished *appv1.ModificationRequest
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.ModificationRequest{}
+		if err := cli.Direct().Get(context.Background(), types.NamespacedName{Namespace: request.Namespace, Name: request.Name}, current); err != nil {
+			return err
+		}
+		if current.Status.Phase != appv1.ModificationRequestPhaseExecuting || current.Status.Execution == nil ||
+			current.Status.Execution.AttemptUID != result.AttemptUID {
+			return fmt.Errorf("execution attempt %s no longer owns the request", result.AttemptUID)
+		}
+		now := metav1.Now()
+		current.Status.Phase = result.Phase
+		current.Status.Execution.FinishedAt = &now
+		outcome := result.Outcome
+		current.Status.Execution.Outcome = outcome
+		current.Status.Execution.Message = result.Message
+		current.Status.Execution.MemberRequestUID = result.MemberRequestUID
+		current.Status.Message = result.Message
+		if err := cli.Direct().Status().Update(context.Background(), current); err != nil {
+			return err
+		}
+		finished = current.DeepCopy()
+		return nil
+	})
+	return finished, err
+}
+
+type modificationExecutionResult struct {
+	AttemptUID       string
+	Phase            appv1.ModificationRequestPhase
+	Outcome          appv1.ModificationExecutionOutcome
+	Message          string
+	MemberRequestUID string
+}
+
+func executeModificationRequest(request *appv1.ModificationRequest) modificationExecutionResult {
+	result := modificationExecutionResult{
+		Phase:   appv1.ModificationRequestPhaseFailed,
+		Outcome: appv1.ModificationExecutionOutcomeFailed,
+	}
+	if request.Status.Execution == nil {
+		result.Message = "the execution attempt has no claim record"
+		return result
+	}
+	result.AttemptUID = request.Status.Execution.AttemptUID
+	executor := request.Status.Execution.Executor
+	ctx, cancel := context.WithTimeout(context.Background(), executionCallTimeout)
+	defer cancel()
+
+	target := request.Spec.Target
+	object, err := resolveModificationTarget(ctx, target.Cluster, &target)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			result.Message = "TARGET_CHANGED: the target object no longer exists"
+		} else {
+			result.Message = "TARGET_CHANGED: reading the target before execution failed: " + err.Error()
+		}
+		return result
+	}
+	if string(object.GetUID()) != target.UID || object.GetResourceVersion() != target.ResourceVersion {
+		result.Message = "TARGET_CHANGED: the target UID or resourceVersion no longer matches the approved request"
+		return result
+	}
+	allowed, err := targetRBAC(ctx, target.Cluster, executor, request.Spec.Operation.Tool, target.Kind, target.Namespace)
+	if err != nil {
+		result.Message = "live executor RBAC could not be checked: " + err.Error()
+		return result
+	}
+	if !allowed {
+		result.Message = "the final approver no longer holds live modification RBAC for this operation"
+		return result
+	}
+
+	access, err := memberAccessFor(target.Cluster, executor, "")
+	if err != nil {
+		result.Message = "building the member executor client: " + err.Error()
+		return result
+	}
+	gvr, err := modification.ResourceForKind(target.Kind)
+	if err != nil {
+		result.Message = err.Error()
+		return result
+	}
+	result.MemberRequestUID = uuid.New().String()
+
+	if request.Spec.Operation.Tool == appv1.ToolRequestDeleteWorkload {
+		preconditions, propagation := modification.DeletePreconditions(target)
+		err = access.dynamic.Resource(gvr).Namespace(target.Namespace).Delete(ctx, target.Name, metav1.DeleteOptions{
+			Preconditions:     preconditions,
+			PropagationPolicy: propagation,
+		})
+	} else {
+		patch, patchErr := modification.BuildPatch(request.Spec.Operation.Tool, request.Spec.Operation, target, object, request.Name)
+		if patchErr != nil {
+			result.Message = "the single patch could not be built: " + patchErr.Error()
+			return result
+		}
+		_, err = access.dynamic.Resource(gvr).Namespace(target.Namespace).Patch(ctx, target.Name, types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "kubecube-modification"})
+	}
+	return classifyModificationExecution(result, executor, err)
+}
+
+func classifyModificationExecution(result modificationExecutionResult, executor string, err error) modificationExecutionResult {
+	if err == nil {
+		result.Phase = appv1.ModificationRequestPhaseApplied
+		result.Outcome = appv1.ModificationExecutionOutcomeApplied
+		result.Message = "member write by " + executor + " was accepted by Kubernetes; rollout or dependent completion is not claimed"
+		return result
+	}
+	if isDefiniteMemberRefusal(err) {
+		result.Phase = appv1.ModificationRequestPhaseFailed
+		result.Outcome = appv1.ModificationExecutionOutcomeFailed
+		result.Message = "the member write definitely failed: " + err.Error()
+		return result
+	}
+	result.Phase = appv1.ModificationRequestPhaseUnknown
+	result.Outcome = appv1.ModificationExecutionOutcomeUnknown
+	result.Message = "the member write outcome is unknown; inspect the target and submit a fresh request if needed: " + err.Error()
+	return result
+}
+
+func isDefiniteMemberRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch {
+	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err), apierrors.IsBadRequest(err),
+		apierrors.IsInvalid(err), apierrors.IsNotFound(err), apierrors.IsAlreadyExists(err),
+		apierrors.IsConflict(err), apierrors.IsMethodNotSupported(err),
+		apierrors.IsNotAcceptable(err), apierrors.IsRequestEntityTooLargeError(err):
+		return true
+	case apierrors.IsTimeout(err), apierrors.IsServerTimeout(err), apierrors.IsInternalError(err),
+		apierrors.IsServiceUnavailable(err), apierrors.IsTooManyRequests(err):
+		return false
+	default:
+		return false
+	}
+}

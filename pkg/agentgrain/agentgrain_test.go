@@ -278,6 +278,10 @@ func TestGrainSessionToolsExcludeWritesAndRequests(t *testing.T) {
 		appv1.ToolRunSmokeTest,
 		appv1.ToolDestroySandbox,
 		appv1.ToolProposeChange,
+		appv1.ToolRequestScaleWorkload,
+		appv1.ToolRequestSetContainerImage,
+		appv1.ToolRequestRestartWorkload,
+		appv1.ToolRequestDeleteWorkload,
 		appv1.ToolValidateChange,
 		appv1.ToolRequestPermission,
 		appv1.ToolGetRequest,
@@ -303,6 +307,17 @@ func TestGrainSessionToolsExcludeWritesAndRequests(t *testing.T) {
 	disallowed := GrainDisallowedTools([]appv1.ToolName{appv1.ToolGetResource, appv1.ToolSandboxApply, appv1.ToolProposeChange})
 	if len(disallowed) != 2 || disallowed[0] != appv1.ToolSandboxApply || disallowed[1] != appv1.ToolProposeChange {
 		t.Errorf("GrainDisallowedTools = %v, want the two write/submit tools", disallowed)
+	}
+
+	// A grain has no sandbox, so every modification request tool is refused.
+	requests := GrainDisallowedTools([]appv1.ToolName{
+		appv1.ToolRequestScaleWorkload,
+		appv1.ToolRequestSetContainerImage,
+		appv1.ToolRequestRestartWorkload,
+		appv1.ToolRequestDeleteWorkload,
+	})
+	if len(requests) != 4 {
+		t.Errorf("GrainDisallowedTools(modification requests) = %v, want all four refused", requests)
 	}
 }
 

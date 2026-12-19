@@ -1,0 +1,502 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/util/retry"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
+	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+)
+
+const (
+	maxModificationReasonBytes = 500
+	maxModificationBodyBytes   = 64 << 10
+	maxModificationKeyLength   = 128
+)
+
+type modificationSubmission struct {
+	Namespace        string           `json:"namespace"`
+	APIVersion       string           `json:"apiVersion"`
+	Kind             string           `json:"kind"`
+	Name             string           `json:"name"`
+	Replicas         *int32           `json:"replicas,omitempty"`
+	Container        string           `json:"container,omitempty"`
+	Image            string           `json:"image,omitempty"`
+	Reason           string           `json:"reason"`
+	RequestedTimeout *metav1.Duration `json:"requestedTimeout,omitempty"`
+	IdempotencyKey   string           `json:"idempotencyKey"`
+}
+
+type modificationSubmissionDigest struct {
+	Tool             appv1.ToolName   `json:"tool"`
+	Namespace        string           `json:"namespace"`
+	APIVersion       string           `json:"apiVersion"`
+	Kind             string           `json:"kind"`
+	Name             string           `json:"name"`
+	Replicas         *int32           `json:"replicas,omitempty"`
+	Container        string           `json:"container,omitempty"`
+	Image            string           `json:"image,omitempty"`
+	Reason           string           `json:"reason"`
+	RequestedTimeout *metav1.Duration `json:"requestedTimeout,omitempty"`
+	IdempotencyKey   string           `json:"idempotencyKey"`
+}
+
+var modificationRoutes = []struct {
+	action string
+	tool   appv1.ToolName
+}{
+	{"scale", appv1.ToolRequestScaleWorkload},
+	{"set-container-image", appv1.ToolRequestSetContainerImage},
+	{"restart", appv1.ToolRequestRestartWorkload},
+	{"delete", appv1.ToolRequestDeleteWorkload},
+}
+
+// AddModificationRequestApisTo registers the four request-only tools. Each
+// tool has its own route so the agent audit middleware attributes the exact tool
+// without trusting a body field.
+func AddModificationRequestApisTo(group *gin.RouterGroup) {
+	for _, route := range modificationRoutes {
+		path, err := agentapi.ModificationRequestAction(route.action)
+		if err != nil {
+			continue
+		}
+		tool := route.tool
+		group.POST(relative(path), func(c *gin.Context) {
+			submitModificationRequest(c, tool)
+		})
+	}
+}
+
+func decodeModificationSubmission(c *gin.Context, into *modificationSubmission) error {
+	decoder := json.NewDecoder(io.LimitReader(c.Request.Body, maxModificationBodyBytes+1))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(into); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("the body carries more than one JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func validateModificationSubmission(tool appv1.ToolName, sub *modificationSubmission) (appv1.ModificationOperation, error) {
+	if !modification.IsRequestTool(tool) {
+		return appv1.ModificationOperation{}, fmt.Errorf("the tool %q is not a request-only modification tool", tool)
+	}
+	if sub.Namespace == "" || sub.Name == "" {
+		return appv1.ModificationOperation{}, fmt.Errorf("the target must name a namespace and an object")
+	}
+	if errs := validation.IsDNS1123Label(sub.Namespace); len(errs) > 0 {
+		return appv1.ModificationOperation{}, fmt.Errorf("the target namespace %q is not valid: %s", sub.Namespace, strings.Join(errs, "; "))
+	}
+	if errs := validation.IsDNS1123Subdomain(sub.Name); len(errs) > 0 {
+		return appv1.ModificationOperation{}, fmt.Errorf("the target name %q is not valid: %s", sub.Name, strings.Join(errs, "; "))
+	}
+	if strings.TrimSpace(sub.Reason) == "" {
+		return appv1.ModificationOperation{}, fmt.Errorf("a modification submission needs a reason")
+	}
+	if utf8.RuneCountInString(sub.Reason) > maxModificationReasonBytes {
+		return appv1.ModificationOperation{}, fmt.Errorf("the reason is longer than %d characters", maxModificationReasonBytes)
+	}
+	if sub.IdempotencyKey == "" || len(sub.IdempotencyKey) > maxModificationKeyLength {
+		return appv1.ModificationOperation{}, fmt.Errorf("an idempotencyKey between 1 and %d characters is required", maxModificationKeyLength)
+	}
+	if sub.RequestedTimeout != nil {
+		if sub.RequestedTimeout.Duration <= 0 {
+			return appv1.ModificationOperation{}, fmt.Errorf("requestedTimeout must be positive")
+		}
+		if sub.RequestedTimeout.Duration > modification.MaxDecisionTimeout {
+			return appv1.ModificationOperation{}, fmt.Errorf("requestedTimeout must not exceed %s", modification.MaxDecisionTimeout)
+		}
+	}
+	operation := appv1.ModificationOperation{
+		Tool:      tool,
+		Version:   modification.ToolVersion,
+		Replicas:  sub.Replicas,
+		Container: sub.Container,
+		Image:     sub.Image,
+	}
+	if err := modification.ValidateOperation(operation); err != nil {
+		return appv1.ModificationOperation{}, err
+	}
+	if err := modification.ValidateTargetRef(tool, appv1.ModificationTarget{
+		Namespace:  sub.Namespace,
+		APIVersion: sub.APIVersion,
+		Kind:       sub.Kind,
+		Name:       sub.Name,
+	}); err != nil {
+		return appv1.ModificationOperation{}, err
+	}
+	return operation, nil
+}
+
+func modificationArgsDigest(tool appv1.ToolName, sub *modificationSubmission) (string, error) {
+	return agentapi.ArgsDigest(modificationSubmissionDigest{
+		Tool: tool, Namespace: sub.Namespace, APIVersion: sub.APIVersion, Kind: sub.Kind, Name: sub.Name,
+		Replicas: sub.Replicas, Container: sub.Container, Image: sub.Image, Reason: sub.Reason,
+		RequestedTimeout: sub.RequestedTimeout, IdempotencyKey: sub.IdempotencyKey,
+	})
+}
+
+// submitModificationRequest is the agent-facing path. It records one typed
+// operation for a human; it never calls the member write API.
+func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	if session.Status.Phase != appv1.SessionPhaseReady {
+		fail(c, http.StatusConflict, "the session is %s, and a modification is proposed from a %s session", session.Status.Phase, appv1.SessionPhaseReady)
+		return
+	}
+	if session.Spec.Mode != appv1.SessionModeSandbox {
+		fail(c, http.StatusForbidden, "modification requests require a sandbox session; a readonly session cannot submit them")
+		return
+	}
+	if !sessionHasTool(session, tool) {
+		fail(c, http.StatusForbidden, "the session is not granted the tool %s", tool)
+		return
+	}
+	if _, grain := agentgrain.GrainManagedNamespace(session.Spec.GroupRef.Cluster); grain {
+		fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support modification requests")
+		return
+	}
+
+	sub := &modificationSubmission{}
+	if err := decodeModificationSubmission(c, sub); err != nil {
+		fail(c, http.StatusBadRequest, "the modification request could not be read: %s", err.Error())
+		return
+	}
+	operation, err := validateModificationSubmission(tool, sub)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	argsDigest, err := modificationArgsDigest(tool, sub)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "hashing the submission: %s", err.Error())
+		return
+	}
+	name, err := agentapi.RequestName(constants.RequestIDPrefixModification, string(session.UID), sub.IdempotencyKey)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	cli, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	// A retry must be answered from the record it reserved before any live
+	// target read: the target may have moved on since the first submission.
+	ctx := c.Request.Context()
+	existing := &appv1.ModificationRequest{}
+	if err := cli.Direct().Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: name}, existing); err == nil {
+		initialized, err := reconcileExistingModification(ctx, cli, &session, existing, argsDigest)
+		if err != nil {
+			failModificationSubmit(c, err)
+			return
+		}
+		succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
+		return
+	} else if !apierrors.IsNotFound(err) {
+		fail(c, http.StatusInternalServerError, "reading the idempotent modification record: %s", err.Error())
+		return
+	}
+
+	target := appv1.ModificationTarget{
+		Cluster:    session.Spec.GroupRef.Cluster,
+		APIVersion: sub.APIVersion,
+		Kind:       sub.Kind,
+		Namespace:  sub.Namespace,
+		Name:       sub.Name,
+	}
+	if err := modification.ValidateTargetRef(tool, target); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	targetNS, err := readMemberNamespace(ctx, target.Cluster, target.Namespace)
+	if err != nil {
+		failTargetRead(c, err)
+		return
+	}
+	targetScope, err := scopeOfMemberNamespace(targetNS)
+	if err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return
+	}
+	groupNS, err := readMemberNamespace(ctx, target.Cluster, session.Spec.GroupRef.Namespace)
+	if err != nil {
+		failTargetRead(c, err)
+		return
+	}
+	groupScope, err := scopeOfMemberNamespace(groupNS)
+	if err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return
+	}
+	if err := sameModificationBoundary(groupScope, targetScope); err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return
+	}
+
+	policies, err := loadModificationPolicies(ctx)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	owner := session.Spec.Owner.User
+	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
+		Owner: owner, Tenant: targetScope.Tenant, Project: targetScope.Project,
+	})
+	if !modification.AllowedTool(tool, resolution) {
+		fail(c, http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", tool)
+		return
+	}
+
+	object, err := resolveModificationTarget(ctx, target.Cluster, &target)
+	if err != nil {
+		failTargetRead(c, err)
+		return
+	}
+	target.UID = string(object.GetUID())
+	target.ResourceVersion = object.GetResourceVersion()
+	if target.UID == "" || target.ResourceVersion == "" {
+		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
+		return
+	}
+	preview, err := modification.BuildPreview(tool, operation, target, object, name)
+	if err != nil {
+		fail(c, http.StatusConflict, "%s", err.Error())
+		return
+	}
+	requestDigest, err := modification.RequestDigest(name, target, operation, preview, sub.RequestedTimeout)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "hashing the modification request: %s", err.Error())
+		return
+	}
+	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
+	status := initialModificationStatus(time.Now(), owner, environment, resolution, sub.RequestedTimeout)
+
+	request := &appv1.ModificationRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: session.Namespace},
+		Spec: appv1.ModificationRequestSpec{
+			SessionRef:       appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+			GroupRef:         session.Spec.GroupRef,
+			Target:           target,
+			Operation:        operation,
+			Preview:          preview,
+			Reason:           sub.Reason,
+			RequestDigest:    requestDigest,
+			RequestedTimeout: sub.RequestedTimeout,
+			IdempotencyKey:   sub.IdempotencyKey,
+			ArgsDigest:       argsDigest,
+		},
+	}
+
+	// A CRD with a status subresource ignores status on create. Create the
+	// immutable record first, then write its initial status; a retry that finds
+	// the empty-status record initializes it rather than creating a second one.
+	if err := cli.Direct().Create(ctx, request); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			existing = &appv1.ModificationRequest{}
+			if getErr := cli.Direct().Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: name}, existing); getErr != nil {
+				fail(c, http.StatusInternalServerError, "reading the modification record after a concurrent create: %s", getErr.Error())
+				return
+			}
+			initialized, err := reconcileExistingModification(ctx, cli, &session, existing, argsDigest)
+			if err != nil {
+				failModificationSubmit(c, err)
+				return
+			}
+			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
+			return
+		}
+		fail(c, http.StatusInternalServerError, "creating the modification request: %s", err.Error())
+		return
+	}
+	request.Status = status
+	if err := cli.Direct().Status().Update(ctx, request); err != nil {
+		// A concurrent initializer may have finished first. Answer from the
+		// record if it now has a phase; otherwise fail closed.
+		latest := &appv1.ModificationRequest{}
+		if getErr := cli.Direct().Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: name}, latest); getErr == nil &&
+			latest.Spec.SessionRef.UID == string(session.UID) && agentapi.SameSubmission(latest.Spec.ArgsDigest, argsDigest) && latest.Status.Phase != "" {
+			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(latest))
+			return
+		}
+		fail(c, http.StatusInternalServerError, "writing the initial modification status: %s", err.Error())
+		return
+	}
+	requestregistry.Notify(name)
+	audit.SetAuditInfo(c, audit.CreateModificationRequest, name, nil)
+	succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(request))
+}
+
+// initialModificationStatus builds the one status the API writes immediately
+// after creating the record. The base time lets a retry that completes an
+// empty-status record keep a deadline derived from when the record was filed.
+func initialModificationStatus(base time.Time, owner string, environment appv1.Environment, resolution modification.PolicyResolution, requested *metav1.Duration) appv1.ModificationRequestStatus {
+	required := resourcegroup.ApprovalFor(environment).Approvers
+	if required < 1 {
+		required = 1
+	}
+	if base.IsZero() {
+		base = time.Now()
+	}
+	deadline := metav1.NewTime(modification.EffectiveDeadline(base, requested, resolution))
+	status := appv1.ModificationRequestStatus{
+		Phase:                      appv1.ModificationRequestPhasePendingUser,
+		Owner:                      owner,
+		Environment:                environment,
+		RequiredAuthorityApprovers: required,
+		DecisionDeadline:           &deadline,
+		Policies:                   resolution.Policies,
+	}
+	if resolution.Reject && resolution.RejectedBy != nil {
+		status.Phase = appv1.ModificationRequestPhaseRejected
+		status.RejectedByPolicy = resolution.RejectedBy
+		status.Message = fmt.Sprintf("rejected by modification approval policy %s/%s", resolution.RejectedBy.Namespace, resolution.RejectedBy.Name)
+	}
+	return status
+}
+
+// reconcileExistingModification answers a retry from the deterministic record.
+// A record left with no status by a crashed initializer is completed in place;
+// a record with a different session or arguments is a conflict.
+func reconcileExistingModification(ctx context.Context, cli mgrclient.Client, session *appv1.AgentSession, existing *appv1.ModificationRequest, argsDigest string) (*appv1.ModificationRequest, error) {
+	if existing.Spec.SessionRef.UID != string(session.UID) || !agentapi.SameSubmission(existing.Spec.ArgsDigest, argsDigest) {
+		return nil, modFail(http.StatusConflict, "the idempotency key was already used for a different modification")
+	}
+	if existing.Status.Phase != "" {
+		return existing, nil
+	}
+	return initializeUninitializedModification(ctx, cli, session, existing)
+}
+
+// initializeUninitializedModification completes a record whose status write
+// did not land. The spec is already pinned and immutable, so only the initial
+// policy/environment/deadline status is derived and written with optimistic
+// concurrency. A competing initializer that wins first is the answer.
+func initializeUninitializedModification(ctx context.Context, cli mgrclient.Client, session *appv1.AgentSession, existing *appv1.ModificationRequest) (*appv1.ModificationRequest, error) {
+	target := existing.Spec.Target
+	operation := existing.Spec.Operation
+	typeName := operation.Tool
+	targetNS, err := readMemberNamespace(ctx, target.Cluster, target.Namespace)
+	if err != nil {
+		return nil, modFail(http.StatusConflict, "the incomplete modification record's target namespace cannot be read: %v", err)
+	}
+	targetScope, err := scopeOfMemberNamespace(targetNS)
+	if err != nil {
+		return nil, modFail(http.StatusConflict, "the incomplete modification record's target scope cannot be read: %v", err)
+	}
+	groupNS, err := readMemberNamespace(ctx, target.Cluster, existing.Spec.GroupRef.Namespace)
+	if err != nil {
+		return nil, modFail(http.StatusConflict, "the incomplete modification record's group namespace cannot be read: %v", err)
+	}
+	groupScope, err := scopeOfMemberNamespace(groupNS)
+	if err != nil {
+		return nil, modFail(http.StatusConflict, "the incomplete modification record's group scope cannot be read: %v", err)
+	}
+	if err := sameModificationBoundary(groupScope, targetScope); err != nil {
+		return nil, modFail(http.StatusForbidden, "%s", err.Error())
+	}
+	policies, err := loadModificationPolicies(ctx)
+	if err != nil {
+		return nil, &modificationFailure{code: http.StatusInternalServerError, message: err.Error()}
+	}
+	owner := session.Spec.Owner.User
+	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
+		Owner: owner, Tenant: targetScope.Tenant, Project: targetScope.Project,
+	})
+	if !modification.AllowedTool(typeName, resolution) {
+		return nil, modFail(http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", typeName)
+	}
+	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
+	status := initialModificationStatus(existing.CreationTimestamp.Time, owner, environment, resolution, existing.Spec.RequestedTimeout)
+
+	var initialized *appv1.ModificationRequest
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.ModificationRequest{}
+		if err := cli.Direct().Get(ctx, types.NamespacedName{Namespace: existing.Namespace, Name: existing.Name}, current); err != nil {
+			return err
+		}
+		if current.Spec.SessionRef.UID != string(session.UID) || !agentapi.SameSubmission(current.Spec.ArgsDigest, existing.Spec.ArgsDigest) {
+			return modFail(http.StatusConflict, "the idempotency key was already used for a different modification")
+		}
+		if current.Status.Phase != "" {
+			initialized = current
+			return nil
+		}
+		current.Status = status
+		if err := cli.Direct().Status().Update(ctx, current); err != nil {
+			return err
+		}
+		initialized = current.DeepCopy()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return initialized, nil
+}
+
+func failModificationSubmit(c *gin.Context, err error) {
+	var failure *modificationFailure
+	if errors.As(err, &failure) {
+		fail(c, failure.code, "%s", failure.message)
+		return
+	}
+	fail(c, http.StatusInternalServerError, "initializing the modification request: %s", err.Error())
+}
+
+func failTargetRead(c *gin.Context, err error) {
+	if apierrors.IsNotFound(err) {
+		fail(c, http.StatusNotFound, "the target object or namespace does not exist")
+		return
+	}
+	fail(c, http.StatusBadGateway, "reading the target in its member cluster: %s", err.Error())
+}

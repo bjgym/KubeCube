@@ -144,6 +144,21 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	requests.POST("/permissionrequests/:namespace/:name/approve", h.approvePermissionRequest)
 	requests.POST("/permissionrequests/:namespace/:name/reject", h.rejectPermissionRequest)
 
+	// Modification requests: a separate ledger and execution path from the
+	// authorization pipeline. The final human approval performs the single
+	// member write as the executor; there is no execute/land endpoint.
+	modifications := r.Group("", grainUnsupported("modification requests and approvals"))
+	modifications.GET("/modificationrequests", h.listModificationRequests)
+	modifications.GET("/modificationrequests/:namespace/:name", h.getModificationRequest)
+	modifications.POST("/modificationrequests/:namespace/:name/consent", h.consentModificationRequest)
+	modifications.POST("/modificationrequests/:namespace/:name/approve", h.approveModificationRequest)
+	modifications.POST("/modificationrequests/:namespace/:name/reject", h.rejectModificationRequest)
+	modifications.POST("/modificationrequests/:namespace/:name/cancel", h.cancelModificationRequest)
+	modifications.GET("/modificationapprovalpolicies", h.listModificationPolicies)
+	modifications.POST("/modificationapprovalpolicies", h.createModificationPolicy)
+	modifications.PUT("/modificationapprovalpolicies/:name", h.updateModificationPolicy)
+	modifications.DELETE("/modificationapprovalpolicies/:name", h.deleteModificationPolicy)
+
 	// Change requests land through the channel that already owns those objects;
 	// that surface is served beside the sandbox writer.
 	AddChangeRequestHumanApisTo(r.Group("", grainUnsupported("change requests")), h)

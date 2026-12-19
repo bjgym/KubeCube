@@ -69,6 +69,12 @@ type ApprovalRecord struct {
 
 	// At is when the approval was recorded.
 	At metav1.Time `json:"at"`
+
+	// Digest binds the approval to the request content that was approved. It
+	// is recorded for modification requests so an audit can show what the
+	// approver actually saw; older ledgers leave it empty.
+	// +optional
+	Digest string `json:"digest,omitempty"`
 }
 
 // GroupRef points at one resource group in one cluster. It carries the UID

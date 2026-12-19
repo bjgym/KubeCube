@@ -1,0 +1,450 @@
+/*
+Copyright 2021 KubeCube Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package modification holds the closed catalogue of request-only atomic
+// modification tools and the server-generated decision material they produce.
+// Nothing here grants a capability: a tool validates one typed operation,
+// renders the before/after a person decides on, and builds the single member
+// write that the final approver's identity performs.
+package modification
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+)
+
+const (
+	// ToolVersion is the schema version of every v1 request tool.
+	ToolVersion = "v1"
+
+	// MaxReplicas bounds one scale request.
+	MaxReplicas int32 = 10000
+
+	// MaxImageLength bounds one image reference.
+	MaxImageLength = 1024
+
+	// RestartAnnotationKey is the server-chosen Pod-template annotation a
+	// restart request updates. Its value is the request name, so the value the
+	// reviewer sees is the exact value the executor writes.
+	RestartAnnotationKey = "kubecube.io/modification-request"
+)
+
+var requestTools = []appv1.ToolName{
+	appv1.ToolRequestScaleWorkload,
+	appv1.ToolRequestSetContainerImage,
+	appv1.ToolRequestRestartWorkload,
+	appv1.ToolRequestDeleteWorkload,
+}
+
+// RequestTools returns the closed list of tools a modification request may
+// name. It is deliberately small; adding a tool requires code, a description
+// template and the same single-write tests as the tools here.
+func RequestTools() []appv1.ToolName {
+	out := make([]appv1.ToolName, len(requestTools))
+	copy(out, requestTools)
+	return out
+}
+
+// IsRequestTool reports whether a name is in the request-only catalogue.
+func IsRequestTool(name appv1.ToolName) bool {
+	for _, known := range requestTools {
+		if known == name {
+			return true
+		}
+	}
+	return false
+}
+
+// KindsFor returns the workload kinds a tool may target.
+func KindsFor(tool appv1.ToolName) ([]string, bool) {
+	switch tool {
+	case appv1.ToolRequestScaleWorkload:
+		return []string{"Deployment", "StatefulSet"}, true
+	case appv1.ToolRequestSetContainerImage, appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload:
+		return []string{"Deployment", "StatefulSet", "DaemonSet"}, true
+	default:
+		return nil, false
+	}
+}
+
+// ValidateTargetRef checks the target fields a caller submits. It does not
+// require UID or ResourceVersion yet: those are pinned from the live object by
+// the platform before the request is stored.
+func ValidateTargetRef(tool appv1.ToolName, target appv1.ModificationTarget) error {
+	if !IsRequestTool(tool) {
+		return fmt.Errorf("the tool %q is not one of the request-only modification tools", tool)
+	}
+	kinds, ok := KindsFor(tool)
+	if !ok {
+		return fmt.Errorf("the tool %q has no target kinds", tool)
+	}
+	if target.APIVersion != "apps/v1" {
+		return fmt.Errorf("the target apiVersion must be apps/v1")
+	}
+	if target.Namespace == "" || target.Name == "" {
+		return fmt.Errorf("the target must name a namespace and an object")
+	}
+	for _, kind := range kinds {
+		if target.Kind == kind {
+			return nil
+		}
+	}
+	return fmt.Errorf("the tool %q cannot target kind %q", tool, target.Kind)
+}
+
+// ValidateOperation checks the typed arguments and that only the selected
+// tool's fields are set. It is the server-side counterpart of the tool schema.
+func ValidateOperation(op appv1.ModificationOperation) error {
+	if op.Version != ToolVersion {
+		return fmt.Errorf("the tool version %q is not supported; this platform serves %q", op.Version, ToolVersion)
+	}
+	switch op.Tool {
+	case appv1.ToolRequestScaleWorkload:
+		if op.Replicas == nil {
+			return fmt.Errorf("request_scale_workload needs replicas")
+		}
+		if *op.Replicas < 0 || *op.Replicas > MaxReplicas {
+			return fmt.Errorf("replicas must be between 0 and %d", MaxReplicas)
+		}
+		if op.Container != "" || op.Image != "" {
+			return fmt.Errorf("request_scale_workload takes only replicas")
+		}
+	case appv1.ToolRequestSetContainerImage:
+		if op.Replicas != nil {
+			return fmt.Errorf("request_set_container_image does not take replicas")
+		}
+		if strings.TrimSpace(op.Container) == "" || op.Container != strings.TrimSpace(op.Container) {
+			return fmt.Errorf("request_set_container_image needs a container name")
+		}
+		if op.Image == "" || len(op.Image) > MaxImageLength || strings.ContainsAny(op.Image, " \t\r\n") {
+			return fmt.Errorf("request_set_container_image needs a valid image reference")
+		}
+	case appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload:
+		if op.Replicas != nil || op.Container != "" || op.Image != "" {
+			return fmt.Errorf("%s takes no arguments", op.Tool)
+		}
+	default:
+		return fmt.Errorf("the tool %q is not one of the request-only modification tools", op.Tool)
+	}
+	return nil
+}
+
+// ValidateStored checks the identity pins the executor requires. It is what a
+// creation webhook and the executor both rely on: a stored request without a
+// target UID and resourceVersion is not a decision about one observed object.
+func ValidateStored(target appv1.ModificationTarget, op appv1.ModificationOperation, requestName string) error {
+	if target.Cluster == "" || target.UID == "" || target.ResourceVersion == "" {
+		return fmt.Errorf("the target must carry cluster, UID and resourceVersion")
+	}
+	if err := ValidateTargetRef(op.Tool, target); err != nil {
+		return err
+	}
+	if err := ValidateOperation(op); err != nil {
+		return err
+	}
+	if requestName == "" && op.Tool == appv1.ToolRequestRestartWorkload {
+		return fmt.Errorf("a restart request needs its request name for the annotation value")
+	}
+	return nil
+}
+
+// ResourceForKind returns the apps/v1 resource for a target kind.
+func ResourceForKind(kind string) (schema.GroupVersionResource, error) {
+	switch kind {
+	case "Deployment":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, nil
+	case "StatefulSet":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "statefulsets"}, nil
+	case "DaemonSet":
+		return schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "daemonsets"}, nil
+	default:
+		return schema.GroupVersionResource{}, fmt.Errorf("kind %q is not an allowed modification target", kind)
+	}
+}
+
+// RBACAction returns the one member verb and resource an operation needs.
+// Scale, image and restart are all single JSON-patch writes on the base object;
+// delete is a conditional delete.
+func RBACAction(tool appv1.ToolName, kind string) (verb, resource string, subresource string, err error) {
+	gvr, err := ResourceForKind(kind)
+	if err != nil {
+		return "", "", "", err
+	}
+	switch tool {
+	case appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage, appv1.ToolRequestRestartWorkload:
+		return "patch", gvr.Resource, "", nil
+	case appv1.ToolRequestDeleteWorkload:
+		return "delete", gvr.Resource, "", nil
+	default:
+		return "", "", "", fmt.Errorf("the tool %q is not a modification tool", tool)
+	}
+}
+
+// BuildPreview reads the live object's values and produces the server-owned
+// decision basis. The result never includes Secret content and never trusts
+// caller-authored prose.
+func BuildPreview(tool appv1.ToolName, op appv1.ModificationOperation, target appv1.ModificationTarget, object *unstructured.Unstructured, requestName string) (appv1.ModificationPreview, error) {
+	if err := ValidateTargetRef(tool, target); err != nil {
+		return appv1.ModificationPreview{}, err
+	}
+	if err := ValidateOperation(op); err != nil {
+		return appv1.ModificationPreview{}, err
+	}
+	if object == nil || object.Object == nil {
+		return appv1.ModificationPreview{}, fmt.Errorf("the target object was not read")
+	}
+	if target.UID != "" && string(object.GetUID()) != target.UID {
+		return appv1.ModificationPreview{}, fmt.Errorf("target UID changed")
+	}
+	if target.ResourceVersion != "" && object.GetResourceVersion() != target.ResourceVersion {
+		return appv1.ModificationPreview{}, fmt.Errorf("target resourceVersion changed")
+	}
+
+	switch op.Tool {
+	case appv1.ToolRequestScaleWorkload:
+		current, err := replicasOf(object)
+		if err != nil {
+			return appv1.ModificationPreview{}, err
+		}
+		desired := *op.Replicas
+		if current == int64(desired) {
+			return appv1.ModificationPreview{}, fmt.Errorf("the workload already has %d replicas", current)
+		}
+		delta := int64(desired) - current
+		impact := fmt.Sprintf("预计减少 %d 个 Pod", -delta)
+		if delta > 0 {
+			impact = fmt.Sprintf("预计新增 %d 个 Pod", delta)
+		}
+		return appv1.ModificationPreview{
+			Summary: fmt.Sprintf("将 %s/%s %s 的副本数从 %d 调整为 %d", target.Namespace, target.Kind, target.Name, current, desired),
+			Changes: []appv1.ModificationFieldChange{{
+				Field: "spec.replicas", From: strconv.FormatInt(current, 10), To: strconv.FormatInt(int64(desired), 10),
+			}},
+			Impact: impact,
+		}, nil
+
+	case appv1.ToolRequestSetContainerImage:
+		idx, oldImage, err := findContainer(object, op.Container)
+		if err != nil {
+			return appv1.ModificationPreview{}, err
+		}
+		if oldImage == op.Image {
+			return appv1.ModificationPreview{}, fmt.Errorf("container %q already uses image %q", op.Container, op.Image)
+		}
+		return appv1.ModificationPreview{
+			Summary: fmt.Sprintf("将 %s/%s %s 的容器 %s 镜像从 %s 更换为 %s", target.Namespace, target.Kind, target.Name, op.Container, oldImage, op.Image),
+			Changes: []appv1.ModificationFieldChange{{
+				Field: fmt.Sprintf("spec.template.spec.containers[%d].image", idx), From: oldImage, To: op.Image,
+			}},
+			Impact: "将触发工作负载滚动更新",
+		}, nil
+
+	case appv1.ToolRequestRestartWorkload:
+		old, err := annotationOf(object, RestartAnnotationKey)
+		if err != nil {
+			return appv1.ModificationPreview{}, err
+		}
+		return appv1.ModificationPreview{
+			Summary: fmt.Sprintf("重启 %s/%s %s", target.Namespace, target.Kind, target.Name),
+			Changes: []appv1.ModificationFieldChange{{
+				Field: fmt.Sprintf("spec.template.metadata.annotations[%s]", RestartAnnotationKey), From: old, To: requestName,
+			}},
+			Impact: "将更新 Pod 模板注解并触发滚动更新",
+		}, nil
+
+	case appv1.ToolRequestDeleteWorkload:
+		return appv1.ModificationPreview{
+			Summary: fmt.Sprintf("删除 %s/%s %s", target.Namespace, target.Kind, target.Name),
+			Impact:  "对象将被删除，其依赖对象由 Kubernetes 回收",
+		}, nil
+	}
+	return appv1.ModificationPreview{}, fmt.Errorf("the tool %q is not a modification tool", op.Tool)
+}
+
+// BuildPatch returns the single JSON patch an executor applies for a
+// non-delete operation. The patch tests the pinned UID and resourceVersion and
+// the old fields the preview was generated from; it never reads client YAML.
+func BuildPatch(tool appv1.ToolName, op appv1.ModificationOperation, target appv1.ModificationTarget, object *unstructured.Unstructured, requestName string) ([]byte, error) {
+	if err := ValidateStored(target, op, requestName); err != nil {
+		return nil, err
+	}
+	if object == nil || object.Object == nil {
+		return nil, fmt.Errorf("the target object was not read")
+	}
+	if string(object.GetUID()) != target.UID || object.GetResourceVersion() != target.ResourceVersion {
+		return nil, fmt.Errorf("target changed")
+	}
+
+	ops := make([]map[string]interface{}, 0, 8)
+	ops = append(ops,
+		map[string]interface{}{"op": "test", "path": "/metadata/uid", "value": target.UID},
+		map[string]interface{}{"op": "test", "path": "/metadata/resourceVersion", "value": target.ResourceVersion},
+	)
+
+	switch op.Tool {
+	case appv1.ToolRequestScaleWorkload:
+		current, err := replicasOf(object)
+		if err != nil {
+			return nil, err
+		}
+		if _, found, err := unstructured.NestedFieldNoCopy(object.Object, "spec", "replicas"); err != nil {
+			return nil, err
+		} else if found {
+			ops = append(ops, map[string]interface{}{"op": "test", "path": "/spec/replicas", "value": current})
+		}
+		ops = append(ops, map[string]interface{}{"op": "add", "path": "/spec/replicas", "value": *op.Replicas})
+
+	case appv1.ToolRequestSetContainerImage:
+		idx, oldImage, err := findContainer(object, op.Container)
+		if err != nil {
+			return nil, err
+		}
+		base := fmt.Sprintf("/spec/template/spec/containers/%d", idx)
+		ops = append(ops,
+			map[string]interface{}{"op": "test", "path": base + "/name", "value": op.Container},
+			map[string]interface{}{"op": "test", "path": base + "/image", "value": oldImage},
+			map[string]interface{}{"op": "replace", "path": base + "/image", "value": op.Image},
+		)
+
+	case appv1.ToolRequestRestartWorkload:
+		if !validAnnotationKey(RestartAnnotationKey) {
+			return nil, fmt.Errorf("the restart annotation key is not valid")
+		}
+		template, found, err := unstructured.NestedMap(object.Object, "spec", "template")
+		if err != nil || !found {
+			return nil, fmt.Errorf("the workload has no pod template")
+		}
+		meta, metaFound, _ := unstructured.NestedMap(template, "metadata")
+		annotations, annotationsFound, _ := unstructured.NestedMap(template, "metadata", "annotations")
+		if metaFound && annotationsFound {
+			if _, ok := annotations[RestartAnnotationKey]; ok {
+				old, _ := annotations[RestartAnnotationKey].(string)
+				ops = append(ops, map[string]interface{}{
+					"op": "test", "path": "/spec/template/metadata/annotations/" + escapePointer(RestartAnnotationKey), "value": old,
+				})
+			}
+			ops = append(ops, map[string]interface{}{
+				"op": "add", "path": "/spec/template/metadata/annotations/" + escapePointer(RestartAnnotationKey), "value": requestName,
+			})
+		} else if metaFound {
+			_ = meta
+			ops = append(ops, map[string]interface{}{
+				"op": "add", "path": "/spec/template/metadata/annotations", "value": map[string]interface{}{RestartAnnotationKey: requestName},
+			})
+		} else {
+			ops = append(ops, map[string]interface{}{
+				"op": "add", "path": "/spec/template/metadata", "value": map[string]interface{}{
+					"annotations": map[string]interface{}{RestartAnnotationKey: requestName},
+				},
+			})
+		}
+
+	default:
+		return nil, fmt.Errorf("the tool %q is not a JSON-patch modification tool", op.Tool)
+	}
+
+	patch, err := json.Marshal(ops)
+	if err != nil {
+		return nil, err
+	}
+	return patch, nil
+}
+
+// DeletePreconditions returns the UID/resourceVersion pair a delete must test.
+func DeletePreconditions(target appv1.ModificationTarget) (*metav1.Preconditions, *metav1.DeletionPropagation) {
+	uid := types.UID(target.UID)
+	rv := target.ResourceVersion
+	propagation := metav1.DeletePropagationBackground
+	return &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}, &propagation
+}
+
+func replicasOf(object *unstructured.Unstructured) (int64, error) {
+	value, found, err := unstructured.NestedInt64(object.Object, "spec", "replicas")
+	if err != nil {
+		return 0, fmt.Errorf("reading spec.replicas: %w", err)
+	}
+	if !found {
+		return 1, nil
+	}
+	return value, nil
+}
+
+func findContainer(object *unstructured.Unstructured, name string) (int, string, error) {
+	containers, found, err := unstructured.NestedSlice(object.Object, "spec", "template", "spec", "containers")
+	if err != nil {
+		return 0, "", fmt.Errorf("reading pod template containers: %w", err)
+	}
+	if !found {
+		return 0, "", fmt.Errorf("the workload has no containers")
+	}
+	match := -1
+	image := ""
+	for i := range containers {
+		container, ok := containers[i].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if cname, _ := container["name"].(string); cname == name {
+			if match >= 0 {
+				return 0, "", fmt.Errorf("container %q appears more than once", name)
+			}
+			match = i
+			image, _ = container["image"].(string)
+		}
+	}
+	if match < 0 {
+		return 0, "", fmt.Errorf("container %q is not in the pod template", name)
+	}
+	if image == "" {
+		return 0, "", fmt.Errorf("container %q has no current image", name)
+	}
+	return match, image, nil
+}
+
+func annotationOf(object *unstructured.Unstructured, key string) (string, error) {
+	value, found, err := unstructured.NestedString(object.Object, "spec", "template", "metadata", "annotations", key)
+	if err != nil {
+		return "", fmt.Errorf("reading pod template annotation %q: %w", key, err)
+	}
+	if !found {
+		return "", nil
+	}
+	return value, nil
+}
+
+func validAnnotationKey(key string) bool {
+	if key == "" || len(key) > 253 {
+		return false
+	}
+	parts := strings.SplitN(key, "/", 2)
+	if len(parts) == 2 && (parts[0] == "" || parts[1] == "") {
+		return false
+	}
+	return true
+}
+
+func escapePointer(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "~", "~0"), "/", "~1")
+}

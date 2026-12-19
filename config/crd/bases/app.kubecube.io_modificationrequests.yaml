@@ -100,6 +100,35 @@ spec:
                   tool:
                     description: Tool is one of the registered request-only modification
                       tools.
+                    enum:
+                    - list_group_resources
+                    - list_permissions
+                    - describe_group
+                    - request_permission
+                    - get_request
+                    - list_requests
+                    - await_request
+                    - cancel_request
+                    - get_resource
+                    - list_resources
+                    - get_events
+                    - get_logs
+                    - render_member
+                    - validate_change
+                    - list_chart_versions
+                    - resource_apply
+                    - resource_delete
+                    - pod_exec
+                    - sandbox_apply
+                    - sandbox_rollback
+                    - run_smoke_test
+                    - destroy_sandbox
+                    - propose_change
+                    - request_scale_workload
+                    - request_set_container_image
+                    - request_restart_workload
+                    - request_delete_workload
+                    - agent_environment
                     type: string
                   version:
                     description: Version is the tool schema version the arguments
@@ -243,6 +272,12 @@ spec:
                       description: At is when the approval was recorded.
                       format: date-time
                       type: string
+                    digest:
+                      description: Digest binds the approval to the request content
+                        that was approved. It is recorded for modification requests
+                        so an audit can show what the approver actually saw; older
+                        ledgers leave it empty.
+                      type: string
                     user:
                       description: User is the platform user who approved.
                       type: string
@@ -333,6 +368,10 @@ spec:
                     enum:
                     - approve
                     - reject
+                    type: string
+                  digest:
+                    description: Digest binds the consent to the request content the
+                      owner saw.
                     type: string
                   message:
                     type: string

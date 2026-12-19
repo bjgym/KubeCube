@@ -51,7 +51,7 @@ const (
 // the authorization rules read them — session control, group reads, sandbox
 // writes, submission — because a session's allowlist is a subset of this one
 // list whatever class each name belongs to.
-// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;agent_environment
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;agent_environment
 type ToolName string
 
 const (
@@ -97,6 +97,16 @@ const (
 
 	ToolProposeChange ToolName = "propose_change"
 
+	// Modification requests: each creates one atomic ModificationRequest for a
+	// human to approve and execute. They are submission tools, not direct
+	// operations: the call writes nothing and grants no permission, and only a
+	// sandbox session is offered them.
+
+	ToolRequestScaleWorkload     ToolName = "request_scale_workload"
+	ToolRequestSetContainerImage ToolName = "request_set_container_image"
+	ToolRequestRestartWorkload   ToolName = "request_restart_workload"
+	ToolRequestDeleteWorkload    ToolName = "request_delete_workload"
+
 	// Agent environment: operates only inside the group's isolated agent
 	// runtime. It is a capability of the session, not an authorization over a
 	// group member: the environment is never a member, and the call can never
@@ -116,7 +126,9 @@ func ToolNames() []ToolName {
 		ToolValidateChange, ToolListChartVersions,
 		ToolResourceApply, ToolResourceDelete, ToolPodExec,
 		ToolSandboxApply, ToolSandboxRollback, ToolRunSmokeTest, ToolDestroySandbox,
-		ToolProposeChange, ToolAgentEnvironment,
+		ToolProposeChange,
+		ToolRequestScaleWorkload, ToolRequestSetContainerImage, ToolRequestRestartWorkload, ToolRequestDeleteWorkload,
+		ToolAgentEnvironment,
 	}
 }
 

@@ -318,6 +318,21 @@ func listAgentRequests(c *gin.Context) {
 		}
 	}
 
+	if !kindAsked || kind == agentapi.RequestKindModification {
+		modifications := &appv1.ModificationRequestList{}
+		if err := cli.Direct().List(c.Request.Context(), modifications, client.InNamespace(session.Namespace)); err != nil {
+			fail(c, http.StatusInternalServerError, "listing the session's modification requests: %s", err.Error())
+			return
+		}
+		for i := range modifications.Items {
+			request := &modifications.Items[i]
+			if request.Spec.SessionRef.UID != uid || !phaseMatches(phase, string(request.Status.Phase)) {
+				continue
+			}
+			items = append(items, requestregistry.ReceiptOfModificationRequest(request))
+		}
+	}
+
 	if !kindAsked || kind == agentapi.RequestKindSmoke {
 		for _, record := range session.Status.SmokeTests {
 			if !phaseMatches(phase, recordPhase(record)) {
@@ -464,6 +479,8 @@ func cancelAgentRequest(c *gin.Context) {
 		answer, err = cancelPermissionRequest(c, cli, session.Namespace, id)
 	case agentapi.RequestKindChange:
 		answer, err = cancelChangeRequest(c, cli, session.Namespace, id)
+	case agentapi.RequestKindModification:
+		answer, err = cancelModificationRequest(c, cli, session, id)
 	case agentapi.RequestKindSmoke:
 		answer, err = cancelSmokeTest(c, cli, session, id)
 	}
@@ -532,6 +549,49 @@ func cancelChangeRequest(c *gin.Context, cli interface {
 		return agentapi.Receipt{}, fmt.Errorf("withdrawing the change request: %w", err)
 	}
 	return requestregistry.ReceiptOfChangeRequest(latest), nil
+}
+
+// cancelModificationRequest withdraws a modification request before any person
+// starts deciding it.
+//
+// The session is checked again on the record itself: the lookup that admitted
+// this call already narrowed to the session, but the write is what a replaced or
+// misaddressed record has to survive, and only the record's own session reference
+// says whose request it is. Owner consent and authority approval are the decision
+// stages; once execution has begun, or any phase has ended the record, withdrawing
+// it is not this call.
+func cancelModificationRequest(c *gin.Context, cli interface {
+	Direct() client.Client
+}, session appv1.AgentSession, name string) (agentapi.Receipt, error) {
+	var answer agentapi.Receipt
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &appv1.ModificationRequest{}
+		if err := cli.Direct().Get(c.Request.Context(), clientKey(session.Namespace, name), latest); err != nil {
+			return err
+		}
+		if string(session.UID) == "" || latest.Spec.SessionRef.UID != string(session.UID) {
+			return &cancelConflict{reason: "the request belongs to another session, so it is not withdrawn"}
+		}
+		switch latest.Status.Phase {
+		case "", appv1.ModificationRequestPhasePendingUser, appv1.ModificationRequestPhasePendingAuthority:
+			// A record the controller has not written a phase for is still at
+			// the owner's first stage, which is when it can be withdrawn.
+		default:
+			return &cancelConflict{reason: fmt.Sprintf("the request is %s, and only one awaiting a decision is withdrawn", latest.Status.Phase)}
+		}
+
+		latest.Status.Phase = appv1.ModificationRequestPhaseCancelled
+		latest.Status.Message = "withdrawn by the session"
+		if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
+			return err
+		}
+		answer = requestregistry.ReceiptOfModificationRequest(latest)
+		return nil
+	})
+	if err != nil {
+		return agentapi.Receipt{}, err
+	}
+	return answer, nil
 }
 
 func cancelSmokeTest(c *gin.Context, cli interface {
@@ -675,10 +735,10 @@ func requestKindFilter(raw string) (agentapi.RequestKind, bool, error) {
 		return "", false, nil
 	}
 	switch agentapi.RequestKind(raw) {
-	case agentapi.RequestKindPermission, agentapi.RequestKindChange, agentapi.RequestKindSmoke:
+	case agentapi.RequestKindPermission, agentapi.RequestKindChange, agentapi.RequestKindModification, agentapi.RequestKindSmoke:
 		return agentapi.RequestKind(raw), true, nil
 	default:
-		return "", false, fmt.Errorf("the kind %q is not one of PermissionRequest, ChangeRequest or SmokeTest", raw)
+		return "", false, fmt.Errorf("the kind %q is not one of PermissionRequest, ChangeRequest, ModificationRequest or SmokeTest", raw)
 	}
 }
 

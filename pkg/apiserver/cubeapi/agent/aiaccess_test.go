@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 )
 
 // aiSessionObject is one session opened through the preset surface.
@@ -114,7 +115,11 @@ func TestCreateAISessionResolvesPresetAndForcesOwner(t *testing.T) {
 	if !tools[appv1.ToolListGroupResources] || !tools[appv1.ToolGetResource] {
 		t.Errorf("the analysis preset is missing its read tools: %v", answer.Session.Spec.Tools)
 	}
-	for _, forbidden := range []appv1.ToolName{appv1.ToolSandboxApply, appv1.ToolProposeChange, appv1.ToolValidateChange, appv1.ToolResourceApply} {
+	for _, forbidden := range []appv1.ToolName{
+		appv1.ToolSandboxApply, appv1.ToolProposeChange, appv1.ToolValidateChange, appv1.ToolResourceApply,
+		appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage, appv1.ToolRequestRestartWorkload,
+		appv1.ToolRequestDeleteWorkload,
+	} {
 		if tools[forbidden] {
 			t.Errorf("the analysis preset carries %q, which it must not", forbidden)
 		}
@@ -153,7 +158,11 @@ func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
 	for _, tool := range answer.Session.Spec.Tools {
 		tools[tool] = true
 	}
-	for _, expected := range []appv1.ToolName{appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest, appv1.ToolProposeChange, appv1.ToolValidateChange} {
+	for _, expected := range []appv1.ToolName{
+		appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest, appv1.ToolProposeChange,
+		appv1.ToolValidateChange, appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage,
+		appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload,
+	} {
 		if !tools[expected] {
 			t.Errorf("the sandbox preset lacks %q", expected)
 		}
@@ -161,6 +170,37 @@ func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
 	for _, forbidden := range []appv1.ToolName{appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec} {
 		if tools[forbidden] {
 			t.Errorf("the sandbox preset carries direct operation %q", forbidden)
+		}
+	}
+}
+
+// The modification request tools are sandbox-only submissions: the analyze
+// preset offers none of them, the sandbox preset offers all four, and direct
+// production operations stay outside the sandbox preset.
+func TestAIPresetsSplitTheModificationRequestTools(t *testing.T) {
+	analyze := make(map[appv1.ToolName]bool)
+	for _, name := range aiAnalyzeTools() {
+		analyze[name] = true
+	}
+	sandbox := make(map[appv1.ToolName]bool)
+	for _, name := range aiSandboxTools() {
+		sandbox[name] = true
+	}
+
+	for _, name := range permission.SandboxOnlyRequestTools() {
+		if analyze[name] {
+			t.Errorf("the analyze preset carries %q, which only a sandbox session may submit", name)
+		}
+		if !sandbox[name] {
+			t.Errorf("the sandbox preset omits %q", name)
+		}
+	}
+	if !sandbox[appv1.ToolProposeChange] {
+		t.Error("the sandbox preset omits propose_change")
+	}
+	for _, direct := range []appv1.ToolName{appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec} {
+		if sandbox[direct] {
+			t.Errorf("the sandbox preset carries direct operation %q", direct)
 		}
 	}
 }

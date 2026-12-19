@@ -161,6 +161,22 @@ func RoutesFor() map[string]Route {
 			Method: http.MethodPost,
 			Path:   constantPath(agentapi.ChangeRequests),
 		},
+		string(appv1.ToolRequestScaleWorkload): {
+			Method: http.MethodPost,
+			Path:   modificationRequestRoute(agentapi.ModificationActionScale),
+		},
+		string(appv1.ToolRequestSetContainerImage): {
+			Method: http.MethodPost,
+			Path:   modificationRequestRoute(agentapi.ModificationActionSetContainerImage),
+		},
+		string(appv1.ToolRequestRestartWorkload): {
+			Method: http.MethodPost,
+			Path:   modificationRequestRoute(agentapi.ModificationActionRestart),
+		},
+		string(appv1.ToolRequestDeleteWorkload): {
+			Method: http.MethodPost,
+			Path:   modificationRequestRoute(agentapi.ModificationActionDelete),
+		},
 		string(appv1.ToolAgentEnvironment): {
 			Method: http.MethodGet,
 			Path:   constantPath(agentapi.AgentEnvironment),
@@ -214,6 +230,16 @@ func podExecPath(_ Session, arguments json.RawMessage) (string, error) {
 // constantPath is a route whose path does not depend on the call.
 func constantPath(build func() string) func(Session, json.RawMessage) (string, error) {
 	return func(Session, json.RawMessage) (string, error) { return build(), nil }
+}
+
+// modificationRequestRoute is a submission route for one fixed action. The
+// action is chosen by the tool's row in this table rather than by the caller:
+// each modification request tool names exactly one atomic operation, so a call
+// cannot ask for a different one by adding an argument.
+func modificationRequestRoute(action string) func(Session, json.RawMessage) (string, error) {
+	return func(_ Session, _ json.RawMessage) (string, error) {
+		return agentapi.ModificationRequestAction(action)
+	}
 }
 
 // objectArguments is what an object route reads out of a call.
