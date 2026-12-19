@@ -313,13 +313,51 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
-	requestDigest, err := modification.RequestDigest(name, target, operation, preview, sub.RequestedTimeout)
+	snapshot, err := modification.BuildSnapshot(tool, operation, target, object, name)
 	if err != nil {
-		fail(c, http.StatusInternalServerError, "hashing the modification request: %s", err.Error())
+		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
 	status := initialModificationStatus(time.Now(), owner, environment, resolution, sub.RequestedTimeout)
+
+	// The snapshot ConfigMap is created before the request because its UID is
+	// part of the immutable preview and therefore of the request digest. An
+	// oversized target yields no ref and no ConfigMap; it never fails the
+	// submission. A concurrent or earlier attempt that already created the
+	// request is answered from that record.
+	snapshotRef, err := storeModificationSnapshot(ctx, cli, &session, name, snapshot)
+	if err != nil {
+		if errors.Is(err, errModificationRequestAppeared) {
+			existing = &appv1.ModificationRequest{}
+			if getErr := cli.Direct().Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: name}, existing); getErr != nil {
+				if apierrors.IsNotFound(getErr) {
+					fail(c, http.StatusConflict, "the modification request is being created concurrently; refresh and retry")
+					return
+				}
+				fail(c, http.StatusInternalServerError, "reading the modification record after a concurrent create: %s", getErr.Error())
+				return
+			}
+			initialized, err := reconcileExistingModification(ctx, cli, &session, existing, argsDigest)
+			if err != nil {
+				failModificationSubmit(c, err)
+				return
+			}
+			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
+			return
+		}
+		failModificationSnapshotStore(c, err)
+		return
+	}
+	if snapshotRef != nil {
+		preview.SnapshotRef = snapshotRef
+	}
+	requestDigest, err := modification.RequestDigest(name, target, operation, preview, sub.RequestedTimeout)
+	if err != nil {
+		cleanupModificationSnapshot(ctx, cli, snapshotRef, nil)
+		fail(c, http.StatusInternalServerError, "hashing the modification request: %s", err.Error())
+		return
+	}
 
 	request := &appv1.ModificationRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: session.Namespace},
@@ -344,9 +382,11 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		if apierrors.IsAlreadyExists(err) {
 			existing = &appv1.ModificationRequest{}
 			if getErr := cli.Direct().Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: name}, existing); getErr != nil {
+				cleanupModificationSnapshot(ctx, cli, snapshotRef, nil)
 				fail(c, http.StatusInternalServerError, "reading the modification record after a concurrent create: %s", getErr.Error())
 				return
 			}
+			cleanupModificationSnapshot(ctx, cli, snapshotRef, existing)
 			initialized, err := reconcileExistingModification(ctx, cli, &session, existing, argsDigest)
 			if err != nil {
 				failModificationSubmit(c, err)
@@ -355,9 +395,11 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
 			return
 		}
+		cleanupModificationSnapshot(ctx, cli, snapshotRef, nil)
 		fail(c, http.StatusInternalServerError, "creating the modification request: %s", err.Error())
 		return
 	}
+	bindModificationSnapshot(ctx, cli, request)
 	request.Status = status
 	if err := cli.Direct().Status().Update(ctx, request); err != nil {
 		// A concurrent initializer may have finished first. Answer from the

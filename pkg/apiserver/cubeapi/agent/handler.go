@@ -150,6 +150,9 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	modifications := r.Group("", grainUnsupported("modification requests and approvals"))
 	modifications.GET("/modificationrequests", h.listModificationRequests)
 	modifications.GET("/modificationrequests/:namespace/:name", h.getModificationRequest)
+	// Technical YAML/diff is read-only supporting evidence; the primary card
+	// remains the typed server-generated preview on the detail route.
+	modifications.GET("/modificationrequests/:namespace/:name/technical", h.getModificationRequestTechnical)
 	modifications.POST("/modificationrequests/:namespace/:name/consent", h.consentModificationRequest)
 	modifications.POST("/modificationrequests/:namespace/:name/approve", h.approveModificationRequest)
 	modifications.POST("/modificationrequests/:namespace/:name/reject", h.rejectModificationRequest)

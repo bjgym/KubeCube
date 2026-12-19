@@ -72,6 +72,44 @@ func hasModificationAction(view *modificationView, action string) bool {
 	return false
 }
 
+// modificationViewer is the caller's relationship to one request. Visibility
+// and decision eligibility both derive from it, so a reader and a decider
+// cannot be told different things about who the caller is.
+type modificationViewer struct {
+	isOwner    bool
+	isPlatform bool
+	governs    bool
+	scope      modificationTargetScope
+	scopeErr   error
+}
+
+// canView reports whether the caller has any relation to the request. An
+// unreadable target scope is not a relation unless the caller is the owner.
+func (v modificationViewer) canView() bool {
+	return v.isOwner || (v.scopeErr == nil && (v.isPlatform || v.governs))
+}
+
+func viewerOfModification(ctx context.Context, caller string, request *appv1.ModificationRequest) modificationViewer {
+	viewer := modificationViewer{}
+	if request == nil {
+		return viewer
+	}
+	owner := request.Status.Owner
+	viewer.isOwner = owner != "" && owner == caller
+	user := callerUser(ctx, caller)
+	viewer.isPlatform = user != nil && userv1.IsPlatformAdmin(user)
+	viewer.scope, viewer.scopeErr = targetScopeOfRequest(ctx, request)
+	viewer.governs = viewer.scopeErr == nil && governsModificationTarget(user, viewer.scope)
+	return viewer
+}
+
+// modificationCanView reports whether the caller may read a request at all.
+// It is the visibility relation modificationViewOf applies; the technical
+// details endpoint uses it so it can never be broader than the detail endpoint.
+func modificationCanView(ctx context.Context, caller string, request *appv1.ModificationRequest) bool {
+	return viewerOfModification(ctx, caller, request).canView()
+}
+
 // modificationViewOf answers whether a caller may see a request, and what they
 // may do with it. It is deliberately a function rather than fields supplied by
 // the client: authority is always live.
@@ -81,14 +119,11 @@ func modificationViewOf(ctx context.Context, caller string, request *appv1.Modif
 		Access:             "readonly",
 		RemainingApprovals: remainingAuthorityApprovals(request),
 	}
-	owner := request.Status.Owner
-	isOwner := owner != "" && owner == caller
-	user := callerUser(ctx, caller)
-	isPlatform := user != nil && userv1.IsPlatformAdmin(user)
-
-	scope, scopeErr := targetScopeOfRequest(ctx, request)
+	viewer := viewerOfModification(ctx, caller, request)
+	isOwner, isPlatform := viewer.isOwner, viewer.isPlatform
+	scope, scopeErr := viewer.scope, viewer.scopeErr
 	scopeKnown := scopeErr == nil
-	governs := scopeKnown && governsModificationTarget(user, scope)
+	governs := viewer.governs
 	related := isOwner || isPlatform || governs
 	if !related {
 		return view, false

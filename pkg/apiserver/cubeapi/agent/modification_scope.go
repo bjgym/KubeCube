@@ -211,6 +211,19 @@ func targetRBAC(ctx context.Context, cluster, user string, tool appv1.ToolName, 
 	return authorizeModificationRBAC(ctx, cluster, user, verb, modificationTargetGroup, modificationTargetVersion, resource, subresource, namespace)
 }
 
+// targetReadRBAC is the live member read check for one target kind and
+// resource. It is what a reader of the technical snapshot needs: the exact
+// object the snapshot describes must be readable by that person, regardless of
+// the modification tool's write verb. It is separate from targetRBAC and never
+// weakens the operation-verb check.
+func targetReadRBAC(ctx context.Context, cluster, user, kind, namespace string) (bool, error) {
+	gvr, err := modification.ResourceForKind(kind)
+	if err != nil {
+		return false, err
+	}
+	return authorizeModificationRBAC(ctx, cluster, user, constants.GetVerb, gvr.Group, gvr.Version, gvr.Resource, "", namespace)
+}
+
 const (
 	modificationTargetGroup   = "apps"
 	modificationTargetVersion = "v1"

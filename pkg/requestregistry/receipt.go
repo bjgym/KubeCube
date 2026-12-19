@@ -29,6 +29,7 @@ limitations under the License.
 package requestregistry
 
 import (
+	"net/url"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -107,13 +108,22 @@ func ReceiptOfModificationRequest(request *appv1.ModificationRequest) agentapi.R
 		deadline := request.Status.DecisionDeadline.Time
 		deadlineAt = &deadline
 	}
-	return receipt(agentapi.Receipt{
+	receipt := receipt(agentapi.Receipt{
 		RequestID: request.Name,
 		Kind:      agentapi.RequestKindModification,
 		Phase:     phase,
 		ExpiresAt: deadlineAt,
 		Message:   request.Status.Message,
 	})
+	// The console detail URL is the same stable `request=namespace/name` deep
+	// link the modification queue reads, so an agent can hand a human the exact
+	// record without composing query state itself.
+	if request.Namespace != "" && request.Name != "" {
+		receipt.Links = map[string]string{
+			"console": "/control/agent?tab=approvals&approval=modification&request=" + url.QueryEscape(request.Namespace+"/"+request.Name),
+		}
+	}
+	return receipt
 }
 
 // ReceiptOfSmokeTest is one recorded smoke test as a caller reads it.

@@ -159,6 +159,20 @@ func TestModificationRequestReceiptDefaultsToPending(t *testing.T) {
 	}
 }
 
+// A modification receipt links a human to the same stable console deep link
+// the queue reads, with the request namespace and name carried as one query
+// value so a name or namespace cannot split the link's parameters.
+func TestModificationRequestReceiptLinksConsole(t *testing.T) {
+	receipt := ReceiptOfModificationRequest(&appv1.ModificationRequest{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test-gym", Name: "mr-0001"},
+	})
+
+	want := "/control/agent?tab=approvals&approval=modification&request=test-gym%2Fmr-0001"
+	if got := receipt.Links["console"]; got != want {
+		t.Errorf("console link = %q, want %q", got, want)
+	}
+}
+
 // A phase that ends the request stops suggesting a retry and names nobody.
 func TestTerminalModificationRequestReceiptIsDone(t *testing.T) {
 	deadline := metav1.NewTime(time.Now())
