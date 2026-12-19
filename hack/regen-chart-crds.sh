@@ -15,7 +15,7 @@
 # already installed; the generator's newer spelling of it is not a change this
 # task should make.
 #
-# The six app CRDs are appended from this repository's generated sources, in
+# The eight app CRDs are appended from this repository's generated sources, in
 # the order a reader looks for them, and without `kubecube.io/crds: "true"`:
 # that label is what the legacy cluster controller copies into member clusters,
 # and the app group lives on the pivot.
@@ -42,6 +42,8 @@ app_names=(
 	agentsandboxnetworkpolicies.app.kubecube.io
 	agentsessions.app.kubecube.io
 	changerequests.app.kubecube.io
+	modificationapprovalpolicies.app.kubecube.io
+	modificationrequests.app.kubecube.io
 	permissionrequests.app.kubecube.io
 	resourcegroups.app.kubecube.io
 )
@@ -86,7 +88,7 @@ fi
 
 # Cut the app section a previous run appended: everything from the separator of
 # the first app document onwards.
-first_app="$(grep -nE '^  name: (agentpermissions|agentsandboxnetworkpolicies|agentsessions|changerequests|permissionrequests|resourcegroups)\.app\.kubecube\.io$' "${tmp}/current.yaml" | head -1 | cut -d: -f1 || true)"
+first_app="$(grep -nE '^  name: (agentpermissions|agentsandboxnetworkpolicies|agentsessions|changerequests|modificationapprovalpolicies|modificationrequests|permissionrequests|resourcegroups)\.app\.kubecube\.io$' "${tmp}/current.yaml" | head -1 | cut -d: -f1 || true)"
 if [ -n "${first_app}" ]; then
 	separator="$(awk -v limit="${first_app}" 'NR <= limit && /^---$/ { last = NR } END { print last + 0 }' "${tmp}/current.yaml")"
 	if [ "${separator}" -gt 0 ]; then

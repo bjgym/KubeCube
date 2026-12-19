@@ -1,0 +1,488 @@
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.4.1
+  creationTimestamp: null
+  name: modificationrequests.app.kubecube.io
+spec:
+  group: app.kubecube.io
+  names:
+    categories:
+    - kubecube
+    kind: ModificationRequest
+    listKind: ModificationRequestList
+    plural: modificationrequests
+    singular: modificationrequest
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.operation.tool
+      name: Tool
+      type: string
+    - jsonPath: .spec.target.namespace
+      name: Target
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: ModificationRequest is the Schema for the modificationrequests
+          API
+        properties:
+          apiVersion:
+            description: 'APIVersion defines the versioned schema of this representation
+              of an object. Servers should convert recognized schemas to the latest
+              internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources'
+            type: string
+          kind:
+            description: 'Kind is a string value representing the REST resource this
+              object represents. Servers may infer this from the endpoint the client
+              submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds'
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: "ModificationRequestSpec defines the desired state of a ModificationRequest.
+              \n All decision inputs are immutable after creation. A changed target,
+              operation, preview or idempotency key is a new request and needs a fresh
+              human decision."
+            properties:
+              argsDigest:
+                description: ArgsDigest is the hash of the normalized submission arguments.
+                  A retry with the same key and different arguments is a conflict.
+                type: string
+              groupRef:
+                description: GroupRef carries the context of the session's resource
+                  group.
+                properties:
+                  cluster:
+                    description: Cluster the group's members live in.
+                    type: string
+                  name:
+                    description: Name of the ResourceGroup.
+                    type: string
+                  namespace:
+                    description: Namespace the group and its members live in.
+                    type: string
+                  uid:
+                    description: UID of the ResourceGroup.
+                    type: string
+                required:
+                - cluster
+                - name
+                - namespace
+                - uid
+                type: object
+              idempotencyKey:
+                description: IdempotencyKey is the caller's key for this submission.
+                type: string
+              operation:
+                description: Operation is the typed registered tool and its arguments.
+                properties:
+                  container:
+                    description: Container is the container named by request_set_container_image.
+                    type: string
+                  image:
+                    description: Image is the desired container image for request_set_container_image.
+                    type: string
+                  replicas:
+                    description: Replicas is the desired replica count for request_scale_workload.
+                    format: int32
+                    type: integer
+                  tool:
+                    description: Tool is one of the registered request-only modification
+                      tools.
+                    type: string
+                  version:
+                    description: Version is the tool schema version the arguments
+                      were validated against.
+                    type: string
+                required:
+                - tool
+                - version
+                type: object
+              preview:
+                description: Preview is the server-generated human-readable decision
+                  basis.
+                properties:
+                  changes:
+                    items:
+                      description: ModificationFieldChange is one server-generated
+                        before/after display item.
+                      properties:
+                        field:
+                          type: string
+                        from:
+                          type: string
+                        to:
+                          type: string
+                      required:
+                      - field
+                      - from
+                      - to
+                      type: object
+                    type: array
+                  impact:
+                    description: Impact describes expected effects such as a rollout
+                      or added Pods.
+                    type: string
+                  snapshotRef:
+                    description: SnapshotRef names the optional immutable ConfigMap
+                      holding the server-generated current/desired YAML and diff.
+                      It is supplementary evidence; execution never consumes client-supplied
+                      YAML.
+                    properties:
+                      name:
+                        description: Name of the object.
+                        type: string
+                      namespace:
+                        description: Namespace the object lives in.
+                        type: string
+                      uid:
+                        description: UID of the object.
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - uid
+                    type: object
+                  summary:
+                    type: string
+                required:
+                - summary
+                type: object
+              reason:
+                description: Reason is the requesting agent's account of why the change
+                  is wanted. It is an untrusted claim, never the decision basis.
+                maxLength: 500
+                type: string
+              requestDigest:
+                description: RequestDigest binds target, operation and preview.
+                type: string
+              requestedTimeout:
+                description: RequestedTimeout bounds the requester's wait; effective
+                  policy can only shorten the deadline.
+                type: string
+              sessionRef:
+                description: SessionRef identifies the requesting session by UID.
+                properties:
+                  name:
+                    description: Name of the object.
+                    type: string
+                  namespace:
+                    description: Namespace the object lives in.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - name
+                - namespace
+                - uid
+                type: object
+              target:
+                description: Target is the single object the atomic operation is applied
+                  to.
+                properties:
+                  apiVersion:
+                    type: string
+                  cluster:
+                    type: string
+                  kind:
+                    type: string
+                  name:
+                    type: string
+                  namespace:
+                    type: string
+                  resourceVersion:
+                    type: string
+                  uid:
+                    type: string
+                required:
+                - apiVersion
+                - cluster
+                - kind
+                - name
+                - namespace
+                - resourceVersion
+                - uid
+                type: object
+            required:
+            - argsDigest
+            - groupRef
+            - idempotencyKey
+            - operation
+            - preview
+            - requestDigest
+            - sessionRef
+            - target
+            type: object
+          status:
+            description: ModificationRequestStatus defines the observed state of a
+              ModificationRequest.
+            properties:
+              approvals:
+                description: Approvals is the authority approval ledger. The owner
+                  is recorded once when their consent independently passes the live
+                  modification-RBAC check.
+                items:
+                  description: ApprovalRecord is one entry in an approval ledger.
+                    A ledger rather than a counter, because the rules have to answer
+                    "may this person approve again" and "are the approvers distinct",
+                    and a count cannot answer either.
+                  properties:
+                    at:
+                      description: At is when the approval was recorded.
+                      format: date-time
+                      type: string
+                    user:
+                      description: User is the platform user who approved.
+                      type: string
+                  required:
+                  - at
+                  - user
+                  type: object
+                type: array
+              conditions:
+                items:
+                  description: "Condition contains details for one aspect of the current
+                    state of this API Resource. --- This struct is intended for direct
+                    use as an array at the field path .status.conditions.  For example,
+                    \n \ttype FooStatus struct{ \t    // Represents the observations
+                    of a foo's current state. \t    // Known .status.conditions.type
+                    are: \"Available\", \"Progressing\", and \"Degraded\" \t    //
+                    +patchMergeKey=type \t    // +patchStrategy=merge \t    // +listType=map
+                    \t    // +listMapKey=type \t    Conditions []metav1.Condition
+                    `json:\"conditions,omitempty\" patchStrategy:\"merge\" patchMergeKey:\"type\"
+                    protobuf:\"bytes,1,rep,name=conditions\"` \n \t    // other fields
+                    \t}"
+                  properties:
+                    lastTransitionTime:
+                      description: lastTransitionTime is the last time the condition
+                        transitioned from one status to another. This should be when
+                        the underlying condition changed.  If that is not known, then
+                        using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: message is a human readable message indicating
+                        details about the transition. This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration represents the .metadata.generation
+                        that the condition was set based upon. For instance, if .metadata.generation
+                        is currently 12, but the .status.conditions[x].observedGeneration
+                        is 9, the condition is out of date with respect to the current
+                        state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: reason contains a programmatic identifier indicating
+                        the reason for the condition's last transition. Producers
+                        of specific condition types may define expected values and
+                        meanings for this field, and whether the values are considered
+                        a guaranteed API. The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                        --- Many .condition.type values are consistent across resources
+                        like Available, but because arbitrary conditions can be useful
+                        (see .node.status.conditions), the ability to deconflict is
+                        important. The regex it matches is (dns1123SubdomainFmt/)?(qualifiedNameFmt)
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              consent:
+                description: Consent is the session owner's one decision.
+                properties:
+                  at:
+                    format: date-time
+                    type: string
+                  decision:
+                    description: ConsentDecision is the session owner's explicit first-tier
+                      decision.
+                    enum:
+                    - approve
+                    - reject
+                    type: string
+                  message:
+                    type: string
+                  user:
+                    type: string
+                required:
+                - at
+                - decision
+                - user
+                type: object
+              decisionDeadline:
+                description: DecisionDeadline is the immutable absolute deadline covering
+                  all pre-execution approval stages.
+                format: date-time
+                type: string
+              environment:
+                description: Environment is the strictest target environment recorded
+                  at creation.
+                enum:
+                - prod
+                - staging
+                - dev
+                type: string
+              escalation:
+                description: EscalationRecord explains why the same request moved
+                  from owner consent to authority approval.
+                properties:
+                  at:
+                    format: date-time
+                    type: string
+                  reason:
+                    type: string
+                required:
+                - at
+                - reason
+                type: object
+              execution:
+                description: Execution is present once the final approval claims the
+                  one attempt.
+                properties:
+                  attemptUID:
+                    type: string
+                  executor:
+                    type: string
+                  finishedAt:
+                    format: date-time
+                    type: string
+                  memberRequestUID:
+                    description: MemberRequestUID correlates the member API attempt
+                      with an audit record.
+                    type: string
+                  message:
+                    type: string
+                  outcome:
+                    description: ModificationExecutionOutcome records the result of
+                      the one execution attempt.
+                    enum:
+                    - Applied
+                    - Failed
+                    - Unknown
+                    type: string
+                  startedAt:
+                    format: date-time
+                    type: string
+                required:
+                - attemptUID
+                - executor
+                type: object
+              message:
+                description: Message is the current human-readable refusal or status.
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              owner:
+                description: Owner is the session owner recorded at creation.
+                type: string
+              phase:
+                description: ModificationRequestPhase is the observed phase of one
+                  modification request.
+                enum:
+                - PendingUser
+                - PendingAuthority
+                - Executing
+                - Applied
+                - Rejected
+                - TimedOut
+                - Cancelled
+                - Failed
+                - Unknown
+                type: string
+              policies:
+                description: Policies names the approval policies that constrained
+                  this request at creation. Empty means only the platform defaults
+                  applied.
+                items:
+                  description: "ObjectRef identifies one object by the only identity
+                    that cannot be reused. \n A name can be deleted and created again,
+                    and whoever recreates it inherits nothing the old one owned. Every
+                    reference an authorization, a request or a change request keeps
+                    is therefore a UID, and the name and namespace are carried beside
+                    it only so a person can read the record."
+                  properties:
+                    name:
+                      description: Name of the object.
+                      type: string
+                    namespace:
+                      description: Namespace the object lives in.
+                      type: string
+                    uid:
+                      description: UID of the object.
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  - uid
+                  type: object
+                type: array
+              rejectedByPolicy:
+                description: RejectedByPolicy names the policy whose defaultAction
+                  rejected this request. It is set only when a policy, rather than
+                  a person, rejected it.
+                properties:
+                  name:
+                    description: Name of the object.
+                    type: string
+                  namespace:
+                    description: Namespace the object lives in.
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    type: string
+                required:
+                - name
+                - namespace
+                - uid
+                type: object
+              requiredAuthorityApprovers:
+                description: RequiredAuthorityApprovers is the authority quorum recorded
+                  at creation.
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: []
+  storedVersions: []
