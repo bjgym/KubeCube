@@ -46,6 +46,11 @@ type Target struct {
 	// Name of the object.
 	Name string
 
+	// ResourceVersion of the object as it was read, when the caller has it. It
+	// is recorded on the audit target so the record names the exact revision a
+	// decision was taken against rather than whichever one exists later.
+	ResourceVersion string
+
 	// Labels of the object, as read.
 	Labels map[string]string
 
@@ -75,6 +80,11 @@ type Decision struct {
 	// Grant names the authorization that allowed or refused the call, when one
 	// did.
 	Grant string
+
+	// GrantUID is the UID of the AgentPermission object Grant names. A name can
+	// be reused after a delete, so the audit record pins the object the decision
+	// actually came from.
+	GrantUID string
 
 	// Hint marks a refusal the caller can act on by asking for more scope.
 	Hint bool

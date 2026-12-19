@@ -114,6 +114,7 @@ func (h *Handler) handle(c *gin.Context, w *responseBodyWriter) {
 		EventSource:       env.AuditEventSource(),
 		UserIdentity:      getUserIdentity(c),
 	}
+	applyAuditChain(e, audit.ChainFrom(c))
 
 	// get response
 	resp, isExist := c.Get(constants.EventRespBody)
@@ -145,6 +146,79 @@ func (h *Handler) handle(c *gin.Context, w *responseBodyWriter) {
 	if e.EventName != "" {
 		sendEvent(e)
 	}
+}
+
+// applyAuditChain copies the scalar chain fields a handler or middleware
+// attached onto the event. The structured chain itself stays in
+// RequestParameters (the body passed to SetAuditInfo); copying these fields is
+// what makes an event filterable by session, request, tool or digest.
+func applyAuditChain(e *Event, chain audit.Chain) {
+	if e == nil {
+		return
+	}
+	if chain.SessionUID != "" {
+		e.SessionUID = chain.SessionUID
+	}
+	if chain.GroupUID != "" {
+		e.GroupUID = chain.GroupUID
+	}
+	if chain.PermissionUID != "" {
+		e.PermissionUID = chain.PermissionUID
+	}
+	if chain.RequestID != "" {
+		e.RequestID = chain.RequestID
+	}
+	if chain.Tool != "" {
+		e.Tool = chain.Tool
+	}
+	if chain.Decision != "" {
+		e.Decision = chain.Decision
+	}
+	if chain.ArgsHash != "" {
+		e.ArgsHash = chain.ArgsHash
+	}
+	if chain.Result != "" {
+		e.Result = chain.Result
+	}
+}
+
+// SendDetached posts an already-built audit event for an action that has no
+// HTTP request to wrap: a controller timeout, an expired execution lease, or a
+// GET refusal that the generic write middleware deliberately does not audit.
+// It is a no-op when no audit service is configured so unit tests and minimal
+// installs do not create outbound calls.
+func SendDetached(e *Event) {
+	if e == nil || auditSvc.URL == "" || !env.AuditIsEnable() {
+		return
+	}
+	if e.EventTime == 0 {
+		e.EventTime = time.Now().UnixNano() / int64(time.Millisecond)
+	}
+	if e.EventVersion == "" {
+		e.EventVersion = "V1"
+	}
+	if e.RequestId == "" {
+		e.RequestId = uuid.New().String()
+	}
+	if e.RequestMethod == "" {
+		e.RequestMethod = "INTERNAL"
+	}
+	if e.ResponseStatus == 0 {
+		e.ResponseStatus = http.StatusOK
+	}
+	if e.UserAgent == "" {
+		e.UserAgent = "KubeCube"
+	}
+	if e.EventSource == "" {
+		e.EventSource = env.AuditEventSource()
+	}
+	if e.EventType == "" {
+		e.EventType = constants.EventTypeInternal
+	}
+	// A controller transition or an API refusal must not wait on the audit
+	// service: post detached records off the request/reconcile goroutine, as
+	// the generic request-audit middleware already does.
+	go sendEvent(e)
 }
 
 func (h *Handler) Translate(ctx context.Context, content string) string {

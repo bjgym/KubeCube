@@ -39,6 +39,11 @@ type Grant struct {
 	// Name is the object the grant came from, so a refusal can name it.
 	Name string
 
+	// UID is the UID of the AgentPermission object the grant came from. It is
+	// carried into a Decision so the audit record can name the exact
+	// authorization, even if an object of the same name is later recreated.
+	UID string
+
 	// Effect is Allow or Deny.
 	Effect appv1.PermissionEffect
 
@@ -174,8 +179,9 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 		}
 		if grant.Scope.Matches(target) {
 			return Decision{
-				Reason: fmt.Sprintf("the authorization %s refuses this object", grant.Name),
-				Grant:  grant.Name,
+				Reason:   fmt.Sprintf("the authorization %s refuses this object", grant.Name),
+				Grant:    grant.Name,
+				GrantUID: grant.UID,
 			}
 		}
 	}
@@ -210,6 +216,7 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 				Allowed:     true,
 				Reason:      fmt.Sprintf("the object is a member of the group %s", grant.GroupUID),
 				Grant:       grant.Name,
+				GrantUID:    grant.UID,
 				Constraints: constraintsOf(grant),
 			}
 			bestRank = rank
@@ -224,6 +231,7 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 			Allowed:     true,
 			Reason:      fmt.Sprintf("the authorization %s reaches this object", grant.Name),
 			Grant:       grant.Name,
+			GrantUID:    grant.UID,
 			Constraints: constraintsOf(grant),
 		}
 		bestRank = rank

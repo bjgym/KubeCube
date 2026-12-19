@@ -122,6 +122,8 @@ func (h *Handler) createModificationPolicy(c *gin.Context) {
 		return
 	}
 	if !canManageModificationPolicy(user, policy) {
+		auditPolicyMutation(c, audit.CreateModificationApprovalPolicy, caller, "create", "refused",
+			"you may not manage a modification approval policy in this scope", policy)
 		fail(c, http.StatusForbidden, "you may not manage a modification approval policy in this scope")
 		return
 	}
@@ -139,7 +141,7 @@ func (h *Handler) createModificationPolicy(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "creating the modification approval policy: %s", err.Error())
 		return
 	}
-	audit.SetAuditInfo(c, audit.CreateModificationApprovalPolicy, policy.Name, nil)
+	auditPolicyMutation(c, audit.CreateModificationApprovalPolicy, caller, "create", "ok", "", policy)
 	succeed(c, policy)
 }
 
@@ -165,6 +167,8 @@ func (h *Handler) updateModificationPolicy(c *gin.Context) {
 		return
 	}
 	if !canManageModificationPolicy(user, existing) {
+		auditPolicyMutation(c, audit.UpdateModificationApprovalPolicy, caller, "update", "refused",
+			"you may not manage this modification approval policy", existing)
 		fail(c, http.StatusForbidden, "you may not manage this modification approval policy")
 		return
 	}
@@ -190,6 +194,8 @@ func (h *Handler) updateModificationPolicy(c *gin.Context) {
 		return
 	}
 	if !canManageModificationPolicy(user, updated) {
+		auditPolicyMutation(c, audit.UpdateModificationApprovalPolicy, caller, "update", "refused",
+			"you may not manage a modification approval policy in this scope", updated)
 		fail(c, http.StatusForbidden, "you may not manage a modification approval policy in this scope")
 		return
 	}
@@ -201,7 +207,7 @@ func (h *Handler) updateModificationPolicy(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "updating the modification approval policy: %s", err.Error())
 		return
 	}
-	audit.SetAuditInfo(c, audit.UpdateModificationApprovalPolicy, updated.Name, nil)
+	auditPolicyMutation(c, audit.UpdateModificationApprovalPolicy, caller, "update", "ok", "", updated)
 	succeed(c, updated)
 }
 
@@ -227,6 +233,8 @@ func (h *Handler) deleteModificationPolicy(c *gin.Context) {
 		return
 	}
 	if !canManageModificationPolicy(user, existing) {
+		auditPolicyMutation(c, audit.DeleteModificationApprovalPolicy, caller, "delete", "refused",
+			"you may not manage this modification approval policy", existing)
 		fail(c, http.StatusForbidden, "you may not manage this modification approval policy")
 		return
 	}
@@ -234,7 +242,7 @@ func (h *Handler) deleteModificationPolicy(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "deleting the modification approval policy: %s", err.Error())
 		return
 	}
-	audit.SetAuditInfo(c, audit.DeleteModificationApprovalPolicy, existing.Name, nil)
+	auditPolicyMutation(c, audit.DeleteModificationApprovalPolicy, caller, "delete", "ok", "", existing)
 	succeed(c, gin.H{"deleted": true, "name": existing.Name})
 }
 

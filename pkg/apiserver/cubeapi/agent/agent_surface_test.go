@@ -65,8 +65,10 @@ func (r stubResolver) DecideOperation(context.Context, appv1.PermissionOperation
 
 // newSurfaceRouter builds the agent surface behind a stand-in for the session
 // middleware: the real one needs a signed token and a cluster, while these tests
-// are about what the handlers do once a session exists.
-func newSurfaceRouter(session *appv1.AgentSession, resolver permission.Resolver) *gin.Engine {
+// are about what the handlers do once a session exists. Extra middleware runs
+// after the session is established and before the route, so a test can observe
+// what the handler attached to the request (for example the audit chain).
+func newSurfaceRouter(session *appv1.AgentSession, resolver permission.Resolver, extra ...gin.HandlerFunc) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
@@ -88,7 +90,8 @@ func newSurfaceRouter(session *appv1.AgentSession, resolver permission.Resolver)
 		c.Next()
 	}
 
-	group := router.Group(agentapi.Prefix, authenticate)
+	middlewares := append([]gin.HandlerFunc{authenticate}, extra...)
+	group := router.Group(agentapi.Prefix, middlewares...)
 	AddAgentApisTo(group)
 	return router
 }

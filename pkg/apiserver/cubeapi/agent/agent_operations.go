@@ -113,6 +113,7 @@ func toolForOperation(operation appv1.PermissionOperation) (appv1.ToolName, bool
 
 func decideOperation(c *gin.Context, operation appv1.PermissionOperation, target permission.Target) (permission.Decision, bool) {
 	decision := permission.ResolverFrom(c.Request.Context()).DecideOperation(c.Request.Context(), operation, target)
+	attachOperationAudit(c, operation, target, decision)
 	if decision.Allowed {
 		return decision, true
 	}
@@ -177,6 +178,7 @@ func listResources(c *gin.Context) {
 		return
 	}
 	if gvk.Kind == "Secret" {
+		attachRefusalTarget(c, gvk, namespace, "")
 		fail(c, http.StatusForbidden, "a Secret's contents are never readable by an agent session")
 		return
 	}
@@ -187,19 +189,33 @@ func listResources(c *gin.Context) {
 		return
 	}
 	items := make([]map[string]interface{}, 0, len(list.Items))
+	// The list is filtered object by object. The audit record keeps the first
+	// reachable object's grant (or the first refusal when nothing was
+	// reachable) and a coarse target: it says which authorization shaped the
+	// list without copying any object content into the record.
+	var matched *permission.Decision
 	for i := range list.Items {
 		object := &list.Items[i]
 		target := permission.Target{
-			Namespace:   namespace,
-			UID:         string(object.GetUID()),
-			GVK:         gvk,
-			Name:        object.GetName(),
-			Labels:      object.GetLabels(),
-			Annotations: object.GetAnnotations(),
+			Namespace:       namespace,
+			UID:             string(object.GetUID()),
+			GVK:             gvk,
+			Name:            object.GetName(),
+			ResourceVersion: object.GetResourceVersion(),
+			Labels:          object.GetLabels(),
+			Annotations:     object.GetAnnotations(),
 		}
 		decision := permission.ResolverFrom(c.Request.Context()).DecideOperation(c.Request.Context(), operation, target)
 		if !decision.Allowed {
+			if matched == nil {
+				denied := decision
+				matched = &denied
+			}
 			continue
+		}
+		if matched == nil || !matched.Allowed {
+			allowed := decision
+			matched = &allowed
 		}
 		items = append(items, map[string]interface{}{
 			"apiVersion": gvk.GroupVersion().String(),
@@ -209,6 +225,9 @@ func listResources(c *gin.Context) {
 			"uid":        string(object.GetUID()),
 			"labels":     object.GetLabels(),
 		})
+	}
+	if matched != nil {
+		attachListAudit(c, operation, namespace, gvk, *matched)
 	}
 	succeed(c, gin.H{"items": items, "total": len(items)})
 }
@@ -267,6 +286,7 @@ func applyResource(c *gin.Context) {
 		return
 	}
 	if gvk.Kind == "Secret" {
+		attachRefusalTarget(c, gvk, namespace, name)
 		fail(c, http.StatusForbidden, "a Secret is never writable through the agent surface")
 		return
 	}
@@ -307,6 +327,7 @@ func applyResource(c *gin.Context) {
 	existing, getErr := access.dynamic.Resource(gvr).Namespace(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
 	if getErr == nil {
 		target.UID = string(existing.GetUID())
+		target.ResourceVersion = existing.GetResourceVersion()
 		target.Labels = existing.GetLabels()
 		target.Annotations = existing.GetAnnotations()
 	} else if !apierrors.IsNotFound(getErr) {
@@ -392,6 +413,7 @@ func deleteResource(c *gin.Context) {
 		return
 	}
 	if gvk.Kind == "Secret" {
+		attachRefusalTarget(c, gvk, namespace, name)
 		fail(c, http.StatusForbidden, "a Secret is never deletable through the agent surface")
 		return
 	}
@@ -401,12 +423,13 @@ func deleteResource(c *gin.Context) {
 		return
 	}
 	target := permission.Target{
-		Namespace:   namespace,
-		UID:         string(object.GetUID()),
-		GVK:         gvk,
-		Name:        name,
-		Labels:      object.GetLabels(),
-		Annotations: object.GetAnnotations(),
+		Namespace:       namespace,
+		UID:             string(object.GetUID()),
+		GVK:             gvk,
+		Name:            name,
+		ResourceVersion: object.GetResourceVersion(),
+		Labels:          object.GetLabels(),
+		Annotations:     object.GetAnnotations(),
 	}
 	if _, ok := decideOperation(c, operation, target); !ok {
 		return
@@ -475,12 +498,13 @@ func execResource(c *gin.Context) {
 		return
 	}
 	target := permission.Target{
-		Namespace:   namespace,
-		UID:         string(podObject.GetUID()),
-		GVK:         gvk,
-		Name:        name,
-		Labels:      podObject.GetLabels(),
-		Annotations: podObject.GetAnnotations(),
+		Namespace:       namespace,
+		UID:             string(podObject.GetUID()),
+		GVK:             gvk,
+		Name:            name,
+		ResourceVersion: podObject.GetResourceVersion(),
+		Labels:          podObject.GetLabels(),
+		Annotations:     podObject.GetAnnotations(),
 	}
 	decision, ok := decideOperation(c, operation, target)
 	if !ok {

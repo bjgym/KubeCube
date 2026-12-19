@@ -195,6 +195,7 @@ func grantOf(permission *appv1.AgentPermission, session *appv1.AgentSession, now
 	spec := permission.Spec
 	grant := Grant{
 		Name:        permission.Name,
+		UID:         string(permission.UID),
 		Effect:      spec.Effect,
 		Tools:       spec.Tools,
 		Operations:  append([]appv1.PermissionOperation(nil), spec.Operations...),

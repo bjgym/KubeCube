@@ -182,6 +182,7 @@ func readNamedTarget(c *gin.Context, access *memberAccess, apiVersion, namespace
 		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
 	}
 	if gvk.Kind == "Secret" {
+		attachRefusalTarget(c, gvk, namespace, name)
 		fail(c, http.StatusForbidden, "a Secret's contents are never readable by an agent session, in a sandbox or out of one")
 		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
 	}
@@ -200,11 +201,13 @@ func readNamedTarget(c *gin.Context, access *memberAccess, apiVersion, namespace
 	}
 
 	target := permission.Target{
-		Namespace:   namespace,
-		GVK:         gvk,
-		Name:        name,
-		Labels:      object.GetLabels(),
-		Annotations: object.GetAnnotations(),
+		Namespace:       namespace,
+		UID:             string(object.GetUID()),
+		GVK:             gvk,
+		Name:            name,
+		ResourceVersion: object.GetResourceVersion(),
+		Labels:          object.GetLabels(),
+		Annotations:     object.GetAnnotations(),
 	}
 	return object, target, gvr, gvk, true
 }

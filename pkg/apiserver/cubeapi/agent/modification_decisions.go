@@ -236,6 +236,7 @@ func (h *Handler) consentModificationRequest(c *gin.Context) {
 		return false, nil
 	})
 	if err != nil {
+		h.auditModificationDecisionRefusal(c, audit.ConsentModificationRequest, namespace, name, caller, "decision", err)
 		writeModificationError(c, err)
 		return
 	}
@@ -290,6 +291,7 @@ func (h *Handler) approveModificationRequest(c *gin.Context) {
 		return false, nil
 	})
 	if err != nil {
+		h.auditModificationDecisionRefusal(c, audit.ApproveModificationRequest, namespace, name, caller, "decision", err)
 		writeModificationError(c, err)
 		return
 	}
@@ -357,6 +359,7 @@ func (h *Handler) rejectModificationRequest(c *gin.Context) {
 		return false, nil
 	})
 	if err != nil {
+		h.auditModificationDecisionRefusal(c, audit.RejectModificationRequest, namespace, name, caller, "decision", err)
 		writeModificationError(c, err)
 		return
 	}
@@ -405,6 +408,7 @@ func (h *Handler) cancelModificationRequest(c *gin.Context) {
 		return false, nil
 	})
 	if err != nil {
+		h.auditModificationDecisionRefusal(c, audit.CancelModificationRequest, namespace, name, caller, "decision", err)
 		writeModificationError(c, err)
 		return
 	}
@@ -425,8 +429,6 @@ func (h *Handler) afterModificationDecision(c *gin.Context, caller string, reque
 			request = finished
 		}
 		requestregistry.Notify(request.Name)
-		_ = event
-		c = audit.SetAuditInfo(c, audit.ExecuteModificationRequest, request.Name, nil)
 	}
 	if request.Name == "" {
 		return
@@ -441,9 +443,9 @@ func (h *Handler) afterModificationDecision(c *gin.Context, caller string, reque
 		fail(c, http.StatusForbidden, "you have no relation to this modification request")
 		return
 	}
-	if !claimed && event != nil {
-		c = audit.SetAuditInfo(c, event, request.Name, nil)
-	}
+	// One record per accepted decision, and one for a final approval plus its
+	// execution. A refused decision is recorded where mutate returned its error.
+	h.auditModificationDecision(c, event, caller, current, claimed)
 	succeed(c, view)
 }
 

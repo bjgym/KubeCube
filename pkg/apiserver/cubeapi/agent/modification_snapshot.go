@@ -324,6 +324,7 @@ func (h *Handler) getModificationRequestTechnical(c *gin.Context) {
 		return
 	}
 	if !modificationCanView(ctx, caller, request) {
+		sendModificationDeny(c, request, caller, "visibility", "you have no relation to this modification request", http.StatusForbidden)
 		fail(c, http.StatusForbidden, "you have no relation to this modification request")
 		return
 	}
@@ -331,10 +332,12 @@ func (h *Handler) getModificationRequestTechnical(c *gin.Context) {
 	target := request.Spec.Target
 	allowed, err := targetReadRBAC(ctx, target.Cluster, caller, target.Kind, target.Namespace)
 	if err != nil {
+		sendModificationDeny(c, request, caller, "target-read-rbac-check", "the target read RBAC could not be checked: "+err.Error(), http.StatusServiceUnavailable)
 		fail(c, http.StatusServiceUnavailable, "the target read RBAC could not be checked: %s", err.Error())
 		return
 	}
 	if !allowed {
+		sendModificationDeny(c, request, caller, "target-read-rbac", "you do not hold live read RBAC for the target "+target.Kind+" in namespace "+target.Namespace, http.StatusForbidden)
 		fail(c, http.StatusForbidden, "you do not hold live read RBAC for the target %s in namespace %s", target.Kind, target.Namespace)
 		return
 	}

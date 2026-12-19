@@ -185,6 +185,21 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 	if !ok {
 		return
 	}
+	// Seed the tool-call audit chain with the acting session, owner and tool
+	// before any validation can refuse the call. The agent audit middleware
+	// adds the argument hash, response digest and any refusal reason; success
+	// adds the request identity, target pins and the structured creation record.
+	c = audit.SetChain(c, audit.Chain{
+		SessionUID:       string(session.UID),
+		GroupUID:         session.Spec.GroupRef.UID,
+		SessionName:      session.Name,
+		SessionNamespace: session.Namespace,
+		GroupName:        session.Spec.GroupRef.Name,
+		GroupNamespace:   session.Spec.GroupRef.Namespace,
+		Cluster:          session.Spec.GroupRef.Cluster,
+		Owner:            session.Spec.Owner.User,
+		Tool:             string(tool),
+	})
 	if session.Status.Phase != appv1.SessionPhaseReady {
 		fail(c, http.StatusConflict, "the session is %s, and a modification is proposed from a %s session", session.Status.Phase, appv1.SessionPhaseReady)
 		return
@@ -223,6 +238,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
+	c = audit.SetChain(c, audit.Chain{RequestID: name, ArgsHash: argsDigest})
 
 	cli, err := pivot()
 	if err != nil {
@@ -239,6 +255,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 			failModificationSubmit(c, err)
 			return
 		}
+		auditModificationReplay(c, initialized, &session)
 		succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
 		return
 	} else if !apierrors.IsNotFound(err) {
@@ -253,6 +270,10 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		Namespace:  sub.Namespace,
 		Name:       sub.Name,
 	}
+	c = audit.SetChain(c, audit.Chain{Target: &audit.Target{
+		Cluster: target.Cluster, APIVersion: target.APIVersion, Kind: target.Kind,
+		Namespace: target.Namespace, Name: target.Name,
+	}})
 	if err := modification.ValidateTargetRef(tool, target); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
@@ -293,6 +314,24 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		Owner: owner, Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(tool, resolution) {
+		// A policy that prohibits the tool refuses the submission before any
+		// record exists. Put the policy identities and reason on the tool-call
+		// audit chain so the refusal still names which policy applied.
+		chain := audit.ChainFrom(c)
+		details := map[string]interface{}{
+			"event":    "deny",
+			"stage":    "allowed-tools",
+			"outcome":  "refused",
+			"actor":    "agent:" + session.Name,
+			"owner":    owner,
+			"tool":     string(tool),
+			"reason":   fmt.Sprintf("the tool %s is not allowed by the applicable modification approval policy", tool),
+			"policies": resolution.Policies,
+		}
+		if chain.Target != nil {
+			details["target"] = chain.Target
+		}
+		c = audit.SetChain(c, audit.Chain{Details: details})
 		fail(c, http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", tool)
 		return
 	}
@@ -304,6 +343,11 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 	}
 	target.UID = string(object.GetUID())
 	target.ResourceVersion = object.GetResourceVersion()
+	c = audit.SetChain(c, audit.Chain{Target: &audit.Target{
+		Cluster: target.Cluster, APIVersion: target.APIVersion, Kind: target.Kind,
+		Namespace: target.Namespace, Name: target.Name,
+		UID: target.UID, ResourceVersion: target.ResourceVersion,
+	}})
 	if target.UID == "" || target.ResourceVersion == "" {
 		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
 		return
@@ -343,6 +387,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 				failModificationSubmit(c, err)
 				return
 			}
+			auditModificationReplay(c, initialized, &session)
 			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
 			return
 		}
@@ -392,6 +437,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 				failModificationSubmit(c, err)
 				return
 			}
+			auditModificationReplay(c, initialized, &session)
 			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(initialized))
 			return
 		}
@@ -407,6 +453,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		latest := &appv1.ModificationRequest{}
 		if getErr := cli.Direct().Get(ctx, types.NamespacedName{Namespace: session.Namespace, Name: name}, latest); getErr == nil &&
 			latest.Spec.SessionRef.UID == string(session.UID) && agentapi.SameSubmission(latest.Spec.ArgsDigest, argsDigest) && latest.Status.Phase != "" {
+			auditModificationReplay(c, latest, &session)
 			succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(latest))
 			return
 		}
@@ -414,7 +461,9 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	requestregistry.Notify(name)
-	audit.SetAuditInfo(c, audit.CreateModificationRequest, name, nil)
+	record := modificationCreationRecord(request, &session)
+	setModificationSubmitChain(c, request, &session, record)
+	sendModificationCreate(c, request, &session)
 	succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(request))
 }
 

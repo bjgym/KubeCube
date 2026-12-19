@@ -17,6 +17,7 @@ limitations under the License.
 package agent
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
@@ -57,15 +58,40 @@ func ToolOf(method, path string) appv1.ToolName {
 		return appv1.ToolListRequests
 	case rest == "/permission-requests":
 		return appv1.ToolRequestPermission
-	case strings.HasPrefix(rest, "/resources/"):
-		switch {
-		case strings.HasSuffix(rest, "/events"):
-			return appv1.ToolGetEvents
-		case strings.HasSuffix(rest, "/logs"):
-			return appv1.ToolGetLogs
-		default:
-			return appv1.ToolGetResource
+	case rest == "/resources":
+		if method == http.MethodGet {
+			return appv1.ToolListResources
 		}
+		return ""
+	case strings.HasPrefix(rest, "/resources/"):
+		// A resource path is one object addressed by four different calls: the
+		// method and the trailing segment say which tool the surface served.
+		// Leaving every resource call as get_resource would attribute a delete
+		// or an exec to a read. Segments are counted rather than matched by
+		// suffix, so an object named "events", "logs" or "exec" keeps the tool
+		// its route serves.
+		segments := strings.Split(strings.TrimPrefix(rest, "/resources/"), "/")
+		switch len(segments) {
+		case 3:
+			switch method {
+			case http.MethodGet:
+				return appv1.ToolGetResource
+			case http.MethodPost:
+				return appv1.ToolResourceApply
+			case http.MethodDelete:
+				return appv1.ToolResourceDelete
+			}
+		case 4:
+			switch {
+			case method == http.MethodGet && segments[3] == "events":
+				return appv1.ToolGetEvents
+			case method == http.MethodGet && segments[3] == "logs":
+				return appv1.ToolGetLogs
+			case method == http.MethodPost && segments[3] == "exec":
+				return appv1.ToolPodExec
+			}
+		}
+		return ""
 	case strings.HasPrefix(rest, "/charts/"):
 		return appv1.ToolListChartVersions
 	case rest == "/group/render":

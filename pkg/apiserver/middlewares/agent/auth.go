@@ -31,6 +31,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
@@ -93,6 +94,20 @@ func AgentAuth(objects permission.GroupObjectsFunc) gin.HandlerFunc {
 			refuse(c)
 			return
 		}
+
+		// Seed the audit chain with the acting identity as soon as the session
+		// is resolved, so a call refused before (or without) an authorization
+		// decision still records which session, owner and group acted.
+		auditutils.SetChain(c, auditutils.Chain{
+			Owner:            resolved.Owner,
+			SessionUID:       resolved.UID,
+			GroupUID:         resolved.GroupUID,
+			SessionName:      resolved.SessionName,
+			SessionNamespace: resolved.SessionNamespace,
+			GroupName:        session.Spec.GroupRef.Name,
+			GroupNamespace:   session.Spec.GroupRef.Namespace,
+			Cluster:          session.Spec.GroupRef.Cluster,
+		})
 
 		// The membership a baseline is judged against is the group's full
 		// membership — declared members and the closure behind them — read from

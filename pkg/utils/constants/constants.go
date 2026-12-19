@@ -58,10 +58,15 @@ const (
 	// EventTypeAgentCall is a tool an agent session called. It is not a person
 	// writing, and recording it as one would hide who acted.
 	EventTypeAgentCall = "agentcall"
-	EventResourceType  = "resourceType"
-	EventAccountId     = "accountId"
-	EventObjectName    = "objectName"
-	EventRespBody      = "responseBody"
+
+	// EventTypeInternal marks a server- or controller-originated audit record
+	// (for example a deadline timeout or an expired execution lease) that has no
+	// HTTP caller. It is still a record of a state change, not a user write.
+	EventTypeInternal = "internal"
+	EventResourceType = "resourceType"
+	EventAccountId    = "accountId"
+	EventObjectName   = "objectName"
+	EventRespBody     = "responseBody"
 
 	AuthorizationHeader        = "Authorization"
 	DefaultTokenExpireDuration = 3600 // 1 hour

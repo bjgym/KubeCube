@@ -120,6 +120,15 @@ var (
 	RejectModificationRequest  = &EventInfo{"ModificationRequest.Reject", "ModificationRequest.Reject", "modificationrequest"}
 	ExecuteModificationRequest = &EventInfo{"ModificationRequest.Execute", "ModificationRequest.Execute", "modificationrequest"}
 	CancelModificationRequest  = &EventInfo{"ModificationRequest.Cancel", "ModificationRequest.Cancel", "modificationrequest"}
+	// TimeoutModificationRequest is written by the modification controller when
+	// the absolute decision deadline passes without the required decisions.
+	TimeoutModificationRequest = &EventInfo{"ModificationRequest.Timeout", "ModificationRequest.Timeout", "modificationrequest"}
+	// ExpireModificationRequest is written when an Executing claim's lease ends
+	// without a recorded result; the request becomes Unknown and is never retried.
+	ExpireModificationRequest = &EventInfo{"ModificationRequest.Expire", "ModificationRequest.Expire", "modificationrequest"}
+	// DenyModificationRequest records a target/RBAC refusal that never reaches a
+	// decision or execution ledger (for example reading technical details).
+	DenyModificationRequest = &EventInfo{"ModificationRequest.Deny", "ModificationRequest.Deny", "modificationrequest"}
 
 	// ModificationApprovalPolicy events (human API).
 	CreateModificationApprovalPolicy = &EventInfo{"ModificationApprovalPolicy.Create", "ModificationApprovalPolicy.Create", "modificationapprovalpolicy"}

@@ -323,6 +323,7 @@ func (h *Handler) getModificationRequest(c *gin.Context) {
 	}
 	view, visible := modificationViewOf(c.Request.Context(), user, request)
 	if !visible {
+		sendModificationDeny(c, request, user, "visibility", "you have no relation to this modification request", http.StatusForbidden)
 		fail(c, http.StatusForbidden, "you have no relation to this modification request")
 		return
 	}

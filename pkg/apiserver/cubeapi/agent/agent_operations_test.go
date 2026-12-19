@@ -21,13 +21,16 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	auditdef "github.com/kubecube-io/kubecube/pkg/utils/audit"
 )
 
 func sandboxOperationSession(tools ...appv1.ToolName) *appv1.AgentSession {
@@ -160,5 +163,331 @@ func TestAgentSurfaceExecConstraintsDoNotRequireGetYAML(t *testing.T) {
 		[]byte(`{"container":"app","command":["rm","-rf","/"]}`))
 	if denied.Code != http.StatusForbidden {
 		t.Fatalf("a command outside the constraint = %d, want 403: %s", denied.Code, denied.Body.String())
+	}
+}
+
+// captureAuditChains records the audit chain each routed call attached, after
+// the handler has finished and while the gin context still holds it.
+func captureAuditChains() (gin.HandlerFunc, *[]auditdef.Chain) {
+	chains := &[]auditdef.Chain{}
+	return func(c *gin.Context) {
+		c.Next()
+		*chains = append(*chains, auditdef.ChainFrom(c))
+	}, chains
+}
+
+func objectWithIdentity(object *unstructured.Unstructured, uid, resourceVersion string) *unstructured.Unstructured {
+	object.SetUID(types.UID(uid))
+	object.SetResourceVersion(resourceVersion)
+	return object
+}
+
+func podWithIdentity(name, uid, resourceVersion string) *unstructured.Unstructured {
+	pod := objectWithIdentity(unstructuredObject("v1", "Pod", testNamespace, name, nil), uid, resourceVersion)
+	if err := unstructured.SetNestedSlice(pod.Object, []interface{}{
+		map[string]interface{}{"name": "app", "image": "busybox"},
+	}, "spec", "containers"); err != nil {
+		panic(err)
+	}
+	return pod
+}
+
+// The direct-operation funnel attaches the matched authorization and the pinned
+// target for every operation it allows, including the resource version the
+// decision was taken against.
+func TestDirectOperationsAttachTheAuditChain(t *testing.T) {
+	startPlatform(t, nil, nil)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic(
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}), "web-uid", "42"),
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "worker", map[string]string{"app": "worker"}), "worker-uid", "43"),
+		podWithIdentity("web-0", "pod-uid", "44"),
+	))
+
+	previousExec := runPodExec
+	runPodExec = func(context.Context, *memberAccess, string, string, string, []string) (podExecResult, error) {
+		return podExecResult{Stdout: "ok\n"}, nil
+	}
+	t.Cleanup(func() { runPodExec = previousExec })
+
+	resolver := stubResolver{decision: permission.Decision{
+		Allowed:  true,
+		Grant:    "direct-allow",
+		GrantUID: "perm-allow-uid",
+	}}
+	capture, chains := captureAuditChains()
+	router := newSurfaceRouter(
+		sandboxOperationSession(appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec),
+		resolver, capture)
+
+	applied := perform(router, http.MethodPost,
+		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "",
+		[]byte(`{"manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":2}}}`))
+	if applied.Code != http.StatusOK {
+		t.Fatalf("apply = %d: %s", applied.Code, applied.Body.String())
+	}
+	deleted := perform(router, http.MethodDelete,
+		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/worker?apiVersion=apps%2Fv1", "", nil)
+	if deleted.Code != http.StatusOK {
+		t.Fatalf("delete = %d: %s", deleted.Code, deleted.Body.String())
+	}
+	executed := perform(router, http.MethodPost,
+		agentapi.Prefix+"/resources/"+testNamespace+"/Pod/web-0/exec?apiVersion=v1", "",
+		[]byte(`{"container":"app","command":["echo","ok"]}`))
+	if executed.Code != http.StatusOK {
+		t.Fatalf("exec = %d: %s", executed.Code, executed.Body.String())
+	}
+
+	if len(*chains) != 3 {
+		t.Fatalf("captured %d audit chains, want one per direct operation", len(*chains))
+	}
+	want := []struct {
+		tool                            appv1.ToolName
+		operation                       appv1.PermissionOperation
+		apiVersion, kind, name, uid, rv string
+	}{
+		{appv1.ToolResourceApply, appv1.OperationApply, "apps/v1", "Deployment", "web", "web-uid", "42"},
+		{appv1.ToolResourceDelete, appv1.OperationDelete, "apps/v1", "Deployment", "worker", "worker-uid", "43"},
+		{appv1.ToolPodExec, appv1.OperationExec, "v1", "Pod", "web-0", "pod-uid", "44"},
+	}
+	for i, expected := range want {
+		chain := (*chains)[i]
+		if chain.Tool != string(expected.tool) {
+			t.Errorf("call %d tool = %q, want %q", i, chain.Tool, expected.tool)
+		}
+		if chain.PermissionUID != "perm-allow-uid" || chain.PermissionGrant != "direct-allow" {
+			t.Errorf("call %d permission = uid %q grant %q, want the matched grant", i, chain.PermissionUID, chain.PermissionGrant)
+		}
+		if chain.Target == nil {
+			t.Fatalf("call %d attached no audit target", i)
+		}
+		if chain.Target.Cluster != testCluster || chain.Target.APIVersion != expected.apiVersion ||
+			chain.Target.Kind != expected.kind || chain.Target.Namespace != testNamespace ||
+			chain.Target.Name != expected.name || chain.Target.UID != expected.uid ||
+			chain.Target.ResourceVersion != expected.rv {
+			t.Errorf("call %d target = %+v, want the pinned %s/%s", i, chain.Target, expected.kind, expected.name)
+		}
+		details, ok := chain.Details.(operationAuditDetails)
+		if !ok || details.Operation != string(expected.operation) {
+			t.Errorf("call %d details = %#v, want the operation %q", i, chain.Details, expected.operation)
+		}
+	}
+}
+
+// A refused direct operation carries the refusing grant's UID and name, the
+// target it was refused for and the actionable hint.
+func TestDeniedDirectOperationAttachesTheAuditChain(t *testing.T) {
+	startPlatform(t, nil, nil)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic(
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}), "web-uid", "42"),
+	))
+
+	resolver := stubResolver{decision: permission.Decision{
+		Allowed:  false,
+		Reason:   "the authorization direct-deny refuses this object",
+		Grant:    "direct-deny",
+		GrantUID: "perm-deny-uid",
+		Hint:     true,
+	}}
+	capture, chains := captureAuditChains()
+	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolResourceApply), resolver, capture)
+
+	recorder := perform(router, http.MethodPost,
+		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "",
+		[]byte(`{"manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":2}}}`))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("apply = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+	if len(*chains) != 1 {
+		t.Fatalf("captured %d audit chains, want one", len(*chains))
+	}
+	chain := (*chains)[0]
+	if chain.Tool != string(appv1.ToolResourceApply) ||
+		chain.PermissionUID != "perm-deny-uid" || chain.PermissionGrant != "direct-deny" {
+		t.Errorf("chain = tool %q permission uid %q grant %q, want the refusing grant", chain.Tool, chain.PermissionUID, chain.PermissionGrant)
+	}
+	if chain.Target == nil || chain.Target.UID != "web-uid" || chain.Target.ResourceVersion != "42" ||
+		chain.Target.Cluster != testCluster || chain.Target.Namespace != testNamespace || chain.Target.Name != "web" {
+		t.Errorf("chain target = %+v, want the pinned refused object", chain.Target)
+	}
+	details, ok := chain.Details.(operationAuditDetails)
+	if !ok || details.Operation != string(appv1.OperationApply) || !details.Hint {
+		t.Errorf("chain details = %#v, want operation apply with the hint", chain.Details)
+	}
+}
+
+// The read decision funnel attaches the matched permission and the exact object
+// for an allowed read and for a refusal alike.
+func TestGetResourceAttachesTheAuditChain(t *testing.T) {
+	setup := func(t *testing.T) {
+		t.Helper()
+		startPlatform(t, nil, nil)
+		withMemberMapper(t, memberMapper())
+		withMemberReads(t, newFakeDynamic(
+			objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}), "web-uid", "42"),
+		))
+	}
+
+	t.Run("allowed", func(t *testing.T) {
+		setup(t)
+		capture, chains := captureAuditChains()
+		router := newSurfaceRouter(readySession(), stubResolver{decision: permission.Decision{
+			Allowed:  true,
+			Grant:    "read-allow",
+			GrantUID: "perm-read-uid",
+		}}, capture)
+		recorder := perform(router, http.MethodGet,
+			agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET deployment = %d: %s", recorder.Code, recorder.Body.String())
+		}
+		if len(*chains) != 1 {
+			t.Fatalf("captured %d audit chains, want one", len(*chains))
+		}
+		chain := (*chains)[0]
+		if chain.Tool != string(appv1.ToolGetResource) ||
+			chain.PermissionUID != "perm-read-uid" || chain.PermissionGrant != "read-allow" {
+			t.Errorf("chain = tool %q permission uid %q grant %q, want the matched read grant", chain.Tool, chain.PermissionUID, chain.PermissionGrant)
+		}
+		if chain.Target == nil || chain.Target.Cluster != testCluster ||
+			chain.Target.APIVersion != "apps/v1" || chain.Target.Kind != "Deployment" ||
+			chain.Target.Namespace != testNamespace || chain.Target.Name != "web" ||
+			chain.Target.UID != "web-uid" || chain.Target.ResourceVersion != "42" {
+			t.Errorf("chain target = %+v, want the exact deployment", chain.Target)
+		}
+		details, ok := chain.Details.(operationAuditDetails)
+		if !ok || details.Operation != string(appv1.OperationGet) {
+			t.Errorf("chain details = %#v, want operation get", chain.Details)
+		}
+	})
+
+	t.Run("denied", func(t *testing.T) {
+		setup(t)
+		capture, chains := captureAuditChains()
+		router := newSurfaceRouter(readySession(), stubResolver{decision: permission.Decision{
+			Allowed:  false,
+			Reason:   "the authorization read-deny refuses this object",
+			Grant:    "read-deny",
+			GrantUID: "perm-deny-uid",
+			Hint:     true,
+		}}, capture)
+		recorder := perform(router, http.MethodGet,
+			agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", nil)
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("GET deployment = %d, want 403: %s", recorder.Code, recorder.Body.String())
+		}
+		if len(*chains) != 1 {
+			t.Fatalf("captured %d audit chains, want one", len(*chains))
+		}
+		chain := (*chains)[0]
+		if chain.Tool != string(appv1.ToolGetResource) ||
+			chain.PermissionUID != "perm-deny-uid" || chain.PermissionGrant != "read-deny" {
+			t.Errorf("chain = tool %q permission uid %q grant %q, want the refusing grant", chain.Tool, chain.PermissionUID, chain.PermissionGrant)
+		}
+		if chain.Target == nil || chain.Target.UID != "web-uid" || chain.Target.ResourceVersion != "42" {
+			t.Errorf("chain target = %+v, want the refused object", chain.Target)
+		}
+		details, ok := chain.Details.(operationAuditDetails)
+		if !ok || details.Operation != string(appv1.OperationGet) || !details.Hint {
+			t.Errorf("chain details = %#v, want operation get with the hint", chain.Details)
+		}
+	})
+}
+
+// A filtered list records the grant that matched an allowed object and a coarse
+// target rather than any single object's identity.
+func TestListResourcesAttachesTheMatchedGrant(t *testing.T) {
+	startPlatform(t, nil, nil)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic(
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}), "web-uid", "42"),
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "other", map[string]string{"app": "other"}), "other-uid", "43"),
+	))
+	resolver := permission.Set{Grants: []permission.Grant{{
+		Name:       "list-web-only",
+		UID:        "list-grant-uid",
+		Effect:     appv1.PermissionEffectAllow,
+		Operations: []appv1.PermissionOperation{appv1.OperationList},
+		Scope: permission.Scope{
+			Namespaces: []string{testNamespace},
+			Objects:    []appv1.TargetObject{{Namespace: testNamespace, APIVersion: "apps/v1", Kind: "Deployment", Name: "web"}},
+		},
+	}}}
+	capture, chains := captureAuditChains()
+	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolListResources), resolver, capture)
+	recorder := perform(router, http.MethodGet,
+		agentapi.Resources()+"?namespace="+testNamespace+"&apiVersion=apps%2Fv1&kind=Deployment", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("list resources = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer struct {
+		Total int `json:"total"`
+	}
+	decodeInto(t, recorder, &answer)
+	if answer.Total != 1 {
+		t.Fatalf("list total = %d, want only the granted object", answer.Total)
+	}
+	if len(*chains) != 1 {
+		t.Fatalf("captured %d audit chains, want one", len(*chains))
+	}
+	chain := (*chains)[0]
+	if chain.Tool != string(appv1.ToolListResources) ||
+		chain.PermissionUID != "list-grant-uid" || chain.PermissionGrant != "list-web-only" {
+		t.Errorf("chain = tool %q permission uid %q grant %q, want the grant that allowed the listed object", chain.Tool, chain.PermissionUID, chain.PermissionGrant)
+	}
+	if chain.Target == nil || chain.Target.Cluster != testCluster ||
+		chain.Target.APIVersion != "apps/v1" || chain.Target.Kind != "Deployment" ||
+		chain.Target.Namespace != testNamespace {
+		t.Errorf("chain target = %+v, want the coarse list target", chain.Target)
+	}
+	if chain.Target.Name != "" || chain.Target.UID != "" || chain.Target.ResourceVersion != "" {
+		t.Errorf("chain target = %+v, want no single object identity on a list", chain.Target)
+	}
+	details, ok := chain.Details.(operationAuditDetails)
+	if !ok || details.Operation != string(appv1.OperationList) {
+		t.Errorf("chain details = %#v, want operation list", chain.Details)
+	}
+}
+
+// When no listed object was reachable, the record carries the grant that refused
+// them and the same coarse target, without listing object content.
+func TestListResourcesWithNoAllowedObjectRecordsTheDenyingGrant(t *testing.T) {
+	startPlatform(t, nil, nil)
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic(
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}), "web-uid", "42"),
+		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "other", map[string]string{"app": "other"}), "other-uid", "43"),
+	))
+	resolver := permission.Set{Grants: []permission.Grant{{
+		Name:       "list-deny",
+		UID:        "list-deny-uid",
+		Effect:     appv1.PermissionEffectDeny,
+		Operations: []appv1.PermissionOperation{appv1.OperationList},
+		Scope:      permission.Scope{Namespaces: []string{testNamespace}},
+	}}}
+	capture, chains := captureAuditChains()
+	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolListResources), resolver, capture)
+	recorder := perform(router, http.MethodGet,
+		agentapi.Resources()+"?namespace="+testNamespace+"&apiVersion=apps%2Fv1&kind=Deployment", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("list resources = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer struct {
+		Total int `json:"total"`
+	}
+	decodeInto(t, recorder, &answer)
+	if answer.Total != 0 {
+		t.Fatalf("list total = %d, want none reachable under the deny", answer.Total)
+	}
+	if len(*chains) != 1 {
+		t.Fatalf("captured %d audit chains, want one", len(*chains))
+	}
+	chain := (*chains)[0]
+	if chain.PermissionUID != "list-deny-uid" || chain.PermissionGrant != "list-deny" {
+		t.Errorf("chain permission = uid %q grant %q, want the refusing grant", chain.PermissionUID, chain.PermissionGrant)
+	}
+	if chain.Target == nil || chain.Target.Kind != "Deployment" || chain.Target.Namespace != testNamespace || chain.Target.Name != "" {
+		t.Errorf("chain target = %+v, want the coarse list target", chain.Target)
 	}
 }

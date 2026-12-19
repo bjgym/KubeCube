@@ -675,6 +675,7 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 	// A Secret is refused before it is read, not after: the rule is about its
 	// contents, and reading them to decide would already have read them.
 	if gvk.Kind == "Secret" {
+		attachRefusalTarget(c, gvk, namespace, name)
 		fail(c, http.StatusForbidden, "a Secret's contents are never readable by an agent session, in a sandbox or out of one")
 		return nil, permission.Target{}, schema.GroupVersionResource{}, schema.GroupVersionKind{}, false
 	}
@@ -693,12 +694,13 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 	}
 
 	target := permission.Target{
-		Namespace:   namespace,
-		UID:         string(object.GetUID()),
-		GVK:         gvk,
-		Name:        name,
-		Labels:      object.GetLabels(),
-		Annotations: object.GetAnnotations(),
+		Namespace:       namespace,
+		UID:             string(object.GetUID()),
+		GVK:             gvk,
+		Name:            name,
+		ResourceVersion: object.GetResourceVersion(),
+		Labels:          object.GetLabels(),
+		Annotations:     object.GetAnnotations(),
 	}
 
 	return object, target, gvr, gvk, true
@@ -709,6 +711,8 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 func decide(c *gin.Context, tool appv1.ToolName, target permission.Target) bool {
 	resolver := permission.ResolverFrom(c.Request.Context())
 	decision := resolver.Decide(c.Request.Context(), tool, target)
+	operation, _ := permission.OperationForTool(tool)
+	attachDecisionAudit(c, tool, operation, auditTargetOf(sessionClusterOf(c), target), decision)
 	if decision.Allowed {
 		return true
 	}
