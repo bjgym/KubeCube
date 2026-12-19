@@ -1,6 +1,30 @@
 # v1.9.3
 
 ## Feature
+- add human-approved, content-bound modification requests for sandbox AI
+  sessions: `request_scale_workload`, `request_set_container_image`,
+  `request_restart_workload` and `request_delete_workload` submit one typed,
+  single-target operation as an immutable `ModificationRequest` with a pinned
+  target UID and resourceVersion, a server-generated before/after preview and
+  an optional read-only technical snapshot. Only the session owner can consent;
+  dev and staging require one approval and production requires two distinct
+  approvers; the owner's consent counts toward that total only when they hold
+  live target RBAC. The approval that reaches quorum immediately executes once as
+  that same human through Kubernetes impersonation and no agent-session group,
+  and records `Applied`, `Failed` or `Unknown`; no approval creates a grant,
+  token or direct authorization.
+- add restrictive `ModificationApprovalPolicy` objects at owner, tenant, project
+  and platform scope (default `Manual` or `Reject`, allowed-tools intersection,
+  a 1-minute to 24-hour decision timeout with the shortest policy winning),
+  default-deny deadline expiry to `TimedOut`, execution-claim expiry to
+  `Unknown`, and owner/authority queues, policy settings, typed previews,
+  collapsed technical detail and deep links in the console. Audit records the
+  complete chain — creation, consent, approvals and rejections with ledger
+  order and remaining quorum, escalation, policy rejection, execution
+  attempt/executor/result, timeout, expiry and target/RBAC refusals — and
+  `AgentTool.Call` records now also carry the matched permission UID, target,
+  argument/result digests and route-accurate tool names without logging bodies
+  or Secret content.
 - add the `agent_environment` session capability so an AI using a resource
   group's MCP session can use that group's isolated agent environment: both AI
   presets, the built-in readonly/sandbox defaults and namespace-grain sessions
