@@ -48,11 +48,11 @@ spec:
           metadata:
             type: object
           spec:
-            description: 'ModificationApprovalPolicySpec is a standing policy for
-              modification requests. Administrator policies only restrict; applicable
-              policies combine conservatively: Reject wins, allowed tools intersect
-              and the shortest timeout wins. A session policy can additionally pre-approve
-              selected declared group members for selected request tools.'
+            description: 'ModificationApprovalPolicySpec is an administrator guardrail
+              for modification requests. Guardrails only restrict; applicable policies
+              combine conservatively: Reject wins, allowed tools intersect and the
+              shortest timeout wins. They cannot pre-approve members or override a
+              session''s embedded policy in the permissive direction.'
             properties:
               allowedTools:
                 description: AllowedTools intersects the request-tool catalogue for
@@ -110,120 +110,16 @@ spec:
                 - Manual
                 - Reject
                 type: string
-              defaultApprovedMembers:
-                description: DefaultApprovedMembers are declared group members whose
-                  matching modification requests skip human approval and execute once
-                  as the session owner. Only a session policy may carry them, and
-                  a policy with DefaultAction Reject cannot also list default-approved
-                  members.
-                items:
-                  description: ModificationDefaultApproval is one declared group member
-                    an owner has pre-approved for specific modification tools in one
-                    session. The UID binds the approval to the object instance; a
-                    replacement object needs a new grant.
-                  properties:
-                    cluster:
-                      description: Cluster is the member cluster the target lives
-                        in.
-                      type: string
-                    kind:
-                      description: Kind is the target's workload kind.
-                      type: string
-                    name:
-                      description: Name is the target's name.
-                      type: string
-                    namespace:
-                      description: Namespace is the target's namespace.
-                      type: string
-                    tools:
-                      description: Tools are the request-only modification tools this
-                        member is default-approved for.
-                      items:
-                        description: "ToolName is one MCP tool a session may be granted.
-                          \n The list is the whole catalogue: a tool a session asks
-                          for but this enum does not carry would be refused by the
-                          API server rather than by the code that checks it, which
-                          is the failure worth avoiding. The names are grouped the
-                          way the authorization rules read them — session control,
-                          group reads, sandbox writes, submission — because a session's
-                          allowlist is a subset of this one list whatever class each
-                          name belongs to."
-                        enum:
-                        - list_group_resources
-                        - list_permissions
-                        - describe_group
-                        - request_permission
-                        - get_request
-                        - list_requests
-                        - await_request
-                        - cancel_request
-                        - get_resource
-                        - list_resources
-                        - get_events
-                        - get_logs
-                        - render_member
-                        - validate_change
-                        - list_chart_versions
-                        - resource_apply
-                        - resource_delete
-                        - pod_exec
-                        - sandbox_apply
-                        - sandbox_rollback
-                        - run_smoke_test
-                        - destroy_sandbox
-                        - propose_change
-                        - request_scale_workload
-                        - request_set_container_image
-                        - request_restart_workload
-                        - request_delete_workload
-                        - agent_environment
-                        type: string
-                      type: array
-                    uid:
-                      description: UID is the target object's UID.
-                      type: string
-                  required:
-                  - cluster
-                  - kind
-                  - name
-                  - namespace
-                  - tools
-                  - uid
-                  type: object
-                type: array
-              owner:
-                description: Owner is the session owner when Scope is session.
-                type: string
               project:
                 description: Project is the project name governed when Scope is project.
                 type: string
               scope:
                 description: Scope is the level at which this policy applies.
                 enum:
-                - session
                 - tenant
                 - project
                 - platform
                 type: string
-              sessionRef:
-                description: SessionRef names the AgentSession this policy belongs
-                  to when Scope is session. The UID binds it to that instance, not
-                  to a recreated name.
-                properties:
-                  name:
-                    description: Name of the object.
-                    type: string
-                  namespace:
-                    description: Namespace the object lives in.
-                    type: string
-                  uid:
-                    description: UID of the object.
-                    type: string
-                required:
-                - name
-                - namespace
-                - uid
-                type: object
               tenant:
                 description: Tenant is the tenant name governed when Scope is tenant.
                 type: string

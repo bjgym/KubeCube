@@ -218,16 +218,18 @@ func TestDefaultApprovedAuditRecordReportsNoRemainingApprovals(t *testing.T) {
 	request.Status.Consent = nil
 	request.Status.Escalation = nil
 	request.Status.Approvals = nil
-	// A prod request still records two authority approvers, but the standing
-	// session grant bypassed the human quorum so none are missing.
+	// A prod request still records two authority approvers, but the session's
+	// embedded policy grant bypassed the human quorum so none are missing.
 	request.Status.RequiredAuthorityApprovers = 2
+	sessionRef := appv1.ObjectRef{Namespace: "kubecube-system", Name: "agent-a", UID: "sess-1"}
+	request.Status.Policies = append([]appv1.ObjectRef{sessionRef}, request.Status.Policies...)
 	request.Status.DefaultApproval = &appv1.DefaultApprovalRecord{
-		Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-1"},
+		Policy:  sessionRef,
 		Tool:    appv1.ToolRequestScaleWorkload,
 		Owner:   "alice",
 		At:      at,
 		Digest:  "sha256:req",
-		Message: "default-approved by session policy kubecube-system/map-session-abc; executing once as alice",
+		Message: "default-approved by session policy kubecube-system/agent-a; executing once as alice",
 	}
 	request.Status.Execution = &appv1.ModificationExecution{
 		AttemptUID: "attempt-1", Executor: "alice", Outcome: appv1.ModificationExecutionOutcomeApplied,
@@ -245,7 +247,7 @@ func TestDefaultApprovedAuditRecordReportsNoRemainingApprovals(t *testing.T) {
 	if record.DefaultApproval == nil {
 		t.Fatal("record lost the default approval")
 	}
-	if record.DefaultApproval.Policy != (AuditRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-1"}) ||
+	if record.DefaultApproval.Policy != (AuditRef{Namespace: "kubecube-system", Name: "agent-a", UID: "sess-1"}) ||
 		record.DefaultApproval.Tool != string(appv1.ToolRequestScaleWorkload) ||
 		record.DefaultApproval.Owner != "alice" ||
 		record.DefaultApproval.At != "2026-12-20T03:00:00Z" ||
@@ -274,7 +276,7 @@ func TestDefaultApprovedAuditRecordReportsNoRemainingApprovals(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"defaultApproval":{`,
-		`"policy":{"namespace":"kubecube-system","name":"map-session-abc","uid":"policy-1"}`,
+		`"policy":{"namespace":"kubecube-system","name":"agent-a","uid":"sess-1"}`,
 		`"owner":"alice"`,
 		`"digest":"sha256:req"`,
 		`"remainingApprovals":0`,

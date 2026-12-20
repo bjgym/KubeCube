@@ -58,7 +58,7 @@ func ValidateModificationRequest(request *appv1.ModificationRequest) error {
 
 func validateInitialModificationStatus(request *appv1.ModificationRequest) error {
 	status := &request.Status
-	// A session policy's standing approval is decided at creation: the record
+	// A session's embedded policy standing approval is decided at creation: the record
 	// starts with the single execution claim already owned by the session
 	// owner. Every other request starts PendingUser (or Rejected by a policy).
 	if status.Phase == appv1.ModificationRequestPhaseExecuting && status.DefaultApproval != nil {
@@ -71,6 +71,11 @@ func validateInitialModificationStatus(request *appv1.ModificationRequest) error
 		}
 		if approval.Tool != request.Spec.Operation.Tool {
 			return fmt.Errorf("the default approval tool %q does not match the request tool %q", approval.Tool, request.Spec.Operation.Tool)
+		}
+		if approval.Policy.Namespace != request.Spec.SessionRef.Namespace ||
+			approval.Policy.Name != request.Spec.SessionRef.Name ||
+			approval.Policy.UID != request.Spec.SessionRef.UID {
+			return fmt.Errorf("a default approval names the requesting session, whose embedded policy supplied it")
 		}
 		if status.Consent != nil || len(status.Approvals) != 0 || status.Escalation != nil || status.RejectedByPolicy != nil {
 			return fmt.Errorf("a default-approved request has no consent, authority ledger, escalation or policy rejection")
@@ -87,7 +92,7 @@ func validateInitialModificationStatus(request *appv1.ModificationRequest) error
 			}
 		}
 		if !found {
-			return fmt.Errorf("a default approval names the session policy, by reference UID, among the recorded policies")
+			return fmt.Errorf("a default approval names the session carrying the policy, by reference UID, among the recorded policies")
 		}
 		if err := checkExecutingClaim(status); err != nil {
 			return err
@@ -667,10 +672,6 @@ func ValidateModificationApprovalPolicyUpdate(old, current *appv1.ModificationAp
 	}
 	if old.Spec.Scope != current.Spec.Scope || modification.PolicyKey(old) != modification.PolicyKey(current) {
 		return fmt.Errorf("a modification approval policy's scope and scope identity are immutable")
-	}
-	if old.Spec.Scope == appv1.ModificationPolicyScopeSession &&
-		(old.Spec.Owner != current.Spec.Owner || !reflect.DeepEqual(old.Spec.SessionRef, current.Spec.SessionRef)) {
-		return fmt.Errorf("a session policy's owner and session reference are immutable")
 	}
 	return nil
 }

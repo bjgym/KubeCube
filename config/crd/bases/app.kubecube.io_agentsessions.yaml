@@ -81,6 +81,151 @@ spec:
                 - readonly
                 - sandbox
                 type: string
+              modificationApproval:
+                description: 'ModificationApproval is the owner''s standing modification-approval
+                  policy for this session. It is part of the session: creating the
+                  session may configure it, cloning or rebuilding a session copies
+                  it by default, and deleting the session removes it. Only this policy
+                  may list default-approved members; administrator guardrails still
+                  take precedence.'
+                properties:
+                  allowedTools:
+                    description: AllowedTools intersects the request-tool catalogue
+                      for this session's covered requests. An empty list means no
+                      additional restriction.
+                    items:
+                      description: "ToolName is one MCP tool a session may be granted.
+                        \n The list is the whole catalogue: a tool a session asks
+                        for but this enum does not carry would be refused by the API
+                        server rather than by the code that checks it, which is the
+                        failure worth avoiding. The names are grouped the way the
+                        authorization rules read them — session control, group reads,
+                        sandbox writes, submission — because a session's allowlist
+                        is a subset of this one list whatever class each name belongs
+                        to."
+                      enum:
+                      - list_group_resources
+                      - list_permissions
+                      - describe_group
+                      - request_permission
+                      - get_request
+                      - list_requests
+                      - await_request
+                      - cancel_request
+                      - get_resource
+                      - list_resources
+                      - get_events
+                      - get_logs
+                      - render_member
+                      - validate_change
+                      - list_chart_versions
+                      - resource_apply
+                      - resource_delete
+                      - pod_exec
+                      - sandbox_apply
+                      - sandbox_rollback
+                      - run_smoke_test
+                      - destroy_sandbox
+                      - propose_change
+                      - request_scale_workload
+                      - request_set_container_image
+                      - request_restart_workload
+                      - request_delete_workload
+                      - agent_environment
+                      type: string
+                    type: array
+                  decisionTimeout:
+                    description: DecisionTimeout shortens the absolute decision deadline
+                      for covered requests. It can never lengthen the platform maximum.
+                    type: string
+                  defaultAction:
+                    description: DefaultAction is Manual or Reject. An omitted value
+                      is treated as Manual, which already denies by inaction.
+                    enum:
+                    - Manual
+                    - Reject
+                    type: string
+                  defaultApprovedMembers:
+                    description: DefaultApprovedMembers are declared group members
+                      whose matching modification requests skip human approval and
+                      execute once as the session owner. A policy with DefaultAction
+                      Reject cannot also list them.
+                    items:
+                      description: ModificationDefaultApproval is one declared group
+                        member an owner has pre-approved for specific modification
+                        tools in one session. The UID binds the approval to the object
+                        instance; a replacement object needs a new grant.
+                      properties:
+                        cluster:
+                          description: Cluster is the member cluster the target lives
+                            in.
+                          type: string
+                        kind:
+                          description: Kind is the target's workload kind.
+                          type: string
+                        name:
+                          description: Name is the target's name.
+                          type: string
+                        namespace:
+                          description: Namespace is the target's namespace.
+                          type: string
+                        tools:
+                          description: Tools are the request-only modification tools
+                            this member is default-approved for.
+                          items:
+                            description: "ToolName is one MCP tool a session may be
+                              granted. \n The list is the whole catalogue: a tool
+                              a session asks for but this enum does not carry would
+                              be refused by the API server rather than by the code
+                              that checks it, which is the failure worth avoiding.
+                              The names are grouped the way the authorization rules
+                              read them — session control, group reads, sandbox writes,
+                              submission — because a session's allowlist is a subset
+                              of this one list whatever class each name belongs to."
+                            enum:
+                            - list_group_resources
+                            - list_permissions
+                            - describe_group
+                            - request_permission
+                            - get_request
+                            - list_requests
+                            - await_request
+                            - cancel_request
+                            - get_resource
+                            - list_resources
+                            - get_events
+                            - get_logs
+                            - render_member
+                            - validate_change
+                            - list_chart_versions
+                            - resource_apply
+                            - resource_delete
+                            - pod_exec
+                            - sandbox_apply
+                            - sandbox_rollback
+                            - run_smoke_test
+                            - destroy_sandbox
+                            - propose_change
+                            - request_scale_workload
+                            - request_set_container_image
+                            - request_restart_workload
+                            - request_delete_workload
+                            - agent_environment
+                            type: string
+                          type: array
+                        uid:
+                          description: UID is the target object's UID.
+                          type: string
+                      required:
+                      - cluster
+                      - kind
+                      - name
+                      - namespace
+                      - tools
+                      - uid
+                      type: object
+                    type: array
+                type: object
               owner:
                 description: SessionOwner is who authorized the session and which
                   client holds it. Every action a session takes traces back to the

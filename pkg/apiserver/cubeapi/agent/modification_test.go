@@ -42,7 +42,6 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
-	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -142,7 +141,11 @@ func modTestUser(name string, platformAdmin bool, bindings ...userv1.ScopeBindin
 }
 
 func modTestTenantAdmin(name string) *userv1.User {
-	return modTestUser(name, false, userv1.ScopeBinding{ScopeType: userv1.TenantScope, ScopeName: modTestTenant, Role: constants.TenantAdmin})
+	return modTestTenantAdminFor(name, modTestTenant)
+}
+
+func modTestTenantAdminFor(name, tenant string) *userv1.User {
+	return modTestUser(name, false, userv1.ScopeBinding{ScopeType: userv1.TenantScope, ScopeName: tenant, Role: constants.TenantAdmin})
 }
 
 func modTestPlatformAdmin(name string) *userv1.User {
@@ -179,7 +182,24 @@ func modTestPlatform(t *testing.T, environment appv1.Environment, extraPivot, ex
 // labels, replacement UIDs or other live facts.
 func modTestPlatformWithTarget(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
+	return modTestPlatformWithSession(t, environment, target, modTestSession(), extraPivot, extraMember)
+}
+
+// modTestPlatformWithApproval seeds a ready sandbox session carrying the given
+// embedded modification-approval policy. There is no standalone session policy
+// object: the policy travels with the session.
+func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, approval *appv1.SessionModificationApproval, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
+	t.Helper()
 	session := modTestSession()
+	session.Spec.ModificationApproval = approval
+	return modTestPlatformWithSession(t, environment, target, session, extraPivot, extraMember)
+}
+
+// modTestPlatformWithSession is modTestPlatformWithTarget with a caller-chosen
+// session object, for tests that seed terminal sessions, other owners or
+// already-configured sessions.
+func modTestPlatformWithSession(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, session *appv1.AgentSession, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
+	t.Helper()
 	pivot := []client.Object{
 		groupObject(),
 		session,
@@ -647,124 +667,6 @@ func TestModificationSubmissionGuards(t *testing.T) {
 	recorder = submitModification(t, newModificationAgentRouter(pending), agentapi.ModificationActionScale, scaleBody("pending-1", 2))
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("pending session submit = %d, want 409: %s", recorder.Code, recorder.Body.String())
-	}
-}
-
-func TestModificationPolicyCRUD(t *testing.T) {
-	_, _ = modTestPlatform(t, appv1.EnvironmentDev, nil, nil)
-	human := newManualRouter()
-	policyPath := "/api/v1/cube/modificationapprovalpolicies"
-	sessionRefJSON := `{"namespace":"demo-space1","name":"sess-1","uid":"session-uid-1"}`
-
-	createBody := []byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":` + sessionRefJSON + `,"defaultAction":"Reject","decisionTimeout":"10m","allowedTools":["request_scale_workload"]}}`)
-	created := perform(human, http.MethodPost, policyPath, "alice", createBody)
-	if created.Code != http.StatusOK {
-		t.Fatalf("alice create session policy = %d: %s", created.Code, created.Body.String())
-	}
-	var sessionPolicy appv1.ModificationApprovalPolicy
-	if err := json.Unmarshal(created.Body.Bytes(), &sessionPolicy); err != nil {
-		t.Fatalf("decoding created policy: %v", err)
-	}
-	wantName := modification.PolicyName(appv1.ModificationPolicyScopeSession, "session-uid-1")
-	if sessionPolicy.Name != wantName || sessionPolicy.Namespace != "kubecube-system" ||
-		sessionPolicy.Spec.Scope != appv1.ModificationPolicyScopeSession || sessionPolicy.Spec.Owner != "alice" {
-		t.Fatalf("created policy = %+v, want session policy %s owned by alice", sessionPolicy, wantName)
-	}
-	if sessionPolicy.Spec.SessionRef == nil || sessionPolicy.Spec.SessionRef.Namespace != "demo-space1" ||
-		sessionPolicy.Spec.SessionRef.Name != "sess-1" || sessionPolicy.Spec.SessionRef.UID != "session-uid-1" {
-		t.Fatalf("created policy sessionRef = %+v", sessionPolicy.Spec.SessionRef)
-	}
-
-	// An ordinary user cannot create a policy for a scope they do not manage.
-	forbidden := perform(human, http.MethodPost, policyPath, "alice", []byte(`{"spec":{"scope":"tenant","tenant":"t1","defaultAction":"Reject"}}`))
-	if forbidden.Code != http.StatusForbidden {
-		t.Fatalf("alice creating a tenant policy = %d, want 403: %s", forbidden.Code, forbidden.Body.String())
-	}
-	// A user who is not the session owner cannot create its policy even when
-	// naming the real session and owner.
-	notOwner := perform(human, http.MethodPost, policyPath, "bob", createBody)
-	if notOwner.Code != http.StatusForbidden {
-		t.Fatalf("bob creating alice's session policy = %d, want 403: %s", notOwner.Code, notOwner.Body.String())
-	}
-
-	// The session owner lists her policy and nothing she does not manage.
-	listed := perform(human, http.MethodGet, policyPath, "alice", nil)
-	if listed.Code != http.StatusOK {
-		t.Fatalf("alice list policies = %d: %s", listed.Code, listed.Body.String())
-	}
-	var sessionList struct {
-		Total int                                `json:"total"`
-		Items []appv1.ModificationApprovalPolicy `json:"items"`
-	}
-	if err := json.Unmarshal(listed.Body.Bytes(), &sessionList); err != nil {
-		t.Fatalf("decoding session policy list: %v", err)
-	}
-	if sessionList.Total != 1 || sessionList.Items[0].Name != wantName {
-		t.Fatalf("alice's policy list = %+v, want only her session policy", sessionList)
-	}
-
-	// A tenant administrator manages their tenant's policy, and cannot see the
-	// session owner's policy.
-	tenantCreated := perform(human, http.MethodPost, policyPath, "bob", []byte(`{"spec":{"scope":"tenant","tenant":"t1","mapper":"x"}}`))
-	if tenantCreated.Code != http.StatusBadRequest {
-		t.Fatalf("unknown policy field = %d, want 400: %s", tenantCreated.Code, tenantCreated.Body.String())
-	}
-	tenantCreated = perform(human, http.MethodPost, policyPath, "bob", []byte(`{"spec":{"scope":"tenant","tenant":"t1","defaultAction":"Manual"}}`))
-	if tenantCreated.Code != http.StatusOK {
-		t.Fatalf("bob create tenant policy = %d: %s", tenantCreated.Code, tenantCreated.Body.String())
-	}
-	listed = perform(human, http.MethodGet, policyPath, "bob", nil)
-	if listed.Code != http.StatusOK {
-		t.Fatalf("bob list policies = %d: %s", listed.Code, listed.Body.String())
-	}
-	var list struct {
-		Total int                                `json:"total"`
-		Items []appv1.ModificationApprovalPolicy `json:"items"`
-	}
-	if err := json.Unmarshal(listed.Body.Bytes(), &list); err != nil {
-		t.Fatalf("decoding policy list: %v", err)
-	}
-	if list.Total != 1 || list.Items[0].Spec.Tenant != "t1" {
-		t.Fatalf("bob's policy list = %+v, want only the tenant policy", list)
-	}
-
-	// Changing a policy's scope is refused.
-	changed := perform(human, http.MethodPut, policyPath+"/"+sessionPolicy.Name, "alice", []byte(`{"spec":{"scope":"tenant","tenant":"t1"}}`))
-	if changed.Code != http.StatusBadRequest {
-		t.Fatalf("changed policy scope = %d, want 400: %s", changed.Code, changed.Body.String())
-	}
-	// A session policy's session reference is immutable even when the scope
-	// stays session.
-	changedRef := perform(human, http.MethodPut, policyPath+"/"+sessionPolicy.Name, "alice",
-		[]byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":{"namespace":"demo-space1","name":"sess-1","uid":"other-session-uid"},"defaultAction":"Reject"}}`))
-	if changedRef.Code != http.StatusBadRequest {
-		t.Fatalf("changed sessionRef = %d, want 400: %s", changedRef.Code, changedRef.Body.String())
-	}
-	// A valid update changes the restrictions in place.
-	updated := perform(human, http.MethodPut, policyPath+"/"+sessionPolicy.Name, "alice",
-		[]byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":`+sessionRefJSON+`,"defaultAction":"Manual","decisionTimeout":"5m","allowedTools":["request_scale_workload","request_delete_workload"]}}`))
-	if updated.Code != http.StatusOK {
-		t.Fatalf("alice update session policy = %d: %s", updated.Code, updated.Body.String())
-	}
-	var updatedPolicy appv1.ModificationApprovalPolicy
-	if err := json.Unmarshal(updated.Body.Bytes(), &updatedPolicy); err != nil {
-		t.Fatalf("decoding updated policy: %v", err)
-	}
-	if updatedPolicy.Spec.DefaultAction != appv1.ModificationPolicyDefaultActionManual ||
-		updatedPolicy.Spec.DecisionTimeout == nil || updatedPolicy.Spec.DecisionTimeout.Duration != 5*time.Minute ||
-		len(updatedPolicy.Spec.AllowedTools) != 2 {
-		t.Fatalf("updated policy = %+v, want Manual with 5m and two allowed tools", updatedPolicy.Spec)
-	}
-	// An unrelated user cannot update or delete the policy.
-	if got := perform(human, http.MethodPut, policyPath+"/"+sessionPolicy.Name, "bob",
-		[]byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":`+sessionRefJSON+`,"defaultAction":"Reject"}}`)); got.Code != http.StatusForbidden {
-		t.Fatalf("bob updating alice's policy = %d, want 403: %s", got.Code, got.Body.String())
-	}
-	if got := perform(human, http.MethodDelete, policyPath+"/"+sessionPolicy.Name, "bob", nil); got.Code != http.StatusForbidden {
-		t.Fatalf("bob deleting alice's policy = %d, want 403: %s", got.Code, got.Body.String())
-	}
-	if got := perform(human, http.MethodDelete, policyPath+"/"+sessionPolicy.Name, "alice", nil); got.Code != http.StatusOK {
-		t.Fatalf("alice deleting her policy = %d: %s", got.Code, got.Body.String())
 	}
 }
 

@@ -6,54 +6,73 @@
   `request_restart_workload` and `request_delete_workload` submit one typed,
   single-target operation as an immutable `ModificationRequest` with a pinned
   target UID and resourceVersion, a server-generated before/after preview and
-  an optional read-only technical snapshot. Unless the session owner's session
-  policy default-approves the declared member and tool, only the session owner
-  can consent; dev and staging require one approval and production requires two
-  distinct approvers, and the owner's consent counts toward that total only when
-  they hold live target RBAC. The approval that reaches quorum immediately
-  executes once as that same human through Kubernetes impersonation and no
-  agent-session group, and records `Applied`, `Failed` or `Unknown`; no approval
-  or default approval creates a grant, token or direct authorization.
-- add session-scoped owner default approval for modification requests: a session
-  owner manages one `ModificationApprovalPolicy` per session (`spec.scope:
-  session`, owner and UID-bound `sessionRef`) and may list up to 32
-  `defaultApprovedMembers` — declared group members pinned by cluster,
-  namespace, kind, name and UID, with request-only tools. A matching submission
-  (exact tool, member and target UID, still a declared group member, owner still
-  holding live member RBAC) skips owner consent and the authority quorum, starts
+  an optional read-only technical snapshot. Unless the requesting session's
+  embedded default approval covers the declared member and tool, only the
+  session owner can consent; dev and staging require one approval and production
+  requires two distinct approvers, and the owner's consent counts toward that
+  total only when they hold live target RBAC. The approval that reaches quorum
+  immediately executes once as that same human through Kubernetes impersonation
+  and no agent-session group, and records `Applied`, `Failed` or `Unknown`; no
+  approval or default approval creates a grant, token or direct authorization.
+- embed each session's modification-approval policy in the `AgentSession` itself
+  (`spec.modificationApproval`: default action, decision timeout, allowed
+  request tools and declared default-approved members/tools). It is the only
+  policy that may pre-approve members; creating a session may configure it,
+  `PUT /api/v1/cube/agentsessions/:namespace/:name/modification-approval` (owner
+  only) replaces or clears it, revoking keeps it inert on the retained terminal
+  record, and deleting the session object removes it. A clone creates a new-name
+  session with an explicit copy of the owner's source policy (source retained);
+  a same-name rebuild of an owned terminal session (`recreate: true`) deletes
+  the old `AgentSession` record, creates a replacement with a new UID, inherits
+  the old policy by default unless the request supplies another or `{}` clears
+  it, and records `AgentSession.Rebuild`; old audit events,
+  `ModificationRequest` records and grants remain, while the old session object
+  is gone. An empty/default-only policy is normalized away, the console sends
+  an explicit `{}` when clearing, the preset `/ai-sessions` create accepts
+  top-level `modificationApproval`, and a namespace-grain workspace refuses a
+  non-empty policy.
+- let the embedded session-policy default approval skip human consent and the
+  authority quorum: a matching submission (exact tool, member and target UID,
+  still a declared group member, owner still holding live member RBAC) starts
   `Executing` and executes immediately once as the session owner in every
   environment with live checks; stale UID, membership or owner RBAC is refused
   before a request exists, guardrail `Reject` and excluded tools still win,
   pending requests are not retroactively approved, and replay never re-executes.
-  `status.defaultApproval` records the
-  policy, tool, owner, time and digest; a matching request has no consent,
-  approval ledger or human actions.
-- replace the owner scope with session scope and make tenant, project and
-  platform policies administrator guardrails: `ModificationApprovalPolicy`
-  keeps `defaultAction` (`Manual` or `Reject`), an allowed-tools intersection
-  and a 1-minute to 24-hour decision timeout (the 15-minute platform default is
-  never extended), with `Reject` winning, default-deny deadline expiry to
-  `TimedOut` and execution-claim expiry to `Unknown`. Session policies alone may
-  carry default-approved members; guardrails cannot list them, and session
-  owner/sessionRef are immutable. The policy API lists only policies the caller
-  may manage and validates session ownership, live declared membership, member
-  UIDs and owner RBAC when a session policy is saved.
+  `status.defaultApproval.policy` is the requesting `AgentSession` reference;
+  `status.policies` records that session reference first and then applicable
+  guardrails, and the request has no consent, approval ledger or human actions.
+- make `ModificationApprovalPolicy` administrator guardrails only: scopes
+  `tenant`, `project` and `platform`, with `defaultAction` (`Manual` or
+  `Reject`), an allowed-tools intersection and a 1-minute to 24-hour decision
+  timeout (the 15-minute platform default is never extended), with `Reject`
+  winning, default-deny deadline expiry to `TimedOut` and execution-claim expiry
+  to `Unknown`. `scope: session`, `owner`, `sessionRef` and
+  `defaultApprovedMembers` are removed and rejected (400); the API lists only
+  guardrails the caller may manage, and guardrail mutations audit the full spec
+  without session fields. Guardrails remain restrictive and cannot pre-approve.
 - move policy management out of 审批: the console's manager-only `策略` tab holds
   tenant, project and platform guardrails, while each owned session row in a
-  resource group has an `审批策略` action for that session's default action,
-  timeout, allowed tools and default-approved members; ordinary owners reach
+  resource group has an `审批策略` action for that session's embedded policy;
+  the create dialog can configure or inherit a policy (`继承策略自` lists the
+  caller's owned sessions, including recycle-bin records), `克隆会话` copies it
+  to a new name and `重建会话` warns before replacing a terminal same-name
+  session; clearing sends an explicit empty policy. Ordinary owners reach
   resource groups and their modification queue. Queue rows and details carry a
-  distinct `默认审批通过` badge with policy, owner/executor and tool, suppress
-  consent/approve/reject/cancel controls and human approval progress, and show
-  the `Executing` or terminal state. Audit records the complete chain — creation,
-  consent, approvals and rejections with ledger order and remaining quorum,
-  escalation, policy rejection, an explicit `ModificationRequest.DefaultApprove`
-  event with policy/owner/digest and its single execution, execution
-  attempt/executor/result, timeout, expiry and target/RBAC refusals — and policy
-  mutations record the full spec plus a session policy's namespace, name and
-  UID. `AgentTool.Call` records now also carry the matched permission UID,
-  target, argument/result digests and route-accurate tool names without logging
-  bodies or Secret content.
+  distinct `默认审批通过` badge with the session policy reference and UID,
+  owner/executor and tool, suppress consent/approve/reject/cancel controls and
+  human approval progress, and show the `Executing` or terminal state. Audit
+  records the complete request chain — creation, consent, approvals and
+  rejections with ledger order and remaining quorum, escalation, policy
+  rejection, an explicit `ModificationRequest.DefaultApprove` event with the
+  session reference/owner/digest and its single execution, execution
+  attempt/executor/result, timeout, expiry and target/RBAC refusals — and adds
+  `AgentSession.CreateModificationApproval`, `UpdateModificationApproval`,
+  `DeleteModificationApproval` and `AgentSession.Rebuild` with the session
+  identity (for a rebuild, the previous identity and phase, then the new
+  identity once created), owner, policy spec, outcome and reason.
+  `AgentTool.Call` records now also carry the matched permission UID, target,
+  argument/result digests and route-accurate tool names without logging bodies
+  or Secret content.
 - add the `agent_environment` session capability so an AI using a resource
   group's MCP session can use that group's isolated agent environment: both AI
   presets, the built-in readonly/sandbox defaults and namespace-grain sessions

@@ -50,6 +50,15 @@ type PolicyMatch struct {
 	Project    string
 }
 
+// SessionPolicy is the session-embedded policy plus the identity of the
+// session carrying it. There is no standalone session policy object: the
+// reference recorded on a request is the AgentSession itself.
+type SessionPolicy struct {
+	Ref      appv1.ObjectRef
+	Owner    string
+	Approval *appv1.SessionModificationApproval
+}
+
 // ResolvedDefaultApproval is one standing member grant from a matched session
 // policy.
 type ResolvedDefaultApproval struct {
@@ -71,23 +80,51 @@ type PolicyResolution struct {
 	DefaultApprovals []ResolvedDefaultApproval
 }
 
-// PolicyName derives the deterministic policy object name for one scope key.
+// SessionPolicyOf returns the embedded policy of a session, if any. The session
+// metadata is its policy reference.
+func SessionPolicyOf(session *appv1.AgentSession) *SessionPolicy {
+	if session == nil || session.Spec.ModificationApproval == nil {
+		return nil
+	}
+	return &SessionPolicy{
+		Ref: appv1.ObjectRef{
+			Namespace: session.Namespace,
+			Name:      session.Name,
+			UID:       string(session.UID),
+		},
+		Owner:    session.Spec.Owner.User,
+		Approval: session.Spec.ModificationApproval,
+	}
+}
+
+// SessionApprovalIsEmpty reports whether an embedded policy carries no effect:
+// it is nil, or only the default Manual action with no timeout, tool
+// restriction or default-approved member. The API normalizes such a value to
+// nil so a cleared policy does not pretend to be configured.
+func SessionApprovalIsEmpty(approval *appv1.SessionModificationApproval) bool {
+	if approval == nil {
+		return true
+	}
+	if approval.DecisionTimeout != nil || len(approval.AllowedTools) > 0 || len(approval.DefaultApprovedMembers) > 0 {
+		return false
+	}
+	return approval.DefaultAction == "" || approval.DefaultAction == appv1.ModificationPolicyDefaultActionManual
+}
+
+// PolicyName derives the deterministic guardrail policy object name for one
+// scope key.
 func PolicyName(scope appv1.ModificationPolicyScope, key string) string {
 	sum := sha256.Sum256([]byte(string(scope) + "\x00" + key))
 	return "map-" + string(scope) + "-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// PolicyKey returns the identity part of the policy for its scope.
+// PolicyKey returns the identity part of an administrator guardrail for its
+// scope.
 func PolicyKey(policy *appv1.ModificationApprovalPolicy) string {
 	if policy == nil {
 		return ""
 	}
 	switch policy.Spec.Scope {
-	case appv1.ModificationPolicyScopeSession:
-		if policy.Spec.SessionRef == nil {
-			return ""
-		}
-		return policy.Spec.SessionRef.UID
 	case appv1.ModificationPolicyScopeTenant:
 		return policy.Spec.Tenant
 	case appv1.ModificationPolicyScopeProject:
@@ -99,7 +136,7 @@ func PolicyKey(policy *appv1.ModificationApprovalPolicy) string {
 	}
 }
 
-// ValidatePolicy checks the constraints webhook and API both accept. It
+// ValidatePolicy checks an administrator guardrail's static constraints. It
 // refuses an over-broad or meaningless policy rather than guessing its intent.
 func ValidatePolicy(policy *appv1.ModificationApprovalPolicy) error {
 	if policy == nil {
@@ -107,41 +144,68 @@ func ValidatePolicy(policy *appv1.ModificationApprovalPolicy) error {
 	}
 	spec := &policy.Spec
 	switch spec.Scope {
-	case appv1.ModificationPolicyScopeSession:
-		if spec.Owner == "" || spec.Tenant != "" || spec.Project != "" {
-			return fmt.Errorf("a session policy needs only its owner and session reference")
-		}
-		if spec.SessionRef == nil || spec.SessionRef.Namespace == "" || spec.SessionRef.Name == "" || spec.SessionRef.UID == "" {
-			return fmt.Errorf("a session policy names its session by namespace, name and UID")
-		}
 	case appv1.ModificationPolicyScopeTenant:
-		if spec.Tenant == "" || spec.Owner != "" || spec.Project != "" || spec.SessionRef != nil {
-			return fmt.Errorf("a tenant policy needs only a tenant")
+		if spec.Tenant == "" || spec.Project != "" {
+			return fmt.Errorf("a tenant guardrail needs only a tenant")
 		}
 	case appv1.ModificationPolicyScopeProject:
-		if spec.Project == "" || spec.Owner != "" || spec.Tenant != "" || spec.SessionRef != nil {
-			return fmt.Errorf("a project policy needs only a project")
+		if spec.Project == "" || spec.Tenant != "" {
+			return fmt.Errorf("a project guardrail needs only a project")
 		}
 	case appv1.ModificationPolicyScopePlatform:
-		if spec.Owner != "" || spec.Tenant != "" || spec.Project != "" || spec.SessionRef != nil {
-			return fmt.Errorf("a platform policy names no scope identity")
+		if spec.Tenant != "" || spec.Project != "" {
+			return fmt.Errorf("a platform guardrail names no scope identity")
 		}
 	default:
-		return fmt.Errorf("the policy scope %q is not one this platform records", spec.Scope)
+		return fmt.Errorf("the policy scope %q is not an administrator guardrail scope; session policies live on the AgentSession", spec.Scope)
 	}
-	switch spec.DefaultAction {
+	if err := validateCommonPolicyFields(spec.DefaultAction, spec.DecisionTimeout, spec.AllowedTools); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateSessionApproval checks the static constraints of the policy embedded
+// in an AgentSession. Live facts (the session owner's RBAC, declared group
+// membership and resolved member UIDs) are checked by the API before storing it.
+func ValidateSessionApproval(approval *appv1.SessionModificationApproval) error {
+	if approval == nil {
+		return nil
+	}
+	if err := validateCommonPolicyFields(approval.DefaultAction, approval.DecisionTimeout, approval.AllowedTools); err != nil {
+		return err
+	}
+	return validateDefaultApprovedMembers(approval.DefaultAction, approval.AllowedTools, approval.DefaultApprovedMembers, true)
+}
+
+// ValidateSessionApprovalRequest checks the same static rules as
+// ValidateSessionApproval but tolerates a blank member UID: the API resolves
+// that from the live declared member before storing the policy. The full
+// validation (and the webhook) requires every stored member to carry its UID.
+func ValidateSessionApprovalRequest(approval *appv1.SessionModificationApproval) error {
+	if approval == nil {
+		return nil
+	}
+	if err := validateCommonPolicyFields(approval.DefaultAction, approval.DecisionTimeout, approval.AllowedTools); err != nil {
+		return err
+	}
+	return validateDefaultApprovedMembers(approval.DefaultAction, approval.AllowedTools, approval.DefaultApprovedMembers, false)
+}
+
+func validateCommonPolicyFields(action appv1.ModificationPolicyDefaultAction, timeout *metav1.Duration, allowedTools []appv1.ToolName) error {
+	switch action {
 	case "", appv1.ModificationPolicyDefaultActionManual, appv1.ModificationPolicyDefaultActionReject:
 	default:
-		return fmt.Errorf("the policy default action %q is neither Manual nor Reject", spec.DefaultAction)
+		return fmt.Errorf("the policy default action %q is neither Manual nor Reject", action)
 	}
-	if spec.DecisionTimeout != nil {
-		d := spec.DecisionTimeout.Duration
+	if timeout != nil {
+		d := timeout.Duration
 		if d < MinDecisionTimeout || d > MaxDecisionTimeout {
 			return fmt.Errorf("the policy decision timeout must be between %s and %s", MinDecisionTimeout, MaxDecisionTimeout)
 		}
 	}
-	seen := make(map[appv1.ToolName]bool, len(spec.AllowedTools))
-	for _, tool := range spec.AllowedTools {
+	seen := make(map[appv1.ToolName]bool, len(allowedTools))
+	for _, tool := range allowedTools {
 		if !IsRequestTool(tool) {
 			return fmt.Errorf("the policy names %q, which is not a request-only modification tool", tool)
 		}
@@ -150,73 +214,77 @@ func ValidatePolicy(policy *appv1.ModificationApprovalPolicy) error {
 		}
 		seen[tool] = true
 	}
-	if len(spec.DefaultApprovedMembers) > 0 {
-		if spec.Scope != appv1.ModificationPolicyScopeSession {
-			return fmt.Errorf("only a session policy may list default-approved members")
+	return nil
+}
+
+func validateDefaultApprovedMembers(action appv1.ModificationPolicyDefaultAction, allowedTools []appv1.ToolName, defaultApproved []appv1.ModificationDefaultApproval, requireUID bool) error {
+	if len(defaultApproved) == 0 {
+		return nil
+	}
+	if action == appv1.ModificationPolicyDefaultActionReject {
+		return fmt.Errorf("a session policy with default action Reject cannot also list default-approved members")
+	}
+	if len(defaultApproved) > MaxDefaultApprovedMembers {
+		return fmt.Errorf("a session policy may list at most %d default-approved members", MaxDefaultApprovedMembers)
+	}
+	allowed := make(map[appv1.ToolName]bool, len(allowedTools))
+	for _, tool := range allowedTools {
+		allowed[tool] = true
+	}
+	members := make(map[string]bool, len(defaultApproved))
+	for _, member := range defaultApproved {
+		if member.Cluster == "" || member.Namespace == "" || member.Kind == "" || member.Name == "" || (requireUID && member.UID == "") {
+			return fmt.Errorf("a default-approved member must name its cluster, namespace, kind, name and UID")
 		}
-		if spec.DefaultAction == appv1.ModificationPolicyDefaultActionReject {
-			return fmt.Errorf("a session policy with default action Reject cannot also list default-approved members")
+		if member.Kind != "Deployment" && member.Kind != "StatefulSet" && member.Kind != "DaemonSet" {
+			return fmt.Errorf("the default-approved member kind %q is not a supported modification target", member.Kind)
 		}
-		if len(spec.DefaultApprovedMembers) > MaxDefaultApprovedMembers {
-			return fmt.Errorf("a session policy may list at most %d default-approved members", MaxDefaultApprovedMembers)
+		if len(member.Tools) == 0 {
+			return fmt.Errorf("a default-approved member must name at least one request tool")
 		}
-		members := make(map[string]bool, len(spec.DefaultApprovedMembers))
-		for _, member := range spec.DefaultApprovedMembers {
-			if member.Cluster == "" || member.Namespace == "" || member.Kind == "" || member.Name == "" || member.UID == "" {
-				return fmt.Errorf("a default-approved member must name its cluster, namespace, kind, name and UID")
+		seenTools := make(map[appv1.ToolName]bool, len(member.Tools))
+		for _, tool := range member.Tools {
+			if !IsRequestTool(tool) {
+				return fmt.Errorf("the default-approved member names %q, which is not a request-only modification tool", tool)
 			}
-			if member.Kind != "Deployment" && member.Kind != "StatefulSet" && member.Kind != "DaemonSet" {
-				return fmt.Errorf("the default-approved member kind %q is not a supported modification target", member.Kind)
+			if seenTools[tool] {
+				return fmt.Errorf("the default-approved member names the tool %q twice", tool)
 			}
-			if len(member.Tools) == 0 {
-				return fmt.Errorf("a default-approved member must name at least one request tool")
+			seenTools[tool] = true
+			kinds, ok := KindsFor(tool)
+			if !ok {
+				return fmt.Errorf("the default-approved tool %q has no target kinds", tool)
 			}
-			seenTools := make(map[appv1.ToolName]bool, len(member.Tools))
-			for _, tool := range member.Tools {
-				if !IsRequestTool(tool) {
-					return fmt.Errorf("the default-approved member names %q, which is not a request-only modification tool", tool)
-				}
-				if seenTools[tool] {
-					return fmt.Errorf("the default-approved member names the tool %q twice", tool)
-				}
-				seenTools[tool] = true
-				kinds, ok := KindsFor(tool)
-				if !ok {
-					return fmt.Errorf("the default-approved tool %q has no target kinds", tool)
-				}
-				supported := false
-				for _, kind := range kinds {
-					if kind == member.Kind {
-						supported = true
-						break
-					}
-				}
-				if !supported {
-					return fmt.Errorf("the default-approved tool %q cannot target a %s", tool, member.Kind)
-				}
-				if len(spec.AllowedTools) > 0 && !seen[tool] {
-					return fmt.Errorf("the default-approved tool %q is not in the policy's allowed tools", tool)
+			supported := false
+			for _, kind := range kinds {
+				if kind == member.Kind {
+					supported = true
+					break
 				}
 			}
-			key := member.Cluster + "\x00" + member.Namespace + "\x00" + member.Kind + "\x00" + member.Name + "\x00" + member.UID
-			if members[key] {
-				return fmt.Errorf("the default-approved member %s/%s %s/%s is listed twice", member.Kind, member.Name, member.Cluster, member.Namespace)
+			if !supported {
+				return fmt.Errorf("the default-approved tool %q cannot target a %s", tool, member.Kind)
 			}
-			members[key] = true
+			if len(allowed) > 0 && !allowed[tool] {
+				return fmt.Errorf("the default-approved tool %q is not in the policy's allowed tools", tool)
+			}
 		}
+		key := member.Cluster + "\x00" + member.Namespace + "\x00" + member.Kind + "\x00" + member.Name + "\x00" + member.UID
+		if members[key] {
+			return fmt.Errorf("the default-approved member %s/%s %s/%s is listed twice", member.Kind, member.Name, member.Cluster, member.Namespace)
+		}
+		members[key] = true
 	}
 	return nil
 }
 
-// Matches reports whether a policy applies to one target/owner context.
+// Matches reports whether an administrator guardrail applies to one target
+// and owner context.
 func Matches(policy *appv1.ModificationApprovalPolicy, match PolicyMatch) bool {
 	if policy == nil {
 		return false
 	}
 	switch policy.Spec.Scope {
-	case appv1.ModificationPolicyScopeSession:
-		return match.SessionUID != "" && policy.Spec.SessionRef != nil &&
-			policy.Spec.SessionRef.UID == match.SessionUID && policy.Spec.Owner == match.Owner
 	case appv1.ModificationPolicyScopeTenant:
 		return match.Tenant != "" && policy.Spec.Tenant == match.Tenant
 	case appv1.ModificationPolicyScopeProject:
@@ -228,47 +296,30 @@ func Matches(policy *appv1.ModificationApprovalPolicy, match PolicyMatch) bool {
 	}
 }
 
-// ResolvePolicies combines every policy that applies to a target. The caller
-// passes all policies in the platform namespace; only matches are considered.
-func ResolvePolicies(policies []appv1.ModificationApprovalPolicy, match PolicyMatch) PolicyResolution {
-	matched := make([]appv1.ModificationApprovalPolicy, 0, len(policies))
-	for i := range policies {
-		policy := &policies[i]
-		if Matches(policy, match) {
-			if ValidatePolicy(policy) == nil {
-				matched = append(matched, *policy)
-			}
-		}
-	}
-	sort.Slice(matched, func(i, j int) bool { return matched[i].Name < matched[j].Name })
-
+// ResolvePolicies combines the session's embedded policy (when it applies to
+// the submitting session and owner) with every applicable administrator
+// guardrail. The caller passes the guardrails stored in the platform namespace;
+// only matches are considered. The session policy is recorded first, and its
+// default-approved members are the only permissive element.
+func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, session *SessionPolicy, match PolicyMatch) PolicyResolution {
 	resolution := PolicyResolution{AllowedTools: map[appv1.ToolName]bool{}}
 	var toolsRestricted bool
-	for i := range matched {
-		policy := &matched[i]
-		ref := appv1.ObjectRef{Namespace: policy.Namespace, Name: policy.Name, UID: string(policy.UID)}
+
+	apply := func(ref appv1.ObjectRef, action appv1.ModificationPolicyDefaultAction, timeout *metav1.Duration, allowedTools []appv1.ToolName, members []appv1.ModificationDefaultApproval) {
 		resolution.Policies = append(resolution.Policies, ref)
-		if policy.Spec.Scope == appv1.ModificationPolicyScopeSession {
-			for _, member := range policy.Spec.DefaultApprovedMembers {
-				resolution.DefaultApprovals = append(resolution.DefaultApprovals, ResolvedDefaultApproval{
-					Policy: ref,
-					Member: member,
-				})
-			}
-		}
-		if policy.Spec.DefaultAction == appv1.ModificationPolicyDefaultActionReject && !resolution.Reject {
+		if action == appv1.ModificationPolicyDefaultActionReject && !resolution.Reject {
 			resolution.Reject = true
 			r := ref
 			resolution.RejectedBy = &r
 		}
-		if policy.Spec.DecisionTimeout != nil && policy.Spec.DecisionTimeout.Duration > 0 {
-			if resolution.ShortestPolicy == 0 || policy.Spec.DecisionTimeout.Duration < resolution.ShortestPolicy {
-				resolution.ShortestPolicy = policy.Spec.DecisionTimeout.Duration
+		if timeout != nil && timeout.Duration > 0 {
+			if resolution.ShortestPolicy == 0 || timeout.Duration < resolution.ShortestPolicy {
+				resolution.ShortestPolicy = timeout.Duration
 			}
 		}
-		if len(policy.Spec.AllowedTools) > 0 {
-			next := make(map[appv1.ToolName]bool, len(policy.Spec.AllowedTools))
-			for _, tool := range policy.Spec.AllowedTools {
+		if len(allowedTools) > 0 {
+			next := make(map[appv1.ToolName]bool, len(allowedTools))
+			for _, tool := range allowedTools {
 				if !toolsRestricted || resolution.AllowedTools[tool] {
 					next[tool] = true
 				}
@@ -276,6 +327,33 @@ func ResolvePolicies(policies []appv1.ModificationApprovalPolicy, match PolicyMa
 			resolution.AllowedTools = next
 			toolsRestricted = true
 		}
+		for _, member := range members {
+			resolution.DefaultApprovals = append(resolution.DefaultApprovals, ResolvedDefaultApproval{
+				Policy: ref,
+				Member: member,
+			})
+		}
+	}
+
+	if session != nil && session.Approval != nil && match.SessionUID != "" && match.Owner != "" &&
+		session.Ref.UID == match.SessionUID && session.Owner == match.Owner &&
+		ValidateSessionApproval(session.Approval) == nil {
+		apply(session.Ref, session.Approval.DefaultAction, session.Approval.DecisionTimeout,
+			session.Approval.AllowedTools, session.Approval.DefaultApprovedMembers)
+	}
+
+	matched := make([]appv1.ModificationApprovalPolicy, 0, len(guardrails))
+	for i := range guardrails {
+		policy := &guardrails[i]
+		if Matches(policy, match) && ValidatePolicy(policy) == nil {
+			matched = append(matched, *policy)
+		}
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].Name < matched[j].Name })
+	for i := range matched {
+		policy := &matched[i]
+		apply(appv1.ObjectRef{Namespace: policy.Namespace, Name: policy.Name, UID: string(policy.UID)},
+			policy.Spec.DefaultAction, policy.Spec.DecisionTimeout, policy.Spec.AllowedTools, nil)
 	}
 	if !toolsRestricted {
 		resolution.AllowedTools = nil
@@ -328,7 +406,8 @@ func DefaultApprovalFor(tool appv1.ToolName, target appv1.ModificationTarget, re
 	return nil, false
 }
 
-// RefOf turns a policy into the status reference recorded on a request.
+// RefOf turns an administrator guardrail into the status reference recorded on
+// a request.
 func RefOf(policy appv1.ModificationApprovalPolicy) appv1.ObjectRef {
 	return appv1.ObjectRef{Namespace: policy.Namespace, Name: policy.Name, UID: string(policy.UID)}
 }

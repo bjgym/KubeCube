@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 )
@@ -284,6 +285,9 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 		return fmt.Errorf("the mode %q is neither readonly nor sandbox", session.Spec.Mode)
 	}
 	if err := checkTools(session.Spec.Tools); err != nil {
+		return err
+	}
+	if err := modification.ValidateSessionApproval(session.Spec.ModificationApproval); err != nil {
 		return err
 	}
 	return checkSessionTTL(ctx, client, session)

@@ -388,7 +388,7 @@ spec:
                 format: date-time
                 type: string
               defaultApproval:
-                description: 'DefaultApproval records a session-policy pre-approval.
+                description: 'DefaultApproval records an embedded session-policy pre-approval.
                   It replaces the owner consent and authority ledger: the request
                   starts with its single execution claim and is executed as the owner.
                   It is never set together with Consent or Approvals.'
@@ -409,7 +409,9 @@ spec:
                       approval and executes the one member write.
                     type: string
                   policy:
-                    description: Policy is the session policy that supplied the pre-approval.
+                    description: Policy names the AgentSession whose spec.modificationApproval
+                      supplied the pre-approval. There is no standalone session policy
+                      object.
                     properties:
                       name:
                         description: Name of the object.
@@ -540,9 +542,10 @@ spec:
                 - Unknown
                 type: string
               policies:
-                description: Policies names the approval policies that constrained
-                  this request at creation. Empty means only the platform defaults
-                  applied.
+                description: 'Policies names the approval policies that constrained
+                  this request at creation: the requesting AgentSession when it carried
+                  a policy, plus the applicable administrator guardrails. Empty means
+                  only platform defaults and the session''s own defaults applied.'
                 items:
                   description: "ObjectRef identifies one object by the only identity
                     that cannot be reused. \n A name can be deleted and created again,
@@ -568,8 +571,9 @@ spec:
                 type: array
               rejectedByPolicy:
                 description: RejectedByPolicy names the policy whose defaultAction
-                  rejected this request. It is set only when a policy, rather than
-                  a person, rejected it.
+                  rejected this request (a session's embedded policy or an administrator
+                  guardrail). It is set only when a policy, rather than a person,
+                  rejected it.
                 properties:
                   name:
                     description: Name of the object.

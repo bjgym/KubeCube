@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -113,6 +112,33 @@ func decodeModificationAuditRecord(t *testing.T, raw string) modification.AuditR
 		t.Fatalf("decoding modification audit record %q: %v", raw, err)
 	}
 	return record
+}
+
+func decodeSessionPolicyAudit(t *testing.T, raw string) sessionPolicyAudit {
+	t.Helper()
+	var payload sessionPolicyAudit
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("decoding session policy audit %q: %v", raw, err)
+	}
+	return payload
+}
+
+func decodeSessionRebuildAudit(t *testing.T, raw string) sessionRebuildAudit {
+	t.Helper()
+	var payload sessionRebuildAudit
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("decoding session rebuild audit %q: %v", raw, err)
+	}
+	return payload
+}
+
+func decodePolicyAudit(t *testing.T, raw string) modificationPolicyAudit {
+	t.Helper()
+	var payload modificationPolicyAudit
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("decoding policy audit %q: %v", raw, err)
+	}
+	return payload
 }
 
 func TestModificationCreationAuditRecordAndIdempotentReplay(t *testing.T) {
@@ -691,173 +717,5 @@ func TestModificationAllowedToolRefusalAuditChain(t *testing.T) {
 	}
 	if strings.Contains(chain.ParametersJSON(), `"replicas":3`) || strings.Contains(chain.ParametersJSON(), "capacity for a release") {
 		t.Fatalf("tool refusal chain leaked raw arguments: %s", chain.ParametersJSON())
-	}
-}
-
-func TestModificationPolicyAuditRecordsChangesAndRefusals(t *testing.T) {
-	_, _ = modTestPlatformWithTarget(t, appv1.EnvironmentDev, modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), nil, nil)
-	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
-		return user == "alice" && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
-	})
-	captured := &capturedModificationAudit{}
-	human := newManualAuditRouter(captured)
-	policyPath := "/api/v1/cube/modificationapprovalpolicies"
-	decodePolicyAudit := func(raw string) modificationPolicyAudit {
-		t.Helper()
-		var payload modificationPolicyAudit
-		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-			t.Fatalf("decoding policy audit %q: %v", raw, err)
-		}
-		return payload
-	}
-	sessionRefJSON := `{"namespace":"demo-space1","name":"sess-1","uid":"session-uid-1"}`
-	createBody := []byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":` + sessionRefJSON + `,"defaultAction":"Manual","decisionTimeout":"10m","allowedTools":["request_scale_workload"],"defaultApprovedMembers":[{"namespace":"demo-space1","kind":"Deployment","name":"web","tools":["request_scale_workload"]}]}}`)
-
-	created := perform(human, http.MethodPost, policyPath, "alice", createBody)
-	if created.Code != http.StatusOK {
-		t.Fatalf("alice create session policy = %d: %s", created.Code, created.Body.String())
-	}
-	var sessionPolicy appv1.ModificationApprovalPolicy
-	if err := json.Unmarshal(created.Body.Bytes(), &sessionPolicy); err != nil {
-		t.Fatalf("decoding created session policy: %v", err)
-	}
-	if captured.eventName != auditutils.CreateModificationApprovalPolicy.EventName {
-		t.Fatalf("policy create event = %q", captured.eventName)
-	}
-	createPayload := decodePolicyAudit(captured.eventBody)
-	if createPayload.Event != "create" || createPayload.Actor != "alice" || createPayload.Outcome != "ok" ||
-		createPayload.Policy != sessionPolicy.Name || createPayload.Scope != "session" || createPayload.Owner != "alice" ||
-		createPayload.SessionNamespace != "demo-space1" || createPayload.SessionName != "sess-1" || createPayload.SessionUID != "session-uid-1" ||
-		createPayload.Spec == nil || createPayload.Spec.SessionRef == nil || createPayload.Spec.SessionRef.UID != "session-uid-1" ||
-		createPayload.Spec.DefaultAction != appv1.ModificationPolicyDefaultActionManual ||
-		len(createPayload.Spec.AllowedTools) != 1 || len(createPayload.Spec.DefaultApprovedMembers) != 1 {
-		t.Fatalf("policy create payload = %+v", createPayload)
-	}
-	member := createPayload.Spec.DefaultApprovedMembers[0]
-	if member.Cluster != testCluster || member.Namespace != modTestNamespace || member.Kind != "Deployment" ||
-		member.Name != "web" || member.UID != modTestTargetUID || len(member.Tools) != 1 ||
-		member.Tools[0] != appv1.ToolRequestScaleWorkload {
-		t.Fatalf("policy create payload member = %+v, want the live identity filled in", member)
-	}
-	if captured.chain.Decision != "allow" || captured.chain.Result != "ok" {
-		t.Fatalf("policy create chain = %+v", captured.chain)
-	}
-
-	// Updating the session policy records the same session identity and the
-	// resolved default-approved members.
-	updatedBody := []byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":` + sessionRefJSON + `,"defaultAction":"Manual","decisionTimeout":"5m","allowedTools":["request_scale_workload"],"defaultApprovedMembers":[{"namespace":"demo-space1","kind":"Deployment","name":"web","tools":["request_scale_workload"]}]}}`)
-	updated := perform(human, http.MethodPut, policyPath+"/"+sessionPolicy.Name, "alice", updatedBody)
-	if updated.Code != http.StatusOK {
-		t.Fatalf("alice update session policy = %d: %s", updated.Code, updated.Body.String())
-	}
-	if captured.eventName != auditutils.UpdateModificationApprovalPolicy.EventName {
-		t.Fatalf("policy update event = %q", captured.eventName)
-	}
-	updateOK := decodePolicyAudit(captured.eventBody)
-	if updateOK.Event != "update" || updateOK.Actor != "alice" || updateOK.Outcome != "ok" ||
-		updateOK.Policy != sessionPolicy.Name || updateOK.Scope != "session" ||
-		updateOK.SessionNamespace != "demo-space1" || updateOK.SessionName != "sess-1" || updateOK.SessionUID != "session-uid-1" ||
-		updateOK.Spec == nil || updateOK.Spec.DecisionTimeout == nil ||
-		updateOK.Spec.DecisionTimeout.Duration != 5*time.Minute ||
-		len(updateOK.Spec.DefaultApprovedMembers) != 1 || updateOK.Spec.DefaultApprovedMembers[0].UID != modTestTargetUID {
-		t.Fatalf("policy update payload = %+v", updateOK)
-	}
-	if captured.chain.Decision != "allow" || captured.chain.Result != "ok" {
-		t.Fatalf("policy update chain = %+v", captured.chain)
-	}
-
-	// Another user cannot create the session policy: the refusal carries the
-	// session identity and the resolved member.
-	refusedSession := perform(human, http.MethodPost, policyPath, "bob", createBody)
-	if refusedSession.Code != http.StatusForbidden {
-		t.Fatalf("bob create alice's session policy = %d: %s", refusedSession.Code, refusedSession.Body.String())
-	}
-	if captured.eventName != auditutils.CreateModificationApprovalPolicy.EventName {
-		t.Fatalf("refused session create event = %q", captured.eventName)
-	}
-	refusedSessionPayload := decodePolicyAudit(captured.eventBody)
-	if refusedSessionPayload.Event != "create" || refusedSessionPayload.Actor != "bob" || refusedSessionPayload.Outcome != "refused" ||
-		refusedSessionPayload.Scope != "session" || refusedSessionPayload.Owner != "alice" ||
-		refusedSessionPayload.SessionNamespace != "demo-space1" || refusedSessionPayload.SessionName != "sess-1" ||
-		refusedSessionPayload.SessionUID != "session-uid-1" || refusedSessionPayload.Reason == "" ||
-		refusedSessionPayload.Spec == nil || len(refusedSessionPayload.Spec.DefaultApprovedMembers) != 1 {
-		t.Fatalf("refused session create payload = %+v", refusedSessionPayload)
-	}
-	if captured.chain.Decision != "deny" || captured.chain.Result != "refused" {
-		t.Fatalf("refused session create chain = %+v", captured.chain)
-	}
-
-	// Alice cannot create a tenant policy: the RBAC refusal is audited.
-	refusedCreate := perform(human, http.MethodPost, policyPath, "alice",
-		[]byte(`{"spec":{"scope":"tenant","tenant":"t1","defaultAction":"Reject"}}`))
-	if refusedCreate.Code != http.StatusForbidden {
-		t.Fatalf("alice create tenant policy = %d: %s", refusedCreate.Code, refusedCreate.Body.String())
-	}
-	if captured.eventName != auditutils.CreateModificationApprovalPolicy.EventName {
-		t.Fatalf("refused create event = %q", captured.eventName)
-	}
-	refusedPayload := decodePolicyAudit(captured.eventBody)
-	if refusedPayload.Event != "create" || refusedPayload.Actor != "alice" || refusedPayload.Outcome != "refused" ||
-		refusedPayload.Scope != "tenant" || refusedPayload.Tenant != "t1" || refusedPayload.Reason == "" {
-		t.Fatalf("refused create payload = %+v", refusedPayload)
-	}
-	if captured.chain.Decision != "deny" || captured.chain.Result != "refused" {
-		t.Fatalf("refused create chain = %+v", captured.chain)
-	}
-
-	// Bob manages his tenant policy; Alice's attempted update and delete are
-	// audited RBAC refusals.
-	tenant := perform(human, http.MethodPost, policyPath, "bob",
-		[]byte(`{"spec":{"scope":"tenant","tenant":"t1","defaultAction":"Manual"}}`))
-	if tenant.Code != http.StatusOK {
-		t.Fatalf("bob create tenant policy = %d: %s", tenant.Code, tenant.Body.String())
-	}
-	var tenantPolicy appv1.ModificationApprovalPolicy
-	if err := json.Unmarshal(tenant.Body.Bytes(), &tenantPolicy); err != nil {
-		t.Fatalf("decoding tenant policy: %v", err)
-	}
-	refusedUpdate := perform(human, http.MethodPut, policyPath+"/"+tenantPolicy.Name, "alice", []byte(`{"spec":{"scope":"tenant","tenant":"t1"}}`))
-	if refusedUpdate.Code != http.StatusForbidden {
-		t.Fatalf("alice update bob's policy = %d: %s", refusedUpdate.Code, refusedUpdate.Body.String())
-	}
-	if captured.eventName != auditutils.UpdateModificationApprovalPolicy.EventName {
-		t.Fatalf("refused update event = %q", captured.eventName)
-	}
-	updatePayload := decodePolicyAudit(captured.eventBody)
-	if updatePayload.Event != "update" || updatePayload.Actor != "alice" || updatePayload.Outcome != "refused" ||
-		updatePayload.Policy != tenantPolicy.Name || updatePayload.UID != string(tenantPolicy.UID) || updatePayload.Reason == "" {
-		t.Fatalf("refused update payload = %+v", updatePayload)
-	}
-	if captured.chain.Decision != "deny" || captured.chain.Result != "refused" {
-		t.Fatalf("refused update chain = %+v", captured.chain)
-	}
-	refusedDelete := perform(human, http.MethodDelete, policyPath+"/"+tenantPolicy.Name, "alice", nil)
-	if refusedDelete.Code != http.StatusForbidden {
-		t.Fatalf("alice delete bob's policy = %d: %s", refusedDelete.Code, refusedDelete.Body.String())
-	}
-	if captured.eventName != auditutils.DeleteModificationApprovalPolicy.EventName {
-		t.Fatalf("refused delete event = %q", captured.eventName)
-	}
-	deletePayload := decodePolicyAudit(captured.eventBody)
-	if deletePayload.Event != "delete" || deletePayload.Actor != "alice" || deletePayload.Outcome != "refused" ||
-		deletePayload.Policy != tenantPolicy.Name || deletePayload.Reason == "" {
-		t.Fatalf("refused delete payload = %+v", deletePayload)
-	}
-
-	// A successful delete records the policy identity it removed.
-	deleted := perform(human, http.MethodDelete, policyPath+"/"+tenantPolicy.Name, "bob", nil)
-	if deleted.Code != http.StatusOK {
-		t.Fatalf("bob delete tenant policy = %d: %s", deleted.Code, deleted.Body.String())
-	}
-	if captured.eventName != auditutils.DeleteModificationApprovalPolicy.EventName {
-		t.Fatalf("delete event = %q", captured.eventName)
-	}
-	deleteOK := decodePolicyAudit(captured.eventBody)
-	if deleteOK.Event != "delete" || deleteOK.Actor != "bob" || deleteOK.Outcome != "ok" ||
-		deleteOK.Policy != tenantPolicy.Name || deleteOK.Spec == nil || deleteOK.Spec.Scope != "tenant" {
-		t.Fatalf("delete payload = %+v", deleteOK)
-	}
-	if captured.chain.Decision != "allow" || captured.chain.Result != "ok" {
-		t.Fatalf("delete chain = %+v", captured.chain)
 	}
 }

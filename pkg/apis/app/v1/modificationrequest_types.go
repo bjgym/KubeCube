@@ -162,11 +162,13 @@ type ConsentRecord struct {
 	Message string `json:"message,omitempty"`
 }
 
-// DefaultApprovalRecord is the standing session-policy approval that let a
-// modification request skip owner consent and authority approval. The owner is
-// the executor of the single member write, bounded by live member RBAC.
+// DefaultApprovalRecord is the standing approval in the requesting session's
+// embedded policy that let a modification request skip owner consent and
+// authority approval. The owner is the executor of the single member write,
+// bounded by live member RBAC.
 type DefaultApprovalRecord struct {
-	// Policy is the session policy that supplied the pre-approval.
+	// Policy names the AgentSession whose spec.modificationApproval supplied
+	// the pre-approval. There is no standalone session policy object.
 	Policy ObjectRef `json:"policy"`
 
 	// Tool is the request-only tool the policy pre-approved.
@@ -262,7 +264,7 @@ type ModificationRequestStatus struct {
 	// +optional
 	Approvals []ApprovalRecord `json:"approvals,omitempty"`
 
-	// DefaultApproval records a session-policy pre-approval. It replaces the
+	// DefaultApproval records an embedded session-policy pre-approval. It replaces the
 	// owner consent and authority ledger: the request starts with its single
 	// execution claim and is executed as the owner. It is never set together
 	// with Consent or Approvals.
@@ -273,12 +275,15 @@ type ModificationRequestStatus struct {
 	Escalation *EscalationRecord `json:"escalation,omitempty"`
 
 	// Policies names the approval policies that constrained this request at
-	// creation. Empty means only the platform defaults applied.
+	// creation: the requesting AgentSession when it carried a policy, plus the
+	// applicable administrator guardrails. Empty means only platform defaults
+	// and the session's own defaults applied.
 	// +optional
 	Policies []ObjectRef `json:"policies,omitempty"`
 
 	// RejectedByPolicy names the policy whose defaultAction rejected this
-	// request. It is set only when a policy, rather than a person, rejected it.
+	// request (a session's embedded policy or an administrator guardrail). It
+	// is set only when a policy, rather than a person, rejected it.
 	// +optional
 	RejectedByPolicy *ObjectRef `json:"rejectedByPolicy,omitempty"`
 

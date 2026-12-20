@@ -31,6 +31,7 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 )
 
 // aiSessionObject is one session opened through the preset surface.
@@ -464,4 +465,116 @@ func TestRevokeAISessionEndsToken(t *testing.T) {
 	if again.Code != http.StatusConflict {
 		t.Fatalf("POST token on a revoked session = %d, want 409", again.Code)
 	}
+}
+
+// TestCreateAISessionWithEmbeddedModificationApproval covers the preset
+// surface carrying the session's embedded modification-approval policy: the
+// member's cluster and UID are resolved from the live declared object and the
+// policy is stored on the session, never as a standalone object.
+func TestCreateAISessionWithEmbeddedModificationApproval(t *testing.T) {
+	_, _ = modTestPlatformWithTarget(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), nil, nil)
+	withAuthorize(t, allowAll)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+	})
+	captured := &capturedModificationAudit{}
+	router := newManualAuditRouter(captured)
+	path := "/api/v1/cube/resourcegroups/" + modTestNamespace + "/" + testGroupName + "/ai-sessions"
+
+	body := []byte(`{"name":"ai-policy","preset":"sandbox","modificationApproval":{
+		"decisionTimeout":"10m",
+		"allowedTools":["request_scale_workload"],
+		"defaultApprovedMembers":[{"namespace":"demo-space1","kind":"Deployment","name":"web","tools":["request_scale_workload"]}]
+	}}`)
+	recorder := perform(router, http.MethodPost, path, testUser, body)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("POST AI session with policy = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer aiAnswers
+	decodeInto(t, recorder, &answer)
+	if answer.Session.Spec.Owner.User != testUser || answer.Session.Spec.Mode != appv1.SessionModeSandbox {
+		t.Fatalf("AI session = owner %q mode %q", answer.Session.Spec.Owner.User, answer.Session.Spec.Mode)
+	}
+	policy := answer.Session.Spec.ModificationApproval
+	if policy == nil {
+		t.Fatal("AI session answer carries no embedded approval policy")
+	}
+	if policy.DecisionTimeout == nil || policy.DecisionTimeout.Duration != 10*time.Minute ||
+		len(policy.AllowedTools) != 1 || len(policy.DefaultApprovedMembers) != 1 {
+		t.Fatalf("AI session policy = %+v", policy)
+	}
+	member := policy.DefaultApprovedMembers[0]
+	if member.Cluster != testCluster || member.UID != modTestTargetUID ||
+		member.Namespace != modTestNamespace || member.Kind != "Deployment" || member.Name != "web" {
+		t.Fatalf("AI session policy member = %+v, want the live cluster and UID filled in", member)
+	}
+	stored := modTestStoredSession(t, "ai-policy")
+	if stored.Spec.ModificationApproval == nil ||
+		len(stored.Spec.ModificationApproval.DefaultApprovedMembers) != 1 ||
+		stored.Spec.ModificationApproval.DefaultApprovedMembers[0].UID != modTestTargetUID {
+		t.Fatalf("stored AI session policy = %+v", stored.Spec.ModificationApproval)
+	}
+	if stored.Spec.GroupRef.UID != testGroupUID || stored.Labels[aiAccessLabel] != "true" {
+		t.Fatalf("stored AI session group/labels = %q / %v", stored.Spec.GroupRef.UID, stored.Labels)
+	}
+
+	// The create is audited against the new session.
+	if captured.eventName != auditutils.CreateAgentSessionModificationApproval.EventName {
+		t.Fatalf("AI session policy create event = %q", captured.eventName)
+	}
+	payload := decodeSessionPolicyAudit(t, captured.eventBody)
+	if payload.Event != "create" || payload.Actor != testUser || payload.Outcome != "ok" ||
+		payload.SessionNamespace != modTestNamespace || payload.SessionName != "ai-policy" ||
+		payload.SessionUID != string(stored.UID) || payload.Owner != testUser ||
+		payload.Spec == nil || len(payload.Spec.DefaultApprovedMembers) != 1 ||
+		payload.Spec.DefaultApprovedMembers[0].UID != modTestTargetUID {
+		t.Fatalf("AI session policy create payload = %+v", payload)
+	}
+	if captured.chain.Decision != "allow" || captured.chain.Result != "ok" {
+		t.Fatalf("AI session policy create chain = %+v", captured.chain)
+	}
+}
+
+func TestCreateAISessionRefusesInvalidEmbeddedApproval(t *testing.T) {
+	path := "/api/v1/cube/resourcegroups/" + modTestNamespace + "/" + testGroupName + "/ai-sessions"
+	body := []byte(`{"name":"ai-bad","preset":"sandbox","modificationApproval":{
+		"allowedTools":["request_scale_workload"],
+		"defaultApprovedMembers":[{"namespace":"demo-space1","kind":"Deployment","name":"web","tools":["request_scale_workload"]}]
+	}}`)
+
+	t.Run("member is not declared", func(t *testing.T) {
+		target := modTestDeploymentIn(modTestNamespace, "web", 2)
+		target.Labels = nil
+		_, _ = modTestPlatformWithTarget(t, appv1.EnvironmentDev, target, nil, nil)
+		withAuthorize(t, allowAll)
+		withModificationRBAC(t, func(string, string, string, string) bool { return true })
+		got := perform(newManualRouter(), http.MethodPost, path, testUser, body)
+		if got.Code != http.StatusBadRequest {
+			t.Fatalf("AI create with undeclared member = %d, want 400: %s", got.Code, got.Body.String())
+		}
+		if msg := decodeAPIError(t, got).Message; !strings.Contains(msg, "not a declared member") {
+			t.Fatalf("undeclared member message = %q", msg)
+		}
+		if !modTestSessionMissing(t, "ai-bad") {
+			t.Fatal("a refused AI create stored a session")
+		}
+	})
+
+	t.Run("owner lacks live RBAC", func(t *testing.T) {
+		_, _ = modTestPlatformWithTarget(t, appv1.EnvironmentDev,
+			modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), nil, nil)
+		withAuthorize(t, allowAll)
+		withModificationRBAC(t, func(string, string, string, string) bool { return false })
+		got := perform(newManualRouter(), http.MethodPost, path, testUser, body)
+		if got.Code != http.StatusForbidden {
+			t.Fatalf("AI create without owner RBAC = %d, want 403: %s", got.Code, got.Body.String())
+		}
+		if msg := decodeAPIError(t, got).Message; !strings.Contains(msg, "live RBAC") {
+			t.Fatalf("missing RBAC message = %q", msg)
+		}
+		if !modTestSessionMissing(t, "ai-bad") {
+			t.Fatal("a refused AI create stored a session")
+		}
+	})
 }

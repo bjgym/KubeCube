@@ -18,14 +18,13 @@ package v1
 
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-// ModificationPolicyScope is the scope a modification approval policy governs.
-// A session policy belongs to one AgentSession and is managed by its owner; the
-// other scopes are administrator guardrails that only tighten requests.
-// +kubebuilder:validation:Enum=session;tenant;project;platform
+// ModificationPolicyScope is the scope an administrator guardrail governs.
+// Session policies are not standalone objects: they live on the AgentSession
+// itself (SessionModificationApproval) and are managed by its owner.
+// +kubebuilder:validation:Enum=tenant;project;platform
 type ModificationPolicyScope string
 
 const (
-	ModificationPolicyScopeSession  ModificationPolicyScope = "session"
 	ModificationPolicyScopeTenant   ModificationPolicyScope = "tenant"
 	ModificationPolicyScopeProject  ModificationPolicyScope = "project"
 	ModificationPolicyScopePlatform ModificationPolicyScope = "platform"
@@ -33,8 +32,9 @@ const (
 
 // ModificationPolicyDefaultAction is what happens when nobody explicitly acts.
 // "Manual" still means deny by inaction; "Reject" makes that denial immediate
-// and records the policy identity. A session policy may additionally list
-// default-approved members, whose matching requests execute once as the owner.
+// and records the policy identity. A session's embedded policy may additionally
+// list default-approved members, whose matching requests execute once as the
+// owner.
 // +kubebuilder:validation:Enum=Manual;Reject
 type ModificationPolicyDefaultAction string
 
@@ -67,23 +67,42 @@ type ModificationDefaultApproval struct {
 	Tools []ToolName `json:"tools"`
 }
 
-// ModificationApprovalPolicySpec is a standing policy for modification
-// requests. Administrator policies only restrict; applicable policies combine
+// SessionModificationApproval is the modification-approval policy a session
+// owner configures on one AgentSession (spec.modificationApproval). It travels
+// with that session: creating a session may configure it, a clone/rebuild
+// copies it, and deleting the session removes it. It is the only policy that
+// may pre-approve declared group members; administrator guardrails still win.
+type SessionModificationApproval struct {
+	// DefaultAction is Manual or Reject. An omitted value is treated as Manual,
+	// which already denies by inaction.
+	// +optional
+	DefaultAction ModificationPolicyDefaultAction `json:"defaultAction,omitempty"`
+
+	// DecisionTimeout shortens the absolute decision deadline for covered
+	// requests. It can never lengthen the platform maximum.
+	// +optional
+	DecisionTimeout *metav1.Duration `json:"decisionTimeout,omitempty"`
+
+	// AllowedTools intersects the request-tool catalogue for this session's
+	// covered requests. An empty list means no additional restriction.
+	// +optional
+	AllowedTools []ToolName `json:"allowedTools,omitempty"`
+
+	// DefaultApprovedMembers are declared group members whose matching
+	// modification requests skip human approval and execute once as the session
+	// owner. A policy with DefaultAction Reject cannot also list them.
+	// +optional
+	DefaultApprovedMembers []ModificationDefaultApproval `json:"defaultApprovedMembers,omitempty"`
+}
+
+// ModificationApprovalPolicySpec is an administrator guardrail for modification
+// requests. Guardrails only restrict; applicable policies combine
 // conservatively: Reject wins, allowed tools intersect and the shortest
-// timeout wins. A session policy can additionally pre-approve selected declared
-// group members for selected request tools.
+// timeout wins. They cannot pre-approve members or override a session's
+// embedded policy in the permissive direction.
 type ModificationApprovalPolicySpec struct {
 	// Scope is the level at which this policy applies.
 	Scope ModificationPolicyScope `json:"scope"`
-
-	// Owner is the session owner when Scope is session.
-	// +optional
-	Owner string `json:"owner,omitempty"`
-
-	// SessionRef names the AgentSession this policy belongs to when Scope is
-	// session. The UID binds it to that instance, not to a recreated name.
-	// +optional
-	SessionRef *ObjectRef `json:"sessionRef,omitempty"`
 
 	// Tenant is the tenant name governed when Scope is tenant.
 	// +optional
@@ -108,13 +127,6 @@ type ModificationApprovalPolicySpec struct {
 	// the platform catalogue remains the outer allowlist.
 	// +optional
 	AllowedTools []ToolName `json:"allowedTools,omitempty"`
-
-	// DefaultApprovedMembers are declared group members whose matching
-	// modification requests skip human approval and execute once as the session
-	// owner. Only a session policy may carry them, and a policy with
-	// DefaultAction Reject cannot also list default-approved members.
-	// +optional
-	DefaultApprovedMembers []ModificationDefaultApproval `json:"defaultApprovedMembers,omitempty"`
 }
 
 // +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-modificationapprovalpolicy,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=modificationapprovalpolicies,verbs=create;update,versions=v1,name=vmodificationapprovalpolicy.app.kubecube.io,sideEffects=None,admissionReviewVersions=v1

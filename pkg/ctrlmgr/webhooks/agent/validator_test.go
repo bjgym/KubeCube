@@ -266,6 +266,163 @@ func validChangeRequest() *appv1.ChangeRequest {
 	}
 }
 
+func TestValidateAgentSessionEmbeddedModificationApproval(t *testing.T) {
+	session := func(approval *appv1.SessionModificationApproval) *appv1.AgentSession {
+		return &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+			Owner:                appv1.SessionOwner{User: "alice"},
+			GroupRef:             appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
+			Mode:                 appv1.SessionModeSandbox,
+			Tools:                []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			ModificationApproval: approval,
+		}}
+	}
+	validApproval := func() *appv1.SessionModificationApproval {
+		return &appv1.SessionModificationApproval{
+			DecisionTimeout: duration(10 * time.Minute),
+			AllowedTools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
+			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{{
+				Cluster: "member-a", Namespace: "space", Kind: "Deployment", Name: "web", UID: "target-uid",
+				Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			}},
+		}
+	}
+
+	if err := ValidateAgentSession(context.Background(), nil, session(validApproval())); err != nil {
+		t.Fatalf("a session with a valid embedded policy was refused: %v", err)
+	}
+	// An empty or absent policy is valid; the API normalizes an empty value to
+	// nil before storing it.
+	if err := ValidateAgentSession(context.Background(), nil, session(nil)); err != nil {
+		t.Fatalf("a session with no embedded policy was refused: %v", err)
+	}
+	if err := ValidateAgentSession(context.Background(), nil, session(&appv1.SessionModificationApproval{})); err != nil {
+		t.Fatalf("a session with an empty embedded policy was refused: %v", err)
+	}
+
+	manyMembers := func(count int) []appv1.ModificationDefaultApproval {
+		members := make([]appv1.ModificationDefaultApproval, 0, count)
+		for i := 0; i < count; i++ {
+			members = append(members, appv1.ModificationDefaultApproval{
+				Cluster: "member-a", Namespace: "space", Kind: "Deployment",
+				Name: "web-" + string(rune('a'+i)), UID: "uid-" + string(rune('a'+i)),
+				Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			})
+		}
+		return members
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*appv1.SessionModificationApproval)
+		accept bool
+	}{
+		{"reject with members", func(a *appv1.SessionModificationApproval) {
+			a.DefaultAction = appv1.ModificationPolicyDefaultActionReject
+		}, false},
+		{"daemonset scale", func(a *appv1.SessionModificationApproval) {
+			a.DefaultApprovedMembers[0].Kind = "DaemonSet"
+		}, false},
+		{"timeout too short", func(a *appv1.SessionModificationApproval) {
+			a.DecisionTimeout = duration(30 * time.Second)
+		}, false},
+		{"timeout too long", func(a *appv1.SessionModificationApproval) {
+			a.DecisionTimeout = duration(25 * time.Hour)
+		}, false},
+		{"non-request allowed tool", func(a *appv1.SessionModificationApproval) {
+			a.AllowedTools = append(a.AllowedTools, appv1.ToolResourceApply)
+		}, false},
+		{"non-request member tool", func(a *appv1.SessionModificationApproval) {
+			a.DefaultApprovedMembers[0].Tools = []appv1.ToolName{appv1.ToolResourceApply}
+		}, false},
+		{"duplicate member", func(a *appv1.SessionModificationApproval) {
+			a.DefaultApprovedMembers = append(a.DefaultApprovedMembers, a.DefaultApprovedMembers[0])
+		}, false},
+		{"member missing UID", func(a *appv1.SessionModificationApproval) {
+			a.DefaultApprovedMembers[0].UID = ""
+		}, false},
+		{"member tool outside allowed tools", func(a *appv1.SessionModificationApproval) {
+			a.AllowedTools = []appv1.ToolName{appv1.ToolRequestDeleteWorkload}
+		}, false},
+		{"too many members", func(a *appv1.SessionModificationApproval) {
+			a.AllowedTools = nil
+			a.DefaultApprovedMembers = manyMembers(33)
+		}, false},
+		{"maximum members", func(a *appv1.SessionModificationApproval) {
+			a.AllowedTools = nil
+			a.DefaultApprovedMembers = manyMembers(32)
+		}, true},
+		{"unknown default action", func(a *appv1.SessionModificationApproval) {
+			a.DefaultAction = "Approve"
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			approval := validApproval()
+			tc.mutate(approval)
+			err := ValidateAgentSession(context.Background(), nil, session(approval))
+			if tc.accept && err != nil {
+				t.Fatalf("ValidateAgentSession: %v", err)
+			}
+			if !tc.accept && err == nil {
+				t.Fatal("ValidateAgentSession accepted a malformed embedded policy")
+			}
+		})
+	}
+}
+
+func TestValidateAgentSessionUpdateAllowsPolicyChangeButNotIdentity(t *testing.T) {
+	base := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+		Owner:    appv1.SessionOwner{User: "alice"},
+		GroupRef: appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
+		Mode:     appv1.SessionModeSandbox,
+		Tools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+		ModificationApproval: &appv1.SessionModificationApproval{
+			AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+		},
+	}}
+
+	// The owner may add, restrict or clear the embedded policy in place.
+	changedPolicy := base.DeepCopy()
+	changedPolicy.Spec.ModificationApproval = &appv1.SessionModificationApproval{
+		DecisionTimeout: duration(5 * time.Minute),
+		AllowedTools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
+	}
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedPolicy); err != nil {
+		t.Fatalf("updating a session's embedded policy refused: %v", err)
+	}
+	if err := ValidateAgentSession(context.Background(), nil, changedPolicy); err != nil {
+		t.Fatalf("the updated session policy did not validate: %v", err)
+	}
+	cleared := base.DeepCopy()
+	cleared.Spec.ModificationApproval = nil
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, cleared); err != nil {
+		t.Fatalf("clearing a session's embedded policy refused: %v", err)
+	}
+	added := base.DeepCopy()
+	added.Spec.ModificationApproval = nil
+	withPolicy := base.DeepCopy()
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, added, withPolicy); err != nil {
+		t.Fatalf("adding an embedded policy refused: %v", err)
+	}
+
+	// The session's identity, group and mode stay fixed.
+	changedOwner := base.DeepCopy()
+	changedOwner.Spec.Owner = appv1.SessionOwner{User: "bob"}
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedOwner); err == nil {
+		t.Fatal("a session's owner was allowed to change")
+	}
+	changedGroup := base.DeepCopy()
+	changedGroup.Spec.GroupRef.UID = "other-group-uid"
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedGroup); err == nil {
+		t.Fatal("a session's group was allowed to change")
+	}
+	changedMode := base.DeepCopy()
+	changedMode.Spec.Mode = appv1.SessionModeReadOnly
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedMode); err == nil {
+		t.Fatal("a session's mode was allowed to change")
+	}
+}
+
 func TestValidateChangeRequest(t *testing.T) {
 	if err := ValidateChangeRequest(validChangeRequest()); err != nil {
 		t.Fatalf("ValidateChangeRequest: %v", err)

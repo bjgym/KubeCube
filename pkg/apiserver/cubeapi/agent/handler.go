@@ -101,6 +101,11 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.GET("/agentsessions/:namespace/:name", h.getSession)
 	r.DELETE("/agentsessions/:namespace/:name", h.revokeSession)
 	r.POST("/agentsessions/:namespace/:name/token", h.issueToken)
+	// A session's modification-approval policy is part of the session itself.
+	// Only its owner edits it, and namespace-grain workspaces have no sandbox
+	// or modification requests to approve.
+	sessionPolicy := r.Group("", grainUnsupported("session modification approval policies"))
+	sessionPolicy.PUT("/agentsessions/:namespace/:name/modification-approval", h.updateSessionModificationApproval)
 
 	// The one-action AI access surface. A person or the composite onboarding
 	// service calls these with a preset rather than a session spec; the

@@ -51,8 +51,9 @@ import (
 // member Deployment).
 func modTestDefaultApprovalRouter(t *testing.T, rbac func(user, verb, resource, namespace string) bool) (*writeRecorder, *appv1.AgentSession, *[]auditmw.Event, *capturedModificationAudit, *gin.Engine) {
 	t.Helper()
-	policy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
-	recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev, modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), []client.Object{policy}, nil)
+	approval := modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), approval, nil, nil)
 	if rbac == nil {
 		rbac = func(user, verb, resource, namespace string) bool {
 			return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
@@ -74,7 +75,7 @@ func deleteBody(key string) string {
 }
 
 func TestModificationSessionDefaultApprovalExecutesOnceAsOwner(t *testing.T) {
-	sessionPolicy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
+	sessionApproval := modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
 	platformPolicy := &appv1.ModificationApprovalPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "map-platform-allow", Namespace: "kubecube-system", UID: types.UID("policy-uid-platform")},
 		Spec: appv1.ModificationApprovalPolicySpec{
@@ -82,9 +83,9 @@ func TestModificationSessionDefaultApprovalExecutesOnceAsOwner(t *testing.T) {
 			AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
 		},
 	}
-	recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev,
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
 		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
-		[]client.Object{sessionPolicy, platformPolicy}, nil)
+		sessionApproval, []client.Object{platformPolicy}, nil)
 	var rbacCalls []string
 	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 		rbacCalls = append(rbacCalls, fmt.Sprintf("%s:%s:%s:%s", user, verb, resource, namespace))
@@ -122,20 +123,23 @@ func TestModificationSessionDefaultApprovalExecutesOnceAsOwner(t *testing.T) {
 	if approval == nil {
 		t.Fatal("Applied request has no default approval record")
 	}
-	wantPolicyRef := appv1.ObjectRef{Namespace: "kubecube-system", Name: sessionPolicy.Name, UID: modTestPolicyUID}
+	wantPolicyRef := appv1.ObjectRef{Namespace: modTestNamespace, Name: "sess-1", UID: modTestSessionUID}
 	if approval.Policy != wantPolicyRef || approval.Tool != appv1.ToolRequestScaleWorkload || approval.Owner != testUser ||
 		approval.Digest != request.Spec.RequestDigest || approval.At.IsZero() || approval.Message == "" {
 		t.Fatalf("default approval = %+v, want the session policy's grant by alice", approval)
+	}
+	if !strings.Contains(approval.Message, "default-approved by session policy "+modTestNamespace+"/sess-1") {
+		t.Fatalf("default approval message = %q, want the session reference", approval.Message)
 	}
 	if request.Status.Consent != nil || len(request.Status.Approvals) != 0 || request.Status.Escalation != nil ||
 		request.Status.RejectedByPolicy != nil {
 		t.Fatalf("default-approved request recorded a human decision: %+v", request.Status)
 	}
 	if len(request.Status.Policies) != 2 ||
-		request.Status.Policies[0].Name != platformPolicy.Name ||
-		request.Status.Policies[1].Name != sessionPolicy.Name ||
-		request.Status.Policies[1].UID != modTestPolicyUID {
-		t.Fatalf("recorded policies = %+v, want the platform guardrail and the session policy", request.Status.Policies)
+		request.Status.Policies[0] != wantPolicyRef ||
+		request.Status.Policies[1].Name != platformPolicy.Name ||
+		request.Status.Policies[1].UID != string(platformPolicy.UID) {
+		t.Fatalf("recorded policies = %+v, want the session identity first and then the platform guardrail", request.Status.Policies)
 	}
 	execution := request.Status.Execution
 	if execution == nil || execution.AttemptUID == "" || execution.Executor != testUser ||
@@ -264,7 +268,7 @@ func TestModificationSessionDefaultApprovalExecutesOnceAsOwner(t *testing.T) {
 		t.Fatalf("default-approval record = %+v", defaultRecord)
 	}
 	if defaultRecord.DefaultApproval == nil ||
-		defaultRecord.DefaultApproval.Policy != (modification.AuditRef{Namespace: "kubecube-system", Name: sessionPolicy.Name, UID: modTestPolicyUID}) ||
+		defaultRecord.DefaultApproval.Policy != (modification.AuditRef{Namespace: modTestNamespace, Name: "sess-1", UID: modTestSessionUID}) ||
 		defaultRecord.DefaultApproval.Tool != string(appv1.ToolRequestScaleWorkload) ||
 		defaultRecord.DefaultApproval.Owner != testUser ||
 		defaultRecord.DefaultApproval.Digest != request.Spec.RequestDigest ||
@@ -351,12 +355,12 @@ func TestModificationSessionDefaultApprovalExecutesOnceAsOwner(t *testing.T) {
 }
 
 func TestModificationSessionDefaultApprovalExecutesDeleteAsOwner(t *testing.T) {
-	sessionPolicy := modTestSessionPolicyFixture(appv1.ModificationDefaultApproval{
+	sessionApproval := modTestSessionApproval(appv1.ModificationDefaultApproval{
 		Cluster: testCluster, Namespace: modTestNamespace, Kind: "Deployment", Name: "web", UID: modTestTargetUID,
 		Tools: []appv1.ToolName{appv1.ToolRequestDeleteWorkload},
 	})
-	recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev,
-		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), []client.Object{sessionPolicy}, nil)
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), sessionApproval, nil, nil)
 	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 		return user == testUser && verb == "delete" && resource == "deployments" && namespace == modTestNamespace
 	})
@@ -378,8 +382,8 @@ func TestModificationSessionDefaultApprovalExecutesDeleteAsOwner(t *testing.T) {
 	approval := request.Status.DefaultApproval
 	if approval == nil || approval.Tool != appv1.ToolRequestDeleteWorkload || approval.Owner != testUser ||
 		approval.Digest != request.Spec.RequestDigest ||
-		approval.Policy != (appv1.ObjectRef{Namespace: "kubecube-system", Name: sessionPolicy.Name, UID: modTestPolicyUID}) {
-		t.Fatalf("delete default approval = %+v", approval)
+		approval.Policy != modTestSessionRef() {
+		t.Fatalf("delete default approval = %+v, want the session's standing grant", approval)
 	}
 	if request.Status.Execution == nil || request.Status.Execution.Executor != testUser ||
 		request.Status.Execution.Outcome != appv1.ModificationExecutionOutcomeApplied {
@@ -444,13 +448,10 @@ func TestModificationDefaultApprovalEmptyStatusRecoveryExecutesOnce(t *testing.T
 		t.Fatalf("first submit wrote to the member: %+v", recorder.calls)
 	}
 
-	// The owner then creates the standing session policy, and the status write
-	// of the first attempt is lost: the immutable record, its snapshot and its
-	// empty status are all that remain.
-	policy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
-	if err := mustPivotClient(t).Direct().Create(context.Background(), policy); err != nil {
-		t.Fatalf("creating the session policy: %v", err)
-	}
+	// The owner then configures the standing policy on the session itself, and
+	// the status write of the first attempt is lost: the immutable record, its
+	// snapshot and its empty status are all that remain.
+	setSessionApproval(t, session, modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload)))
 	request := getModification(t, session.Namespace, firstReceipt.RequestID)
 	request.Status = appv1.ModificationRequestStatus{}
 	if err := mustPivotClient(t).Direct().Status().Update(context.Background(), request); err != nil {
@@ -547,17 +548,15 @@ func TestModificationDefaultApprovalRecoveryDoesNotExecuteAnotherInitializersCla
 	router := newModificationAgentAuditRouter(session, &capturedModificationAudit{})
 	body := scaleBody("default-race", 3)
 
-	// Put an empty-status record and a matching standing policy in place, then
-	// clear the first attempt's status so a recovery initializer runs.
+	// Put an empty-status record and a matching embedded session policy in
+	// place, then clear the first attempt's status so a recovery initializer
+	// runs.
 	first := submitModification(t, router, agentapi.ModificationActionScale, body)
 	if first.Code != http.StatusAccepted {
 		t.Fatalf("first submit = %d: %s", first.Code, first.Body.String())
 	}
 	requestID := decodeReceipt(t, first).RequestID
-	policy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
-	if err := mustPivotClient(t).Direct().Create(context.Background(), policy); err != nil {
-		t.Fatalf("creating the session policy: %v", err)
-	}
+	setSessionApproval(t, session, modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload)))
 	existing := getModification(t, session.Namespace, requestID)
 	existing.Status = appv1.ModificationRequestStatus{}
 	if err := mustPivotClient(t).Direct().Status().Update(context.Background(), existing); err != nil {
@@ -634,10 +633,10 @@ func TestModificationDefaultApprovalRejectGuardrailWins(t *testing.T) {
 			DefaultAction: appv1.ModificationPolicyDefaultActionReject,
 		},
 	}
-	sessionPolicy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
-	recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentProd,
+	sessionApproval := modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentProd,
 		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
-		[]client.Object{sessionPolicy, deny}, nil)
+		sessionApproval, []client.Object{deny}, nil)
 	withModificationRBAC(t, func(string, string, string, string) bool { return true })
 	events := captureDetachedModificationEvents(t)
 	captured := &capturedModificationAudit{}
@@ -661,9 +660,9 @@ func TestModificationDefaultApprovalRejectGuardrailWins(t *testing.T) {
 		t.Fatalf("guardrail rejection used the default approval or a human decision: %+v", request.Status)
 	}
 	if len(request.Status.Policies) != 2 ||
-		request.Status.Policies[0].Name != deny.Name ||
-		request.Status.Policies[1].Name != sessionPolicy.Name {
-		t.Fatalf("rejected request policies = %+v, want the guardrail and the session policy", request.Status.Policies)
+		request.Status.Policies[0] != modTestSessionRef() ||
+		request.Status.Policies[1].Name != deny.Name {
+		t.Fatalf("rejected request policies = %+v, want the session identity and the guardrail", request.Status.Policies)
 	}
 	if len(recorder.calls) != 0 || len(recorder.impersonations) != 0 {
 		t.Fatalf("guardrail rejection wrote to the member: calls=%+v impersonations=%+v", recorder.calls, recorder.impersonations)
@@ -686,11 +685,13 @@ func TestModificationDefaultApprovalRejectGuardrailWins(t *testing.T) {
 }
 
 func TestModificationDefaultApprovalHonorsGuardrailAllowedTools(t *testing.T) {
-	sessionPolicy := modTestSessionPolicyFixture(appv1.ModificationDefaultApproval{
-		Cluster: testCluster, Namespace: modTestNamespace, Kind: "Deployment", Name: "web", UID: modTestTargetUID,
-		Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
-	})
-	sessionPolicy.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
+	sessionApproval := &appv1.SessionModificationApproval{
+		AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{{
+			Cluster: testCluster, Namespace: modTestNamespace, Kind: "Deployment", Name: "web", UID: modTestTargetUID,
+			Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
+		}},
+	}
 	narrow := &appv1.ModificationApprovalPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "map-platform-narrow", Namespace: "kubecube-system", UID: types.UID("policy-uid-narrow")},
 		Spec: appv1.ModificationApprovalPolicySpec{
@@ -698,9 +699,9 @@ func TestModificationDefaultApprovalHonorsGuardrailAllowedTools(t *testing.T) {
 			AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
 		},
 	}
-	recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev,
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
 		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
-		[]client.Object{sessionPolicy, narrow}, nil)
+		sessionApproval, []client.Object{narrow}, nil)
 	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 		return user == testUser && (verb == "patch" || verb == "delete") && resource == "deployments" && namespace == modTestNamespace
 	})
@@ -749,17 +750,17 @@ func TestModificationDefaultApprovalHonorsGuardrailAllowedTools(t *testing.T) {
 		t.Fatalf("guardrail-denied chain details = %#v", captured.chain.Details)
 	}
 	policies, ok := details["policies"].([]appv1.ObjectRef)
-	if !ok || len(policies) != 2 || policies[0].Name != narrow.Name || policies[1].Name != sessionPolicy.Name {
+	if !ok || len(policies) != 2 || policies[0] != modTestSessionRef() || policies[1].Name != narrow.Name {
 		t.Fatalf("guardrail-denied policies = %#v", details["policies"])
 	}
 }
 
 func TestModificationDefaultApprovalUnmatchedStaysPendingUser(t *testing.T) {
-	sessionPolicy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
+	sessionApproval := modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
 	apiDeployment := modTestGroupMemberDeployment(modTestNamespace, "api", 1, "target-uid-api")
-	recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev,
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
 		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
-		[]client.Object{sessionPolicy}, []client.Object{apiDeployment})
+		sessionApproval, nil, []client.Object{apiDeployment})
 	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 		return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
 	})
@@ -782,8 +783,8 @@ func TestModificationDefaultApprovalUnmatchedStaysPendingUser(t *testing.T) {
 		len(restartRequest.Status.Approvals) != 0 || restartRequest.Status.Execution != nil {
 		t.Fatalf("unmatched tool request = %+v, want a normal PendingUser request", restartRequest.Status)
 	}
-	if len(restartRequest.Status.Policies) != 1 || restartRequest.Status.Policies[0].Name != sessionPolicy.Name {
-		t.Fatalf("unmatched tool policies = %+v, want the matched session policy", restartRequest.Status.Policies)
+	if len(restartRequest.Status.Policies) != 1 || restartRequest.Status.Policies[0] != modTestSessionRef() {
+		t.Fatalf("unmatched tool policies = %+v, want the matched session identity", restartRequest.Status.Policies)
 	}
 	if len(recorder.calls) != 0 || len(recorder.impersonations) != 0 {
 		t.Fatalf("unmatched tool wrote to the member: %+v", recorder.calls)
@@ -842,9 +843,9 @@ func TestModificationDefaultApprovalUnmatchedStaysPendingUser(t *testing.T) {
 
 func TestModificationDefaultApprovalStaleLiveFactsRefused(t *testing.T) {
 	t.Run("stale member UID", func(t *testing.T) {
-		policy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", "old-uid", appv1.ToolRequestScaleWorkload))
-		recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev,
-			modTestGroupMemberDeployment(modTestNamespace, "web", 2, "new-uid"), []client.Object{policy}, nil)
+		sessionApproval := modTestSessionApproval(modTestDefaultApprovedMember("web", "old-uid", appv1.ToolRequestScaleWorkload))
+		recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+			modTestGroupMemberDeployment(modTestNamespace, "web", 2, "new-uid"), sessionApproval, nil, nil)
 		withModificationRBAC(t, func(string, string, string, string) bool { return true })
 		events := captureDetachedModificationEvents(t)
 		captured := &capturedModificationAudit{}
@@ -889,8 +890,8 @@ func TestModificationDefaultApprovalStaleLiveFactsRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			target := modTestDeploymentIn(modTestNamespace, "web", 2)
 			target.Labels = tc.labels
-			policy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
-			recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev, target, []client.Object{policy}, nil)
+			sessionApproval := modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
+			recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev, target, sessionApproval, nil, nil)
 			withModificationRBAC(t, func(string, string, string, string) bool { return true })
 			events := captureDetachedModificationEvents(t)
 			captured := &capturedModificationAudit{}
@@ -921,9 +922,9 @@ func TestModificationDefaultApprovalStaleLiveFactsRefused(t *testing.T) {
 	}
 
 	t.Run("owner lost live RBAC", func(t *testing.T) {
-		policy := modTestSessionPolicyFixture(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
-		recorder, session := modTestPlatformWithTarget(t, appv1.EnvironmentDev,
-			modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), []client.Object{policy}, nil)
+		sessionApproval := modTestSessionApproval(modTestDefaultApprovedMember("web", modTestTargetUID, appv1.ToolRequestScaleWorkload))
+		recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+			modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), sessionApproval, nil, nil)
 		var asked []string
 		withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 			asked = append(asked, fmt.Sprintf("%s:%s:%s:%s", user, verb, resource, namespace))
@@ -1173,7 +1174,7 @@ func TestExecuteModificationRequestRechecksDefaultApprovalMembership(t *testing.
 			Phase: appv1.ModificationRequestPhaseExecuting,
 			Owner: testUser,
 			DefaultApproval: &appv1.DefaultApprovalRecord{
-				Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: modTestSessionPolicyName(), UID: modTestPolicyUID},
+				Policy:  appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
 				Tool:    appv1.ToolRequestScaleWorkload,
 				Owner:   testUser,
 				At:      started,

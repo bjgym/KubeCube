@@ -119,43 +119,40 @@ func TestModificationRequestDeepCopySeparatesDecisionInputs(t *testing.T) {
 	}
 }
 
-func TestModificationApprovalPolicyReadsSessionDefaultApprovals(t *testing.T) {
+func TestSessionModificationApprovalReadsEmbeddedDefaultApprovals(t *testing.T) {
 	document := `{
-	  "spec": {
-	    "scope": "session",
-	    "owner": "alice",
-	    "sessionRef": {"namespace": "kubecube-project-demo-space1", "name": "sess-7f3a", "uid": "3d91-77aa"},
-	    "defaultAction": "Manual",
-	    "decisionTimeout": "5m",
-	    "allowedTools": ["request_scale_workload", "request_delete_workload"],
-	    "defaultApprovedMembers": [
-	      {
-	        "cluster": "member-a",
-	        "namespace": "demo-space1",
-	        "kind": "Deployment",
-	        "name": "web",
-	        "uid": "9c2f-11aa",
-	        "tools": ["request_scale_workload", "request_delete_workload"]
-	      }
-	    ]
-	  }
+	  "defaultAction": "Manual",
+	  "decisionTimeout": "5m",
+	  "allowedTools": ["request_scale_workload", "request_delete_workload"],
+	  "defaultApprovedMembers": [
+	    {
+	      "cluster": "member-a",
+	      "namespace": "demo-space1",
+	      "kind": "Deployment",
+	      "name": "web",
+	      "uid": "9c2f-11aa",
+	      "tools": ["request_scale_workload", "request_delete_workload"]
+	    }
+	  ]
 	}`
 
-	policy := ModificationApprovalPolicy{}
-	if err := json.Unmarshal([]byte(document), &policy); err != nil {
+	approval := SessionModificationApproval{}
+	if err := json.Unmarshal([]byte(document), &approval); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if policy.Spec.Scope != ModificationPolicyScopeSession || policy.Spec.Owner != "alice" {
-		t.Errorf("scope/owner = %+v, want session owned by alice", policy.Spec)
+	if approval.DefaultAction != ModificationPolicyDefaultActionManual {
+		t.Errorf("defaultAction = %q, want Manual", approval.DefaultAction)
 	}
-	if policy.Spec.SessionRef == nil || policy.Spec.SessionRef.Namespace != "kubecube-project-demo-space1" ||
-		policy.Spec.SessionRef.Name != "sess-7f3a" || policy.Spec.SessionRef.UID != "3d91-77aa" {
-		t.Errorf("sessionRef = %+v, want the session identity", policy.Spec.SessionRef)
+	if approval.DecisionTimeout == nil || approval.DecisionTimeout.Duration.String() != "5m0s" {
+		t.Errorf("decisionTimeout = %v, want five minutes", approval.DecisionTimeout)
 	}
-	if len(policy.Spec.DefaultApprovedMembers) != 1 {
-		t.Fatalf("defaultApprovedMembers = %+v, want one member", policy.Spec.DefaultApprovedMembers)
+	if len(approval.AllowedTools) != 2 || approval.AllowedTools[0] != ToolRequestScaleWorkload || approval.AllowedTools[1] != ToolRequestDeleteWorkload {
+		t.Errorf("allowedTools = %+v", approval.AllowedTools)
 	}
-	member := policy.Spec.DefaultApprovedMembers[0]
+	if len(approval.DefaultApprovedMembers) != 1 {
+		t.Fatalf("defaultApprovedMembers = %+v, want one member", approval.DefaultApprovedMembers)
+	}
+	member := approval.DefaultApprovedMembers[0]
 	if member.Cluster != "member-a" || member.Namespace != "demo-space1" || member.Kind != "Deployment" ||
 		member.Name != "web" || member.UID != "9c2f-11aa" {
 		t.Errorf("member identity = %+v", member)
@@ -164,15 +161,59 @@ func TestModificationApprovalPolicyReadsSessionDefaultApprovals(t *testing.T) {
 		t.Errorf("member tools = %+v", member.Tools)
 	}
 
-	// DeepCopy must separate the standing grants and the session reference.
-	copied := policy.DeepCopy()
-	copied.Spec.SessionRef.Name = "sess-other"
-	copied.Spec.DefaultApprovedMembers[0].Tools[0] = ToolRequestRestartWorkload
-	if policy.Spec.SessionRef.Name != "sess-7f3a" {
-		t.Errorf("source sessionRef changed through the copy: %+v", policy.Spec.SessionRef)
+	// The embedded policy travels on the session, and its deep copy must
+	// separate the standing grants.
+	session := &AgentSession{Spec: AgentSessionSpec{ModificationApproval: &approval}}
+	copied := session.DeepCopy()
+	copied.Spec.ModificationApproval.DefaultAction = ModificationPolicyDefaultActionReject
+	copied.Spec.ModificationApproval.DecisionTimeout = nil
+	copied.Spec.ModificationApproval.AllowedTools[0] = ToolRequestRestartWorkload
+	copied.Spec.ModificationApproval.DefaultApprovedMembers[0].Tools[0] = ToolRequestRestartWorkload
+	if session.Spec.ModificationApproval.DefaultAction != ModificationPolicyDefaultActionManual {
+		t.Errorf("source defaultAction changed through the copy: %+v", session.Spec.ModificationApproval)
 	}
-	if policy.Spec.DefaultApprovedMembers[0].Tools[0] != ToolRequestScaleWorkload {
-		t.Errorf("source member tools changed through the copy: %+v", policy.Spec.DefaultApprovedMembers[0].Tools)
+	if session.Spec.ModificationApproval.DecisionTimeout == nil {
+		t.Error("source decisionTimeout changed through the copy")
+	}
+	if session.Spec.ModificationApproval.AllowedTools[0] != ToolRequestScaleWorkload {
+		t.Errorf("source allowedTools changed through the copy: %+v", session.Spec.ModificationApproval.AllowedTools)
+	}
+	if session.Spec.ModificationApproval.DefaultApprovedMembers[0].Tools[0] != ToolRequestScaleWorkload {
+		t.Errorf("source member tools changed through the copy: %+v", session.Spec.ModificationApproval.DefaultApprovedMembers[0].Tools)
+	}
+}
+
+func TestAgentSessionReadsEmbeddedModificationApproval(t *testing.T) {
+	document := `{
+	  "metadata": {"name": "sess-1", "namespace": "demo-space1"},
+	  "spec": {
+	    "owner": {"user": "alice"},
+	    "groupRef": {"name": "shop-web", "uid": "group-uid", "cluster": "member-a", "namespace": "demo-space1"},
+	    "mode": "sandbox",
+	    "modificationApproval": {
+	      "defaultAction": "Manual",
+	      "decisionTimeout": "5m",
+	      "defaultApprovedMembers": [{
+	        "cluster": "member-a", "namespace": "demo-space1", "kind": "Deployment", "name": "web",
+	        "uid": "9c2f-11aa", "tools": ["request_scale_workload"]
+	      }]
+	    }
+	  }
+	}`
+
+	session := AgentSession{}
+	if err := json.Unmarshal([]byte(document), &session); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	approval := session.Spec.ModificationApproval
+	if approval == nil {
+		t.Fatal("spec.modificationApproval was not decoded")
+	}
+	if approval.DecisionTimeout == nil || approval.DecisionTimeout.Duration.String() != "5m0s" {
+		t.Errorf("decisionTimeout = %v, want five minutes", approval.DecisionTimeout)
+	}
+	if len(approval.DefaultApprovedMembers) != 1 || approval.DefaultApprovedMembers[0].UID != "9c2f-11aa" {
+		t.Errorf("defaultApprovedMembers = %+v", approval.DefaultApprovedMembers)
 	}
 }
 

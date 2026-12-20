@@ -85,6 +85,15 @@ var (
 	ReadyAgentSession  = &EventInfo{"AgentSession.Ready", "AgentSession.Ready", "agentsession"}
 	RotateAgentSession = &EventInfo{"AgentSession.Rotate", "AgentSession.Rotate", "agentsession"}
 	RevokeAgentSession = &EventInfo{"AgentSession.Revoke", "AgentSession.Revoke", "agentsession"}
+	// AgentSession modification-approval policy events. A session policy is
+	// stored on the AgentSession itself (spec.modificationApproval); these
+	// records name the session's namespace, name and UID alongside the spec.
+	CreateAgentSessionModificationApproval = &EventInfo{"AgentSession.CreateModificationApproval", "AgentSession.CreateModificationApproval", "agentsession"}
+	UpdateAgentSessionModificationApproval = &EventInfo{"AgentSession.UpdateModificationApproval", "AgentSession.UpdateModificationApproval", "agentsession"}
+	DeleteAgentSessionModificationApproval = &EventInfo{"AgentSession.DeleteModificationApproval", "AgentSession.DeleteModificationApproval", "agentsession"}
+	// RebuildAgentSession records replacing a terminal same-name session with a
+	// new session during an explicit rebuild.
+	RebuildAgentSession = &EventInfo{"AgentSession.Rebuild", "AgentSession.Rebuild", "agentsession"}
 
 	// AgentPermission events (human API and the permission controller).
 	CreateAgentPermission  = &EventInfo{"AgentPermission.Create", "AgentPermission.Create", "agentpermission"}

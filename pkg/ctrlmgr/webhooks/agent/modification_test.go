@@ -90,51 +90,45 @@ func claim(request *appv1.ModificationRequest, executor string) {
 	}
 }
 
-func validSessionApprovalPolicy() *appv1.ModificationApprovalPolicy {
-	return &appv1.ModificationApprovalPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "map-session-abc", Namespace: "kubecube-system", UID: "policy-uid-1"},
-		Spec: appv1.ModificationApprovalPolicySpec{
-			Scope: appv1.ModificationPolicyScopeSession,
-			Owner: "alice",
-			SessionRef: &appv1.ObjectRef{
-				Namespace: "shop", Name: "sess-1", UID: "session-uid",
-			},
-			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{
-				{
-					Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "target-uid",
-					Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
-				},
+// validSessionApproval is the embedded policy a session carries. Only this
+// policy may list default-approved members; administrator guardrails cannot.
+func validSessionApproval() *appv1.SessionModificationApproval {
+	return &appv1.SessionModificationApproval{
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{
+			{
+				Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "target-uid",
+				Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
 			},
 		},
 	}
 }
 
-// autoApproveRequest turns a pending request into the initial status a session
-// policy's standing approval writes: Executing with the single execution claim
-// owned by the session owner and no human decisions.
-func autoApproveRequest(request *appv1.ModificationRequest, policyName, policyUID, owner string) {
+// autoApproveRequest turns a pending request into the initial status a
+// session's embedded policy writes: Executing with the single execution claim
+// owned by the session owner and no human decisions. The recorded policy
+// reference is the requesting session itself.
+func autoApproveRequest(request *appv1.ModificationRequest, owner string) {
 	now := metav1.Now()
+	sessionRef := request.Spec.SessionRef
 	request.Status.Phase = appv1.ModificationRequestPhaseExecuting
 	request.Status.DefaultApproval = &appv1.DefaultApprovalRecord{
-		Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: policyName, UID: policyUID},
+		Policy:  sessionRef,
 		Tool:    request.Spec.Operation.Tool,
 		Owner:   owner,
 		At:      now,
 		Digest:  request.Spec.RequestDigest,
-		Message: "default-approved by session policy kubecube-system/" + policyName + "; executing once as " + owner,
+		Message: "default-approved by session policy " + sessionRef.Namespace + "/" + sessionRef.Name + "; executing once as " + owner,
 	}
 	request.Status.Execution = &appv1.ModificationExecution{
 		AttemptUID: "attempt-auto-1", Executor: owner, StartedAt: &now,
 	}
 	request.Status.Message = request.Status.DefaultApproval.Message
-	request.Status.Policies = []appv1.ObjectRef{
-		{Namespace: "kubecube-system", Name: policyName, UID: policyUID},
-	}
+	request.Status.Policies = []appv1.ObjectRef{sessionRef}
 }
 
 func defaultApprovedRequest(environment appv1.Environment, required int) *appv1.ModificationRequest {
 	request := validModificationRequest(environment, required)
-	autoApproveRequest(request, "map-session-abc", "policy-uid-1", "alice")
+	autoApproveRequest(request, "alice")
 	return request
 }
 
@@ -488,6 +482,10 @@ func TestValidateModificationRequestRejectsMalformedDefaultApproval(t *testing.T
 		{"default approval policy missing name", func(r *appv1.ModificationRequest) {
 			r.Status.DefaultApproval.Policy.Name = ""
 		}},
+		{"default approval names another policy", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Policy = appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-1"}
+			r.Status.Policies = append(r.Status.Policies, r.Status.DefaultApproval.Policy)
+		}},
 		{"default approval policy not among recorded policies", func(r *appv1.ModificationRequest) {
 			r.Status.Policies = []appv1.ObjectRef{{Namespace: "kubecube-system", Name: "map-other", UID: "policy-other"}}
 		}},
@@ -630,7 +628,7 @@ func TestValidateModificationRequestDefaultApprovalCanOnlyBeRecordedAtCreation(t
 		t.Fatalf("human owner execution refused: %v", err)
 	}
 	lateDefault := &appv1.DefaultApprovalRecord{
-		Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-uid-1"},
+		Policy:  humanExecuting.Spec.SessionRef,
 		Tool:    appv1.ToolRequestScaleWorkload,
 		Owner:   "alice",
 		At:      now,
@@ -669,68 +667,77 @@ func TestValidateModificationRequestDefaultApprovalCanOnlyBeRecordedAtCreation(t
 	}
 }
 
-func TestValidateModificationApprovalPolicySession(t *testing.T) {
-	base := validSessionApprovalPolicy()
-	if err := ValidateModificationApprovalPolicy(base); err != nil {
-		t.Fatalf("valid session policy refused: %v", err)
+func TestValidateModificationApprovalPolicyRejectsSessionScope(t *testing.T) {
+	// A session policy is not a standalone object: it lives on the AgentSession
+	// (spec.modificationApproval). The webhook therefore refuses any policy that
+	// still names the retired session scope, whatever else it carries.
+	for _, scope := range []appv1.ModificationPolicyScope{
+		appv1.ModificationPolicyScope("session"),
+		appv1.ModificationPolicyScope("owner"),
+		appv1.ModificationPolicyScope("cluster"),
+		appv1.ModificationPolicyScope(""),
+	} {
+		policy := &appv1.ModificationApprovalPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "map-session-abc", Namespace: "kubecube-system"},
+			Spec: appv1.ModificationApprovalPolicySpec{
+				Scope:  scope,
+				Tenant: "t1",
+			},
+		}
+		if err := ValidateModificationApprovalPolicy(policy); err == nil {
+			t.Fatalf("the webhook accepted a policy with scope %q; only tenant, project and platform are guardrails", scope)
+		}
 	}
 
-	updated := base.DeepCopy()
+	// The retired session-only fields are not part of the guardrail shape: an
+	// update that tries to smuggle them in fails the JSON object's own shape
+	// check only at the API boundary; here the typed policy proves the guardrail
+	// scopes accept restrictions, never standing grants.
+	valid := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-platform-abc", Namespace: "kubecube-system"},
+		Spec: appv1.ModificationApprovalPolicySpec{
+			Scope:           appv1.ModificationPolicyScopePlatform,
+			DefaultAction:   appv1.ModificationPolicyDefaultActionReject,
+			DecisionTimeout: &metav1.Duration{Duration: 5 * time.Minute},
+			AllowedTools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+		},
+	}
+	if err := ValidateModificationApprovalPolicy(valid); err != nil {
+		t.Fatalf("valid platform guardrail refused: %v", err)
+	}
+
+	updated := valid.DeepCopy()
 	updated.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
 	updated.Spec.DecisionTimeout = &metav1.Duration{Duration: 10 * time.Minute}
-	updated.Spec.DefaultApprovedMembers = append(updated.Spec.DefaultApprovedMembers, appv1.ModificationDefaultApproval{
-		Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "api", UID: "api-uid",
-		Tools: []appv1.ToolName{appv1.ToolRequestDeleteWorkload},
-	})
-	if err := ValidateModificationApprovalPolicyUpdate(base, updated); err != nil {
-		t.Fatalf("updating a session policy's restrictions/members refused: %v", err)
+	if err := ValidateModificationApprovalPolicyUpdate(valid, updated); err != nil {
+		t.Fatalf("updating a guardrail's restrictions refused: %v", err)
 	}
 
-	ownerChanged := base.DeepCopy()
-	ownerChanged.Spec.Owner = "bob"
-	if err := ValidateModificationApprovalPolicyUpdate(base, ownerChanged); err == nil {
-		t.Fatal("changing a session policy's owner must be refused")
+	// A guardrail cannot move to another scope or scope identity in place.
+	movedScope := valid.DeepCopy()
+	movedScope.Spec.Scope = appv1.ModificationPolicyScopeTenant
+	movedScope.Spec.Tenant = "t1"
+	if err := ValidateModificationApprovalPolicyUpdate(valid, movedScope); err == nil {
+		t.Fatal("moving a guardrail to another scope must be refused")
 	}
-	uidChanged := base.DeepCopy()
-	uidChanged.Spec.SessionRef.UID = "other-session-uid"
-	if err := ValidateModificationApprovalPolicyUpdate(base, uidChanged); err == nil {
-		t.Fatal("changing a session policy's session UID must be refused")
-	}
-	nameChanged := base.DeepCopy()
-	nameChanged.Spec.SessionRef.Name = "sess-2"
-	if err := ValidateModificationApprovalPolicyUpdate(base, nameChanged); err == nil {
-		t.Fatal("changing a session policy's session name must be refused")
-	}
-	namespaceChanged := base.DeepCopy()
-	namespaceChanged.Spec.SessionRef.Namespace = "other"
-	if err := ValidateModificationApprovalPolicyUpdate(base, namespaceChanged); err == nil {
-		t.Fatal("changing a session policy's session namespace must be refused")
-	}
-	removedRef := base.DeepCopy()
-	removedRef.Spec.SessionRef = nil
-	if err := ValidateModificationApprovalPolicyUpdate(base, removedRef); err == nil {
-		t.Fatal("removing a session policy's session reference must be refused")
-	}
-	scopeChanged := base.DeepCopy()
-	scopeChanged.Spec.Scope = appv1.ModificationPolicyScopeTenant
-	scopeChanged.Spec.Tenant = "t1"
-	scopeChanged.Spec.SessionRef = nil
-	scopeChanged.Spec.Owner = ""
-	if err := ValidateModificationApprovalPolicyUpdate(base, scopeChanged); err == nil {
-		t.Fatal("moving a session policy to another scope must be refused")
+	movedKey := valid.DeepCopy()
+	movedKey.Spec.Scope = appv1.ModificationPolicyScopeTenant
+	movedKey.Spec.Tenant = "t1"
+	oldTenant := valid.DeepCopy()
+	oldTenant.Spec.Scope = appv1.ModificationPolicyScopeTenant
+	oldTenant.Spec.Tenant = "t2"
+	if err := ValidateModificationApprovalPolicyUpdate(oldTenant, movedKey); err == nil {
+		t.Fatal("moving a tenant guardrail to another tenant must be refused")
 	}
 
-	// Creation validation rejects a session policy with a rejecting default
-	// action alongside standing grants.
-	rejecting := base.DeepCopy()
+	// A session policy presented at a guardrail scope is still refused.
+	rejecting := valid.DeepCopy()
 	rejecting.Spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
-	if err := ValidateModificationApprovalPolicy(rejecting); err == nil {
-		t.Fatal("a rejecting session policy with default-approved members must be refused")
+	if err := ValidateModificationApprovalPolicy(rejecting); err != nil {
+		t.Fatalf("a rejecting guardrail without standing grants refused: %v", err)
 	}
-	noRef := base.DeepCopy()
-	noRef.Spec.SessionRef = nil
-	if err := ValidateModificationApprovalPolicy(noRef); err == nil {
-		t.Fatal("a session policy without a session reference must be refused")
+	if err := ValidateModificationApprovalPolicy(nil); err == nil {
+		t.Fatal("a nil guardrail must be refused")
 	}
 }
 
@@ -757,5 +764,33 @@ func TestValidateModificationApprovalPolicy(t *testing.T) {
 	relaxed.Spec.AllowedTools = []appv1.ToolName{appv1.ToolResourceApply}
 	if err := ValidateModificationApprovalPolicy(relaxed); err == nil {
 		t.Fatal("a policy naming a non-request tool must be refused")
+	}
+	if err := ValidateModificationApprovalPolicyUpdate(valid, relaxed); err == nil {
+		t.Fatal("an update naming a non-request tool must be refused")
+	}
+	if err := ValidateModificationApprovalPolicyUpdate(nil, valid); err == nil {
+		t.Fatal("an update with no previous object must be refused")
+	}
+	if err := ValidateModificationApprovalPolicyUpdate(valid, nil); err == nil {
+		t.Fatal("an update with no current object must be refused")
+	}
+
+	// Tenant and project guardrails validate their own identity keys.
+	tenant := &appv1.ModificationApprovalPolicy{Spec: appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeTenant, Tenant: "t1"}}
+	if err := ValidateModificationApprovalPolicy(tenant); err != nil {
+		t.Fatalf("valid tenant guardrail refused: %v", err)
+	}
+	tenantWithProject := tenant.DeepCopy()
+	tenantWithProject.Spec.Project = "p1"
+	if err := ValidateModificationApprovalPolicy(tenantWithProject); err == nil {
+		t.Fatal("a tenant guardrail naming a project must be refused")
+	}
+	project := &appv1.ModificationApprovalPolicy{Spec: appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject, Project: "p1"}}
+	if err := ValidateModificationApprovalPolicy(project); err != nil {
+		t.Fatalf("valid project guardrail refused: %v", err)
+	}
+	projectMissingKey := &appv1.ModificationApprovalPolicy{Spec: appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject}}
+	if err := ValidateModificationApprovalPolicy(projectMissingKey); err == nil {
+		t.Fatal("a project guardrail with no project must be refused")
 	}
 }

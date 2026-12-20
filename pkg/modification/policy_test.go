@@ -29,16 +29,11 @@ import (
 
 func duration(d time.Duration) *metav1.Duration { return &metav1.Duration{Duration: d} }
 
-func sessionRef(uid string) *appv1.ObjectRef {
-	return &appv1.ObjectRef{Namespace: "kubecube-system", Name: "sess-" + uid, UID: uid}
-}
-
-func policy(name string, scope appv1.ModificationPolicyScope, key string) appv1.ModificationApprovalPolicy {
+// guardrail builds an administrator guardrail for one scope key. It never
+// carries default-approved members: only a session's embedded policy can.
+func guardrail(name string, scope appv1.ModificationPolicyScope, key string) appv1.ModificationApprovalPolicy {
 	spec := appv1.ModificationApprovalPolicySpec{Scope: scope}
 	switch scope {
-	case appv1.ModificationPolicyScopeSession:
-		spec.Owner = "alice"
-		spec.SessionRef = sessionRef(key)
 	case appv1.ModificationPolicyScopeTenant:
 		spec.Tenant = key
 	case appv1.ModificationPolicyScopeProject:
@@ -50,12 +45,14 @@ func policy(name string, scope appv1.ModificationPolicyScope, key string) appv1.
 	}
 }
 
-func sessionSpec(uid string) appv1.ModificationApprovalPolicySpec {
-	return appv1.ModificationApprovalPolicySpec{
-		Scope:      appv1.ModificationPolicyScopeSession,
-		Owner:      "alice",
-		SessionRef: sessionRef(uid),
-	}
+func sessionRef(uid string) appv1.ObjectRef {
+	return appv1.ObjectRef{Namespace: "shop", Name: "sess-" + uid, UID: uid}
+}
+
+// embeddedSessionPolicy is the SessionPolicy the resolver receives for the
+// session named by its reference.
+func embeddedSessionPolicy(uid, owner string, approval *appv1.SessionModificationApproval) *SessionPolicy {
+	return &SessionPolicy{Ref: sessionRef(uid), Owner: owner, Approval: approval}
 }
 
 func sessionMember(uid string, tools ...appv1.ToolName) appv1.ModificationDefaultApproval {
@@ -70,33 +67,20 @@ func TestValidatePolicyRejectsMalformedScopes(t *testing.T) {
 		spec   appv1.ModificationApprovalPolicySpec
 		accept bool
 	}{
-		{"session", sessionSpec("session-uid-1"), true},
 		{"tenant", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeTenant, Tenant: "t1"}, true},
 		{"project", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject, Project: "p1"}, true},
 		{"platform", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform}, true},
-		{"session missing sessionRef", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeSession, Owner: "alice"}, false},
-		{"session missing owner", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeSession, SessionRef: sessionRef("session-uid-1")}, false},
-		{"session missing sessionRef UID", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeSession, Owner: "alice", SessionRef: &appv1.ObjectRef{Namespace: "kubecube-system", Name: "sess-1"}}, false},
-		{"session with tenant", func() appv1.ModificationApprovalPolicySpec {
-			spec := sessionSpec("session-uid-1")
-			spec.Tenant = "t1"
-			return spec
-		}(), false},
-		{"session with project", func() appv1.ModificationApprovalPolicySpec {
-			spec := sessionSpec("session-uid-1")
-			spec.Project = "p1"
-			return spec
-		}(), false},
-		{"owner scope is gone", appv1.ModificationApprovalPolicySpec{Scope: "owner", Owner: "alice"}, false},
-		{"tenant with sessionRef", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeTenant, Tenant: "t1", SessionRef: sessionRef("session-uid-1")}, false},
-		{"project with sessionRef", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject, Project: "p1", SessionRef: sessionRef("session-uid-1")}, false},
-		{"platform with sessionRef", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, SessionRef: sessionRef("session-uid-1")}, false},
-		{"tenant with owner", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeTenant, Tenant: "t1", Owner: "alice"}, false},
-		{"project with owner", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject, Project: "p1", Owner: "alice"}, false},
+		{"tenant with project", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeTenant, Tenant: "t1", Project: "p1"}, false},
+		{"project with tenant", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject, Project: "p1", Tenant: "t1"}, false},
+		{"platform with tenant", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, Tenant: "t1"}, false},
+		{"platform with project", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, Project: "p1"}, false},
 		{"tenant missing key", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeTenant}, false},
 		{"project missing key", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject}, false},
-		{"platform with key", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, Owner: "alice"}, false},
+		{"session scope is not a guardrail", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScope("session"), Tenant: "t1"}, false},
+		{"session scope with no identity", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScope("session")}, false},
+		{"owner scope is gone", appv1.ModificationApprovalPolicySpec{Scope: "owner", Tenant: "t1"}, false},
 		{"unknown scope", appv1.ModificationApprovalPolicySpec{Scope: "cluster", Tenant: "t1"}, false},
+		{"empty scope", appv1.ModificationApprovalPolicySpec{Tenant: "t1"}, false},
 		{"bad action", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, DefaultAction: "Approve"}, false},
 		{"timeout too short", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, DecisionTimeout: duration(30 * time.Second)}, false},
 		{"timeout too long", appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopePlatform, DecisionTimeout: duration(25 * time.Hour)}, false},
@@ -117,13 +101,14 @@ func TestValidatePolicyRejectsMalformedScopes(t *testing.T) {
 			}
 		})
 	}
+	if err := ValidatePolicy(nil); err == nil {
+		t.Fatal("ValidatePolicy accepted a nil policy")
+	}
 }
 
-func TestValidatePolicyDefaultApprovedMembers(t *testing.T) {
-	withMembers := func(members ...appv1.ModificationDefaultApproval) appv1.ModificationApprovalPolicySpec {
-		spec := sessionSpec("session-uid-1")
-		spec.DefaultApprovedMembers = members
-		return spec
+func TestValidateSessionApprovalRejectsMalformedPolicies(t *testing.T) {
+	withMembers := func(members ...appv1.ModificationDefaultApproval) *appv1.SessionModificationApproval {
+		return &appv1.SessionModificationApproval{DefaultApprovedMembers: members}
 	}
 	manyMembers := func(count int) []appv1.ModificationDefaultApproval {
 		members := make([]appv1.ModificationDefaultApproval, 0, count)
@@ -139,10 +124,23 @@ func TestValidatePolicyDefaultApprovedMembers(t *testing.T) {
 
 	cases := []struct {
 		name   string
-		spec   appv1.ModificationApprovalPolicySpec
+		policy *appv1.SessionModificationApproval
 		accept bool
 	}{
-		{"session member", withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload)), true},
+		{"nil", nil, true},
+		{"empty", &appv1.SessionModificationApproval{}, true},
+		{"manual with time", &appv1.SessionModificationApproval{DefaultAction: appv1.ModificationPolicyDefaultActionManual, DecisionTimeout: duration(5 * time.Minute)}, true},
+		{"reject without members", &appv1.SessionModificationApproval{DefaultAction: appv1.ModificationPolicyDefaultActionReject}, true},
+		{"reject with members", &appv1.SessionModificationApproval{
+			DefaultAction:          appv1.ModificationPolicyDefaultActionReject,
+			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("target-uid", appv1.ToolRequestScaleWorkload)},
+		}, false},
+		{"unknown action", &appv1.SessionModificationApproval{DefaultAction: "Approve"}, false},
+		{"timeout too short", &appv1.SessionModificationApproval{DecisionTimeout: duration(30 * time.Second)}, false},
+		{"timeout too long", &appv1.SessionModificationApproval{DecisionTimeout: duration(25 * time.Hour)}, false},
+		{"non-request allowed tool", &appv1.SessionModificationApproval{AllowedTools: []appv1.ToolName{appv1.ToolResourceApply}}, false},
+		{"duplicate allowed tool", &appv1.SessionModificationApproval{AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestScaleWorkload}}, false},
+		{"deployment member", withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload)), true},
 		{"statefulset scale", withMembers(appv1.ModificationDefaultApproval{
 			Cluster: "member-a", Namespace: "shop", Kind: "StatefulSet", Name: "db", UID: "db-uid",
 			Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
@@ -182,15 +180,15 @@ func TestValidatePolicyDefaultApprovedMembers(t *testing.T) {
 			Cluster: "member-a", Namespace: "shop", Kind: "DaemonSet", Name: "agent", UID: "agent-uid",
 			Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
 		}), false},
-		{"member tool outside allowedTools", func() appv1.ModificationApprovalPolicySpec {
-			spec := withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload))
-			spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestRestartWorkload}
-			return spec
+		{"member tool outside allowedTools", func() *appv1.SessionModificationApproval {
+			policy := withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload))
+			policy.AllowedTools = []appv1.ToolName{appv1.ToolRequestRestartWorkload}
+			return policy
 		}(), false},
-		{"member tool subset of allowedTools", func() appv1.ModificationApprovalPolicySpec {
-			spec := withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload))
-			spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
-			return spec
+		{"member tool subset of allowedTools", func() *appv1.SessionModificationApproval {
+			policy := withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload))
+			policy.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
+			return policy
 		}(), true},
 		{"duplicate member", withMembers(
 			sessionMember("target-uid", appv1.ToolRequestScaleWorkload),
@@ -198,84 +196,234 @@ func TestValidatePolicyDefaultApprovedMembers(t *testing.T) {
 		), false},
 		{"32 members", withMembers(manyMembers(MaxDefaultApprovedMembers)...), true},
 		{"33 members", withMembers(manyMembers(MaxDefaultApprovedMembers + 1)...), false},
-		{"reject action with members", func() appv1.ModificationApprovalPolicySpec {
-			spec := withMembers(sessionMember("target-uid", appv1.ToolRequestScaleWorkload))
-			spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
-			return spec
-		}(), false},
-		{"reject action without members", func() appv1.ModificationApprovalPolicySpec {
-			spec := sessionSpec("session-uid-1")
-			spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
-			return spec
-		}(), true},
-		{"tenant cannot default-approve", func() appv1.ModificationApprovalPolicySpec {
-			spec := appv1.ModificationApprovalPolicySpec{
-				Scope:                  appv1.ModificationPolicyScopeTenant,
-				Tenant:                 "t1",
-				DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("target-uid", appv1.ToolRequestScaleWorkload)},
-			}
-			return spec
-		}(), false},
-		{"project cannot default-approve", func() appv1.ModificationApprovalPolicySpec {
-			spec := appv1.ModificationApprovalPolicySpec{
-				Scope:                  appv1.ModificationPolicyScopeProject,
-				Project:                "p1",
-				DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("target-uid", appv1.ToolRequestScaleWorkload)},
-			}
-			return spec
-		}(), false},
-		{"platform cannot default-approve", func() appv1.ModificationApprovalPolicySpec {
-			spec := appv1.ModificationApprovalPolicySpec{
-				Scope:                  appv1.ModificationPolicyScopePlatform,
-				DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("target-uid", appv1.ToolRequestScaleWorkload)},
-			}
-			return spec
-		}(), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &appv1.ModificationApprovalPolicy{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "kubecube-system"}, Spec: tc.spec}
-			err := ValidatePolicy(p)
+			err := ValidateSessionApproval(tc.policy)
 			if tc.accept && err != nil {
-				t.Fatalf("ValidatePolicy: %v", err)
+				t.Fatalf("ValidateSessionApproval: %v", err)
 			}
 			if !tc.accept && err == nil {
-				t.Fatal("ValidatePolicy accepted malformed default-approved members")
+				t.Fatal("ValidateSessionApproval accepted malformed policy")
 			}
 		})
 	}
 }
 
-func TestPoliciesCombineRestrictively(t *testing.T) {
-	session := policy("a-session", appv1.ModificationPolicyScopeSession, "session-uid-1")
-	session.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestRestartWorkload}
-	session.Spec.DecisionTimeout = duration(10 * time.Minute)
+func TestValidateSessionApprovalRequestToleratesOnlyBlankUID(t *testing.T) {
+	withoutUID := func() *appv1.SessionModificationApproval {
+		return &appv1.SessionModificationApproval{
+			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{{
+				Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web",
+				Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			}},
+		}
+	}
+	if err := ValidateSessionApproval(withoutUID()); err == nil {
+		t.Fatal("the stored session policy accepted a default-approved member without a UID")
+	}
+	if err := ValidateSessionApprovalRequest(withoutUID()); err != nil {
+		t.Fatalf("ValidateSessionApprovalRequest refused a member whose UID the API fills from the live object: %v", err)
+	}
 
-	tenant := policy("b-tenant", appv1.ModificationPolicyScopeTenant, "t1")
+	// A blank UID tolerates nothing else: the member still has to name its
+	// cluster, namespace, kind, name and tools, and the static rules still hold.
+	cases := []struct {
+		name   string
+		mutate func(*appv1.SessionModificationApproval)
+		accept bool
+	}{
+		{"missing cluster", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Cluster = "" }, false},
+		{"missing namespace", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Namespace = "" }, false},
+		{"missing kind", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Kind = "" }, false},
+		{"missing name", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Name = "" }, false},
+		{"empty tools", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Tools = nil }, false},
+		{"non-request tool", func(p *appv1.SessionModificationApproval) {
+			p.DefaultApprovedMembers[0].Tools = []appv1.ToolName{appv1.ToolResourceApply}
+		}, false},
+		{"daemonset scale", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Kind = "DaemonSet" }, false},
+		{"reject with members", func(p *appv1.SessionModificationApproval) {
+			p.DefaultAction = appv1.ModificationPolicyDefaultActionReject
+		}, false},
+		{"duplicate members with blank UID", func(p *appv1.SessionModificationApproval) {
+			p.DefaultApprovedMembers = append(p.DefaultApprovedMembers, p.DefaultApprovedMembers[0])
+		}, false},
+		{"bad timeout", func(p *appv1.SessionModificationApproval) { p.DecisionTimeout = duration(48 * time.Hour) }, false},
+		{"member outside allowedTools", func(p *appv1.SessionModificationApproval) {
+			p.AllowedTools = []appv1.ToolName{appv1.ToolRequestDeleteWorkload}
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := withoutUID()
+			tc.mutate(policy)
+			err := ValidateSessionApprovalRequest(policy)
+			if tc.accept && err != nil {
+				t.Fatalf("ValidateSessionApprovalRequest: %v", err)
+			}
+			if !tc.accept && err == nil {
+				t.Fatal("ValidateSessionApprovalRequest accepted a malformed policy")
+			}
+			if !tc.accept && ValidateSessionApproval(policy) == nil {
+				t.Fatal("the full validation accepted a policy the request validation refused")
+			}
+		})
+	}
+}
+
+func TestSessionApprovalIsEmpty(t *testing.T) {
+	cases := []struct {
+		name   string
+		policy *appv1.SessionModificationApproval
+		empty  bool
+	}{
+		{"nil", nil, true},
+		{"zero value", &appv1.SessionModificationApproval{}, true},
+		{"manual", &appv1.SessionModificationApproval{DefaultAction: appv1.ModificationPolicyDefaultActionManual}, true},
+		{"empty allowed tools", &appv1.SessionModificationApproval{AllowedTools: []appv1.ToolName{}}, true},
+		{"empty members", &appv1.SessionModificationApproval{DefaultApprovedMembers: []appv1.ModificationDefaultApproval{}}, true},
+		{"timeout", &appv1.SessionModificationApproval{DecisionTimeout: duration(5 * time.Minute)}, false},
+		{"allowed tool", &appv1.SessionModificationApproval{AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload}}, false},
+		{"member", &appv1.SessionModificationApproval{DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("uid-1", appv1.ToolRequestScaleWorkload)}}, false},
+		{"reject", &appv1.SessionModificationApproval{DefaultAction: appv1.ModificationPolicyDefaultActionReject}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SessionApprovalIsEmpty(tc.policy); got != tc.empty {
+				t.Fatalf("SessionApprovalIsEmpty = %v, want %v", got, tc.empty)
+			}
+		})
+	}
+}
+
+func TestSessionPolicyOfReadsTheSessionIdentity(t *testing.T) {
+	if got := SessionPolicyOf(nil); got != nil {
+		t.Fatalf("SessionPolicyOf(nil) = %+v, want nil", got)
+	}
+	empty := &appv1.AgentSession{ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "sess-1", UID: "session-uid-1"}}
+	if got := SessionPolicyOf(empty); got != nil {
+		t.Fatalf("SessionPolicyOf(session without embedded policy) = %+v, want nil", got)
+	}
+
+	approval := &appv1.SessionModificationApproval{
+		DefaultAction:          appv1.ModificationPolicyDefaultActionManual,
+		AllowedTools:           []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("uid-web", appv1.ToolRequestScaleWorkload)},
+	}
+	session := &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "sess-1", UID: "session-uid-1"},
+		Spec: appv1.AgentSessionSpec{
+			Owner:                appv1.SessionOwner{User: "alice"},
+			ModificationApproval: approval,
+		},
+	}
+	policy := SessionPolicyOf(session)
+	if policy == nil {
+		t.Fatal("SessionPolicyOf returned nil for a session carrying an embedded policy")
+	}
+	if policy.Ref != (appv1.ObjectRef{Namespace: "shop", Name: "sess-1", UID: "session-uid-1"}) {
+		t.Fatalf("policy reference = %+v, want the session's own identity", policy.Ref)
+	}
+	if policy.Owner != "alice" {
+		t.Fatalf("policy owner = %q, want the session owner", policy.Owner)
+	}
+	if policy.Approval != approval {
+		t.Fatalf("policy approval = %p, want the embedded policy pointer %p", policy.Approval, approval)
+	}
+}
+
+func TestGuardrailMatches(t *testing.T) {
+	tenant := guardrail("tenant", appv1.ModificationPolicyScopeTenant, "t1")
+	project := guardrail("project", appv1.ModificationPolicyScopeProject, "p1")
+	platform := guardrail("platform", appv1.ModificationPolicyScopePlatform, "")
+
+	cases := []struct {
+		name   string
+		policy *appv1.ModificationApprovalPolicy
+		match  PolicyMatch
+		want   bool
+	}{
+		{"tenant matches its tenant", &tenant, PolicyMatch{Owner: "bob", SessionUID: "s", Tenant: "t1", Project: "p9"}, true},
+		{"tenant ignores another tenant", &tenant, PolicyMatch{Owner: "alice", Tenant: "t2", Project: "p1"}, false},
+		{"tenant needs a tenant context", &tenant, PolicyMatch{Owner: "alice", Project: "p1"}, false},
+		{"project matches its project", &project, PolicyMatch{Owner: "bob", SessionUID: "s", Tenant: "t9", Project: "p1"}, true},
+		{"project ignores another project", &project, PolicyMatch{Owner: "alice", Tenant: "t1", Project: "p2"}, false},
+		{"project needs a project context", &project, PolicyMatch{Owner: "alice", Tenant: "t1"}, false},
+		{"platform matches any context", &platform, PolicyMatch{Owner: "bob", SessionUID: "s", Tenant: "t1", Project: "p1"}, true},
+		{"platform matches an empty context", &platform, PolicyMatch{}, true},
+		{"nil policy", nil, PolicyMatch{Tenant: "t1", Project: "p1"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Matches(tc.policy, tc.match); got != tc.want {
+				t.Fatalf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// A stale session-scoped policy object is not a guardrail and never matches,
+	// even for the session and owner it names.
+	stale := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-session-old", Namespace: "kubecube-system"},
+		Spec:       appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScope("session"), Tenant: "t1"},
+	}
+	if Matches(stale, PolicyMatch{Owner: "alice", SessionUID: "s", Tenant: "t1"}) {
+		t.Fatal("a session-scoped policy object matched as a guardrail")
+	}
+}
+
+func TestResolvePoliciesCombinesSessionAndGuardrails(t *testing.T) {
+	session := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		AllowedTools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload},
+		DecisionTimeout: duration(10 * time.Minute),
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{
+			sessionMember("uid-web", appv1.ToolRequestScaleWorkload),
+			{Cluster: "member-a", Namespace: "shop", Kind: "DaemonSet", Name: "agent", UID: "uid-agent",
+				Tools: []appv1.ToolName{appv1.ToolRequestDeleteWorkload}},
+		},
+	})
+
+	tenant := guardrail("b-tenant", appv1.ModificationPolicyScopeTenant, "t1")
 	tenant.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
 	tenant.Spec.DecisionTimeout = duration(5 * time.Minute)
 	tenant.Spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
 
-	project := policy("c-project", appv1.ModificationPolicyScopeProject, "p1")
+	project := guardrail("c-project", appv1.ModificationPolicyScopeProject, "p1")
 	project.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload}
 	project.Spec.DecisionTimeout = duration(20 * time.Minute)
 
-	platform := policy("d-platform", appv1.ModificationPolicyScopePlatform, "")
+	platform := guardrail("d-platform", appv1.ModificationPolicyScopePlatform, "")
 	platform.Spec.DecisionTimeout = duration(8 * time.Minute)
 
-	unrelated := policy("e-unrelated", appv1.ModificationPolicyScopeTenant, "other")
+	unrelated := guardrail("e-unrelated", appv1.ModificationPolicyScopeTenant, "other")
 
-	policies := []appv1.ModificationApprovalPolicy{unrelated, platform, project, tenant, session}
-	resolution := ResolvePolicies(policies, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1", Tenant: "t1", Project: "p1"})
+	guardrails := []appv1.ModificationApprovalPolicy{unrelated, platform, project, tenant}
+	resolution := ResolvePolicies(guardrails, session, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1", Tenant: "t1", Project: "p1"})
 
 	if !resolution.Reject || resolution.RejectedBy == nil || resolution.RejectedBy.Name != tenant.Name {
-		t.Fatalf("Reject = %v by %+v, want tenant policy", resolution.Reject, resolution.RejectedBy)
+		t.Fatalf("Reject = %v by %+v, want the tenant guardrail", resolution.Reject, resolution.RejectedBy)
 	}
 	if len(resolution.Policies) != 4 {
-		t.Fatalf("matched policies = %+v, want 4", resolution.Policies)
+		t.Fatalf("matched policies = %+v, want the session policy and three guardrails", resolution.Policies)
+	}
+	if resolution.Policies[0] != session.Ref {
+		t.Fatalf("first recorded policy = %+v, want the session identity %+v", resolution.Policies[0], session.Ref)
+	}
+	for i, want := range []string{tenant.Name, project.Name, platform.Name} {
+		if resolution.Policies[i+1].Name != want {
+			t.Fatalf("guardrail %d = %+v, want %s sorted by name", i, resolution.Policies[i+1], want)
+		}
 	}
 	if resolution.ShortestPolicy != 5*time.Minute {
 		t.Fatalf("shortest timeout = %s, want 5m", resolution.ShortestPolicy)
+	}
+	if len(resolution.DefaultApprovals) != 2 {
+		t.Fatalf("default approvals = %+v, want the session policy's two grants", resolution.DefaultApprovals)
+	}
+	for _, grant := range resolution.DefaultApprovals {
+		if grant.Policy != session.Ref {
+			t.Fatalf("grant policy = %+v, want the session identity %+v", grant.Policy, session.Ref)
+		}
 	}
 	if !AllowedTool(appv1.ToolRequestScaleWorkload, resolution) {
 		t.Error("scale should be allowed by the intersection")
@@ -296,10 +444,23 @@ func TestPoliciesCombineRestrictively(t *testing.T) {
 	if got := EffectiveDeadline(now, nil, PolicyResolution{}); !got.Equal(now.Add(DefaultDecisionTimeout)) {
 		t.Errorf("default deadline = %s, want %s", got.Sub(now), DefaultDecisionTimeout)
 	}
+
+	// Without the session policy the same guardrails still apply, and the
+	// session identity is not recorded.
+	guarded := ResolvePolicies(guardrails, nil, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1", Tenant: "t1", Project: "p1"})
+	if len(guarded.Policies) != 3 || guarded.Policies[0].Name != tenant.Name {
+		t.Fatalf("guardrail-only policies = %+v, want the three guardrails", guarded.Policies)
+	}
+	if len(guarded.DefaultApprovals) != 0 {
+		t.Fatalf("guardrail-only default approvals = %+v, want none", guarded.DefaultApprovals)
+	}
 }
 
-func TestSessionPolicyDoesNotCoverAnotherSessionOrOwner(t *testing.T) {
-	p := policy("session", appv1.ModificationPolicyScopeSession, "session-uid-1")
+func TestResolvePoliciesSessionPolicyOnlyCoversItsSessionAndOwner(t *testing.T) {
+	approval := &appv1.SessionModificationApproval{
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("uid-web", appv1.ToolRequestScaleWorkload)},
+	}
+	session := embeddedSessionPolicy("session-uid-1", "alice", approval)
 	cases := []struct {
 		name  string
 		match PolicyMatch
@@ -314,190 +475,185 @@ func TestSessionPolicyDoesNotCoverAnotherSessionOrOwner(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Matches(&p, tc.match); got != tc.want {
-				t.Fatalf("Matches = %v, want %v", got, tc.want)
-			}
-			resolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{p}, tc.match)
+			resolution := ResolvePolicies(nil, session, tc.match)
 			if got := len(resolution.Policies) == 1; got != tc.want {
-				t.Fatalf("ResolvePolicies matched = %v, want %v", got, tc.want)
+				t.Fatalf("ResolvePolicies recorded the session policy = %v (policies %+v), want %v", got, resolution.Policies, tc.want)
+			}
+			if got := len(resolution.DefaultApprovals) == 1; got != tc.want {
+				t.Fatalf("ResolvePolicies collected the session grants = %v, want %v", got, tc.want)
 			}
 		})
 	}
-	if Matches(nil, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"}) {
-		t.Fatal("a nil policy must not match")
+
+	// A nil session or nil approval contributes nothing.
+	if resolution := ResolvePolicies(nil, nil, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"}); len(resolution.Policies) != 0 || len(resolution.DefaultApprovals) != 0 {
+		t.Fatalf("nil session contributed %+v", resolution)
+	}
+	if resolution := ResolvePolicies(nil, embeddedSessionPolicy("session-uid-1", "alice", nil), PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"}); len(resolution.Policies) != 0 {
+		t.Fatalf("session without an embedded policy contributed %+v", resolution)
 	}
 
-	// Non-session scopes keep matching on their own identity, never on the
-	// session or owner context.
-	tenant := policy("tenant", appv1.ModificationPolicyScopeTenant, "t1")
-	if !Matches(&tenant, PolicyMatch{Owner: "bob", SessionUID: "session-uid-9", Tenant: "t1"}) {
-		t.Fatal("a tenant policy must match its tenant regardless of session or owner")
+	// A guardrail still matches independently of the session policy.
+	tenant := guardrail("tenant", appv1.ModificationPolicyScopeTenant, "t1")
+	tenant.Spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
+	resolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{tenant}, session, PolicyMatch{Owner: "bob", SessionUID: "session-uid-2", Tenant: "t1"})
+	if !resolution.Reject || resolution.RejectedBy == nil || resolution.RejectedBy.Name != tenant.Name {
+		t.Fatalf("guardrail for another session = %+v, want the tenant rejection", resolution)
 	}
-	project := policy("project", appv1.ModificationPolicyScopeProject, "p1")
-	if !Matches(&project, PolicyMatch{Owner: "bob", SessionUID: "session-uid-9", Project: "p1"}) {
-		t.Fatal("a project policy must match its project regardless of session or owner")
-	}
-	platform := policy("platform", appv1.ModificationPolicyScopePlatform, "")
-	if !Matches(&platform, PolicyMatch{Owner: "bob", SessionUID: "session-uid-9", Tenant: "t1"}) {
-		t.Fatal("a platform policy must match any context")
+	if len(resolution.Policies) != 1 || resolution.Policies[0].Name != tenant.Name {
+		t.Fatalf("guardrail for another session recorded %+v, want only the tenant guardrail", resolution.Policies)
 	}
 }
 
-func TestResolvePoliciesCollectsSessionDefaultApprovals(t *testing.T) {
-	session := policy("map-z-session", appv1.ModificationPolicyScopeSession, "session-uid-1")
-	session.Spec.DefaultApprovedMembers = []appv1.ModificationDefaultApproval{
-		sessionMember("uid-web", appv1.ToolRequestScaleWorkload),
-		{Cluster: "member-a", Namespace: "shop", Kind: "DaemonSet", Name: "agent", UID: "uid-agent",
-			Tools: []appv1.ToolName{appv1.ToolRequestDeleteWorkload}},
+func TestResolvePoliciesIgnoresAnInvalidSessionPolicy(t *testing.T) {
+	// A requested policy with a member missing its UID (or any other static
+	// violation) is ignored entirely rather than partially applied; guardrails
+	// still apply.
+	invalid := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{{
+			Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web",
+			Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+		}},
+	})
+	platform := guardrail("platform", appv1.ModificationPolicyScopePlatform, "")
+	platform.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload}
+
+	resolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{platform}, invalid, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if len(resolution.Policies) != 1 || resolution.Policies[0].Name != platform.Name {
+		t.Fatalf("policies = %+v, want only the valid platform guardrail", resolution.Policies)
+	}
+	if len(resolution.DefaultApprovals) != 0 {
+		t.Fatalf("invalid session policy contributed grants: %+v", resolution.DefaultApprovals)
+	}
+	if !AllowedTool(appv1.ToolRequestScaleWorkload, resolution) || AllowedTool(appv1.ToolRequestDeleteWorkload, resolution) {
+		t.Fatalf("guardrail allowed tools = %v, want only scale", resolution.AllowedTools)
 	}
 
-	platform := policy("map-a-platform", appv1.ModificationPolicyScopePlatform, "")
+	// A self-rejecting session policy with default-approved members is invalid,
+	// so it neither grants nor rejects.
+	contradictory := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		DefaultAction:          appv1.ModificationPolicyDefaultActionReject,
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("uid-web", appv1.ToolRequestScaleWorkload)},
+	})
+	resolution = ResolvePolicies(nil, contradictory, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if resolution.Reject || len(resolution.Policies) != 0 || len(resolution.DefaultApprovals) != 0 {
+		t.Fatalf("contradictory session policy contributed %+v", resolution)
+	}
+}
+
+func TestResolvePoliciesSessionPolicyWithoutGrantsRestricts(t *testing.T) {
+	// A session policy may restrict the covered tools and deadline without
+	// listing any default-approved member; it then grants nothing but still
+	// narrows the resolution and is recorded as the first policy.
+	session := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		AllowedTools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+		DecisionTimeout: duration(10 * time.Minute),
+	})
+	platform := guardrail("platform", appv1.ModificationPolicyScopePlatform, "")
 	platform.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
-	platform.Spec.DecisionTimeout = duration(5 * time.Minute)
 
-	// A matched session policy that fails validation (its member has no UID) is
-	// ignored entirely rather than partially applied.
-	invalid := policy("map-0-invalid", appv1.ModificationPolicyScopeSession, "session-uid-1")
-	invalid.Spec.DefaultApprovedMembers = []appv1.ModificationDefaultApproval{
-		{Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", Tools: []appv1.ToolName{appv1.ToolRequestDeleteWorkload}},
+	resolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{platform}, session,
+		PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if len(resolution.Policies) != 2 || resolution.Policies[0] != session.Ref || resolution.Policies[1].Name != platform.Name {
+		t.Fatalf("policies = %+v, want the session identity first and then the guardrail", resolution.Policies)
 	}
-	unrelated := policy("map-y-unrelated", appv1.ModificationPolicyScopeSession, "session-uid-2")
-	unrelated.Spec.DefaultApprovedMembers = []appv1.ModificationDefaultApproval{sessionMember("uid-other", appv1.ToolRequestScaleWorkload)}
-
-	resolution := ResolvePolicies(
-		[]appv1.ModificationApprovalPolicy{session, invalid, platform, unrelated},
-		PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"},
-	)
-
+	if len(resolution.DefaultApprovals) != 0 {
+		t.Fatalf("a session policy without default-approved members granted %+v", resolution.DefaultApprovals)
+	}
+	if !AllowedTool(appv1.ToolRequestScaleWorkload, resolution) || AllowedTool(appv1.ToolRequestDeleteWorkload, resolution) {
+		t.Fatalf("allowed tools = %v, want only scale", resolution.AllowedTools)
+	}
+	if resolution.ShortestPolicy != 10*time.Minute {
+		t.Fatalf("shortest timeout = %s, want the session's 10m", resolution.ShortestPolicy)
+	}
 	if resolution.Reject {
-		t.Fatalf("unexpected reject by %+v", resolution.RejectedBy)
+		t.Fatal("a restricting session policy must not reject the request")
 	}
-	if len(resolution.Policies) != 2 || resolution.Policies[0].Name != platform.Name || resolution.Policies[1].Name != session.Name {
-		t.Fatalf("matched policies = %+v, want platform then session sorted by name", resolution.Policies)
-	}
-	if resolution.Policies[1].UID != string(session.UID) || resolution.Policies[1].Namespace != session.Namespace {
-		t.Fatalf("session policy ref = %+v, want its namespace and UID", resolution.Policies[1])
-	}
-	if resolution.ShortestPolicy != 5*time.Minute {
-		t.Fatalf("shortest timeout = %s, want 5m", resolution.ShortestPolicy)
-	}
-	if !AllowedTool(appv1.ToolRequestScaleWorkload, resolution) || !AllowedTool(appv1.ToolRequestDeleteWorkload, resolution) {
-		t.Fatalf("allowed tools = %v, want scale and delete", resolution.AllowedTools)
-	}
-	if AllowedTool(appv1.ToolRequestRestartWorkload, resolution) {
-		t.Fatal("restart must be denied by the platform policy's allowedTools")
+}
+
+func TestResolvePoliciesGuardrailsCannotGrant(t *testing.T) {
+	session := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{
+			sessionMember("uid-web", appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload),
+		},
+	})
+	allowAll := guardrail("platform-allow", appv1.ModificationPolicyScopePlatform, "")
+	allowAll.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
+
+	// The guardrail names the same tools but carries no standing grants; only the
+	// session's embedded policy grants them.
+	resolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{allowAll}, session, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if len(resolution.DefaultApprovals) != 1 || resolution.DefaultApprovals[0].Policy != session.Ref {
+		t.Fatalf("default approvals = %+v, want only the session policy's grant", resolution.DefaultApprovals)
 	}
 
-	// Only the valid session policy contributes standing grants, and each grant
-	// names the policy it came from.
-	if len(resolution.DefaultApprovals) != 2 {
-		t.Fatalf("default approvals = %+v, want two members", resolution.DefaultApprovals)
+	// A narrower guardrail restricts the allowed tool and the grant stays
+	// discoverable for the caller to gate on AllowedTool/Reject.
+	narrow := guardrail("platform-narrow", appv1.ModificationPolicyScopePlatform, "")
+	narrow.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload}
+	narrowed := ResolvePolicies([]appv1.ModificationApprovalPolicy{narrow}, session, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if !AllowedTool(appv1.ToolRequestScaleWorkload, narrowed) || AllowedTool(appv1.ToolRequestDeleteWorkload, narrowed) {
+		t.Fatalf("narrowed allowed tools = %v, want only scale", narrowed.AllowedTools)
 	}
-	for _, grant := range resolution.DefaultApprovals {
-		if grant.Policy.Name != session.Name || grant.Policy.UID != string(session.UID) {
-			t.Fatalf("grant policy = %+v, want the session policy", grant.Policy)
-		}
-	}
-
 	web := appv1.ModificationTarget{Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "uid-web"}
-	grant, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, web, resolution)
-	if !ok || grant.Policy.Name != session.Name || grant.Member.Name != "web" || grant.Member.UID != "uid-web" {
-		t.Fatalf("scale/web grant = %+v (%v)", grant, ok)
+	if grant, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, web, narrowed); !ok || grant.Policy != session.Ref {
+		t.Fatalf("narrowed grant = %+v (%v), want the session grant", grant, ok)
 	}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestDeleteWorkload, web, resolution); ok {
-		t.Fatal("the web grant does not cover delete")
-	}
-	agent := appv1.ModificationTarget{Cluster: "member-a", Namespace: "shop", Kind: "DaemonSet", Name: "agent", UID: "uid-agent"}
-	if grant, ok := DefaultApprovalFor(appv1.ToolRequestDeleteWorkload, agent, resolution); !ok || grant.Member.Name != "agent" {
-		t.Fatalf("delete/agent grant = %+v (%v)", grant, ok)
-	}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestDeleteWorkload, appv1.ModificationTarget{
-		Cluster: "member-b", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "uid-web",
-	}, resolution); ok {
-		t.Fatal("a grant must not cover another cluster")
-	}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, appv1.ModificationTarget{
-		Cluster: "member-a", Namespace: "other", Kind: "Deployment", Name: "web", UID: "uid-web",
-	}, resolution); ok {
-		t.Fatal("a grant must not cover another namespace")
-	}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, appv1.ModificationTarget{
-		Cluster: "member-a", Namespace: "shop", Kind: "StatefulSet", Name: "web", UID: "uid-web",
-	}, resolution); ok {
-		t.Fatal("a grant must not cover another kind")
-	}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, appv1.ModificationTarget{
-		Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "api", UID: "uid-web",
-	}, resolution); ok {
-		t.Fatal("a grant must not cover another name")
-	}
-
-	// The resolver reports the grant even when AllowedTools would refuse the
-	// tool; the caller must check AllowedTool/Reject before treating it as
-	// effective.
-	narrow := policy("map-platform-narrow", appv1.ModificationPolicyScopePlatform, "")
-	narrow.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestRestartWorkload}
-	narrowed := ResolvePolicies([]appv1.ModificationApprovalPolicy{session, narrow}, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
-	if AllowedTool(appv1.ToolRequestScaleWorkload, narrowed) {
-		t.Fatal("scale should be denied by the narrower platform policy")
-	}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, web, narrowed); !ok {
-		t.Fatal("the resolver still reports the standing grant; the caller gates it on AllowedTool")
+	if _, ok := DefaultApprovalFor(appv1.ToolRequestDeleteWorkload, web, narrowed); !ok {
+		t.Fatal("the resolver still reports the standing delete grant")
 	}
 }
 
 func TestResolvePoliciesRejectWinsOverSessionDefaultApprovals(t *testing.T) {
-	session := policy("map-a-session", appv1.ModificationPolicyScopeSession, "session-uid-1")
-	session.Spec.DefaultApprovedMembers = []appv1.ModificationDefaultApproval{
-		sessionMember("uid-web", appv1.ToolRequestScaleWorkload),
-	}
-	tenant := policy("map-b-tenant", appv1.ModificationPolicyScopeTenant, "t1")
+	session := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("uid-web", appv1.ToolRequestScaleWorkload)},
+	})
+	tenant := guardrail("map-b-tenant", appv1.ModificationPolicyScopeTenant, "t1")
 	tenant.Spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
 
-	resolution := ResolvePolicies(
-		[]appv1.ModificationApprovalPolicy{session, tenant},
-		PolicyMatch{Owner: "alice", SessionUID: "session-uid-1", Tenant: "t1"},
-	)
+	resolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{tenant}, session, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1", Tenant: "t1"})
 	if !resolution.Reject || resolution.RejectedBy == nil || resolution.RejectedBy.Name != tenant.Name {
 		t.Fatalf("reject = %v by %+v, want the tenant guardrail", resolution.Reject, resolution.RejectedBy)
 	}
-	if len(resolution.Policies) != 2 {
-		t.Fatalf("matched policies = %+v, want both the session policy and the rejecting guardrail", resolution.Policies)
+	if len(resolution.Policies) != 2 || resolution.Policies[0] != session.Ref || resolution.Policies[1].Name != tenant.Name {
+		t.Fatalf("matched policies = %+v, want the session then the rejecting guardrail", resolution.Policies)
 	}
-	if !AllowedTool(appv1.ToolRequestScaleWorkload, resolution) {
-		t.Fatal("no allowedTools were set; the catalogue permits scale")
-	}
-	// The standalone grant is still reported, but the effective decision is
-	// Reject: the submit path checks resolution.Reject before it looks at a
-	// default approval.
 	web := appv1.ModificationTarget{Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "uid-web"}
-	if _, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, web, resolution); !ok {
-		t.Fatal("the standalone grant should still be discoverable in the resolution")
+	if grant, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, web, resolution); !ok || grant.Policy != session.Ref {
+		t.Fatalf("grant = %+v (%v), want the session policy's grant still discoverable", grant, ok)
 	}
 	if !resolution.Reject {
 		t.Fatal("a rejecting guardrail must keep winning over a standing grant")
 	}
+	if AllowedTool(appv1.ToolRequestScaleWorkload, resolution) != true {
+		t.Fatal("no allowedTools were set; the catalogue permits scale")
+	}
 
 	// A session policy may itself choose Reject (without standing grants); it
-	// then rejects the requests it governs.
-	selfReject := policy("map-c-self-reject", appv1.ModificationPolicyScopeSession, "session-uid-1")
-	selfReject.Spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
-	sessionResolution := ResolvePolicies([]appv1.ModificationApprovalPolicy{selfReject}, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
-	if !sessionResolution.Reject || sessionResolution.RejectedBy == nil || sessionResolution.RejectedBy.Name != selfReject.Name {
+	// then rejects the requests it governs, and records the session identity.
+	selfReject := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		DefaultAction: appv1.ModificationPolicyDefaultActionReject,
+	})
+	sessionResolution := ResolvePolicies(nil, selfReject, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if !sessionResolution.Reject || sessionResolution.RejectedBy == nil || *sessionResolution.RejectedBy != selfReject.Ref {
 		t.Fatalf("session self-reject = %v by %+v, want the session policy", sessionResolution.Reject, sessionResolution.RejectedBy)
 	}
 	if len(sessionResolution.DefaultApprovals) != 0 {
 		t.Fatalf("rejecting session policy default approvals = %+v, want none", sessionResolution.DefaultApprovals)
 	}
+	if len(sessionResolution.Policies) != 1 || sessionResolution.Policies[0] != selfReject.Ref {
+		t.Fatalf("session self-reject policies = %+v, want the session identity", sessionResolution.Policies)
+	}
 }
 
 func TestDefaultApprovalForFirstMatchAndPinnedUID(t *testing.T) {
+	sessionRef := appv1.ObjectRef{Namespace: "shop", Name: "sess-1", UID: "session-uid-1"}
 	first := ResolvedDefaultApproval{
-		Policy: appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-a", UID: "policy-a"},
+		Policy: sessionRef,
 		Member: sessionMember("uid-1", appv1.ToolRequestScaleWorkload),
 	}
 	second := ResolvedDefaultApproval{
-		Policy: appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-b", UID: "policy-b"},
+		Policy: appv1.ObjectRef{Namespace: "shop", Name: "sess-2", UID: "session-uid-2"},
 		Member: appv1.ModificationDefaultApproval{
 			Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "uid-1",
 			Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload},
@@ -507,12 +663,12 @@ func TestDefaultApprovalForFirstMatchAndPinnedUID(t *testing.T) {
 	target := appv1.ModificationTarget{Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "uid-1"}
 
 	grant, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, target, resolution)
-	if !ok || grant.Policy.Name != "map-a" {
-		t.Fatalf("first matching grant for scale = %+v (%v), want map-a", grant, ok)
+	if !ok || grant.Policy != sessionRef {
+		t.Fatalf("first matching grant for scale = %+v (%v), want the first session", grant, ok)
 	}
 	grant, ok = DefaultApprovalFor(appv1.ToolRequestDeleteWorkload, target, resolution)
-	if !ok || grant.Policy.Name != "map-b" {
-		t.Fatalf("first matching grant for delete = %+v (%v), want map-b", grant, ok)
+	if !ok || grant.Policy.Name != "sess-2" {
+		t.Fatalf("first matching grant for delete = %+v (%v), want sess-2", grant, ok)
 	}
 
 	// The matcher deliberately ignores the target UID: the caller must compare
@@ -528,46 +684,56 @@ func TestDefaultApprovalForFirstMatchAndPinnedUID(t *testing.T) {
 	}
 }
 
-func TestPolicyKeyAndNameForSessionScope(t *testing.T) {
-	session := policy("session", appv1.ModificationPolicyScopeSession, "session-uid-1")
-	if got := PolicyKey(&session); got != "session-uid-1" {
-		t.Fatalf("session PolicyKey = %q, want the session UID", got)
-	}
-	noRef := session
-	noRef.Spec.SessionRef = nil
-	if got := PolicyKey(&noRef); got != "" {
-		t.Fatalf("session PolicyKey without a sessionRef = %q, want empty", got)
-	}
-	tenant := policy("tenant", appv1.ModificationPolicyScopeTenant, "t1")
+func TestPolicyKeyAndNameForGuardrails(t *testing.T) {
+	tenant := guardrail("tenant", appv1.ModificationPolicyScopeTenant, "t1")
 	if got := PolicyKey(&tenant); got != "t1" {
 		t.Fatalf("tenant PolicyKey = %q", got)
 	}
-	project := policy("project", appv1.ModificationPolicyScopeProject, "p1")
+	project := guardrail("project", appv1.ModificationPolicyScopeProject, "p1")
 	if got := PolicyKey(&project); got != "p1" {
 		t.Fatalf("project PolicyKey = %q", got)
 	}
-	platform := policy("platform", appv1.ModificationPolicyScopePlatform, "")
+	platform := guardrail("platform", appv1.ModificationPolicyScopePlatform, "")
 	if got := PolicyKey(&platform); got != "" {
 		t.Fatalf("platform PolicyKey = %q, want empty", got)
 	}
 	if got := PolicyKey(nil); got != "" {
 		t.Fatalf("nil PolicyKey = %q, want empty", got)
 	}
+	// Rules no longer key a session: the session identity is the reference.
+	stale := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-session-old", Namespace: "kubecube-system"},
+		Spec:       appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScope("session"), Tenant: "t1"},
+	}
+	if got := PolicyKey(stale); got != "" {
+		t.Fatalf("session-scoped PolicyKey = %q, want empty", got)
+	}
 
-	name := PolicyName(appv1.ModificationPolicyScopeSession, "session-uid-1")
-	if again := PolicyName(appv1.ModificationPolicyScopeSession, "session-uid-1"); name != again {
+	name := PolicyName(appv1.ModificationPolicyScopeTenant, "t1")
+	if again := PolicyName(appv1.ModificationPolicyScopeTenant, "t1"); name != again {
 		t.Fatalf("policy name is not deterministic: %s != %s", name, again)
 	}
-	if !strings.HasPrefix(name, "map-session-") {
-		t.Fatalf("session policy name = %q, want the map-session- prefix", name)
+	if !strings.HasPrefix(name, "map-tenant-") {
+		t.Fatalf("tenant policy name = %q, want the map-tenant- prefix", name)
 	}
-	if other := PolicyName(appv1.ModificationPolicyScopeSession, "session-uid-2"); other == name {
-		t.Fatalf("different sessions collided on policy name %s", name)
+	if other := PolicyName(appv1.ModificationPolicyScopeTenant, "t2"); other == name {
+		t.Fatalf("different tenants collided on policy name %s", name)
 	}
-	if tenantName := PolicyName(appv1.ModificationPolicyScopeTenant, "session-uid-1"); tenantName == name {
-		t.Fatalf("session and tenant policy names collide: %s", name)
+	if projectName := PolicyName(appv1.ModificationPolicyScopeProject, "t1"); projectName == name {
+		t.Fatalf("tenant and project policy names collide: %s", name)
 	}
-	if projectName := PolicyName(appv1.ModificationPolicyScopeProject, "session-uid-1"); projectName != PolicyName(appv1.ModificationPolicyScopeProject, "session-uid-1") {
-		t.Fatalf("project policy name is not deterministic: %s", projectName)
+	if platformName := PolicyName(appv1.ModificationPolicyScopePlatform, ""); !strings.HasPrefix(platformName, "map-platform-") {
+		t.Fatalf("platform policy name = %q, want the map-platform- prefix", platformName)
+	}
+}
+
+func TestRefOfAndRefKey(t *testing.T) {
+	policy := guardrail("map-platform-abc", appv1.ModificationPolicyScopePlatform, "")
+	policy.UID = "policy-uid-1"
+	if got := RefOf(policy); got != (appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-platform-abc", UID: "policy-uid-1"}) {
+		t.Fatalf("RefOf = %+v, want the guardrail identity", got)
+	}
+	if got := RefKey(RefOf(policy)); got != "kubecube-system/map-platform-abc/policy-uid-1" {
+		t.Fatalf("RefKey = %q", got)
 	}
 }

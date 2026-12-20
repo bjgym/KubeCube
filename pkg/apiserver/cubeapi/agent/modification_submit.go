@@ -311,7 +311,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	owner := session.Spec.Owner.User
-	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
+	resolution := modification.ResolvePolicies(policies, modification.SessionPolicyOf(&session), modification.PolicyMatch{
 		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(tool, resolution) {
@@ -580,7 +580,7 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 		return nil, &modificationFailure{code: http.StatusInternalServerError, message: err.Error()}
 	}
 	owner := session.Spec.Owner.User
-	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
+	resolution := modification.ResolvePolicies(policies, modification.SessionPolicyOf(session), modification.PolicyMatch{
 		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(typeName, resolution) {

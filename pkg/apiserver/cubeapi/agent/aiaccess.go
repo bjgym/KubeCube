@@ -42,7 +42,9 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 )
@@ -100,9 +102,10 @@ const (
 // optional; when absent the platform default applies and
 // aiUnlimitedTTLSeconds asks for no practical limit.
 type aiSessionRequest struct {
-	Name       string `json:"name"`
-	Preset     string `json:"preset"`
-	TTLSeconds int64  `json:"ttlSeconds,omitempty"`
+	Name                 string                             `json:"name"`
+	Preset               string                             `json:"preset"`
+	TTLSeconds           int64                              `json:"ttlSeconds,omitempty"`
+	ModificationApproval *appv1.SessionModificationApproval `json:"modificationApproval,omitempty"`
 }
 
 // aiRenewRequest extends a session. TTLSeconds is the new lifetime from now;
@@ -376,6 +379,19 @@ func (h *Handler) createAISession(c *gin.Context) {
 			return
 		}
 	}
+	if grain && !modification.SessionApprovalIsEmpty(request.ModificationApproval) {
+		auditCreateSessionApprovalRefused(c, user, addr.StorageNamespace, request.Name,
+			"namespace-grain workspaces do not support modification approval policies", group, request.ModificationApproval)
+		fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support modification approval policies")
+		return
+	}
+	preparedApproval, err := prepareSessionApprovalForGroup(c.Request.Context(), group, user, request.ModificationApproval)
+	if err != nil {
+		auditCreateSessionApprovalRefused(c, user, addr.StorageNamespace, request.Name,
+			modificationFailureReason(err), group, request.ModificationApproval)
+		writeModificationError(c, err)
+		return
+	}
 
 	cli, err := pivot()
 	if err != nil {
@@ -418,8 +434,9 @@ func (h *Handler) createAISession(c *gin.Context) {
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:  mode,
-			Tools: tools,
+			Mode:                 mode,
+			Tools:                tools,
+			ModificationApproval: preparedApproval,
 		},
 	}
 	if request.TTLSeconds > 0 || request.TTLSeconds == aiUnlimitedTTLSeconds {
@@ -436,6 +453,9 @@ func (h *Handler) createAISession(c *gin.Context) {
 		}
 		fail(c, http.StatusInternalServerError, "creating the AI session: %s", err.Error())
 		return
+	}
+	if preparedApproval != nil {
+		auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "ok", "", session, preparedApproval)
 	}
 
 	session.Status.Phase = appv1.SessionPhasePending

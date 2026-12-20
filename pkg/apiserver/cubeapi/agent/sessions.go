@@ -29,7 +29,9 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 )
@@ -42,6 +44,20 @@ import (
 // far-future expiry instead of widening this ceiling.
 const maxSessionTTL = 24 * time.Hour
 
+// createSessionRequest is the human create body. Recreate is a create-time
+// option, not a field of the stored session: when true and a terminal
+// same-name session exists in the same group, that old record is replaced by a
+// new one with the same name. The new session inherits the old embedded
+// modification-approval policy unless the request carries an explicit one
+// (including {} to clear it).
+type createSessionRequest struct {
+	APIVersion string                 `json:"apiVersion,omitempty"`
+	Kind       string                 `json:"kind,omitempty"`
+	Metadata   metav1.ObjectMeta      `json:"metadata"`
+	Spec       appv1.AgentSessionSpec `json:"spec"`
+	Recreate   bool                   `json:"recreate,omitempty"`
+}
+
 // createSession opens a session for one group.
 //
 // The session is created and its phase is the controller's to write: a
@@ -52,7 +68,10 @@ const maxSessionTTL = 24 * time.Hour
 //
 // The owner is the logged-in user and nothing in the body can change that. A
 // body that could name another owner would let anyone who may create a session
-// create one with somebody else's authority.
+// create one with somebody else's authority. The modification-approval policy
+// is part of the session (spec.modificationApproval): it may be configured here
+// and is copied by default when a terminal session is rebuilt or when a clone
+// sends the source session's policy.
 func (h *Handler) createSession(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -68,12 +87,12 @@ func (h *Handler) createSession(c *gin.Context) {
 		return
 	}
 
-	requested := &appv1.AgentSession{}
+	requested := &createSessionRequest{}
 	if err := decodeBody(c, requested); err != nil {
 		fail(c, http.StatusBadRequest, "the session could not be read: %s", err.Error())
 		return
 	}
-	if requested.Name == "" {
+	if requested.Metadata.Name == "" {
 		fail(c, http.StatusBadRequest, "the session names no object")
 		return
 	}
@@ -123,35 +142,15 @@ func (h *Handler) createSession(c *gin.Context) {
 				"namespace-grain sessions have no sandbox, so sandbox.ttl does not apply; the session lifetime is bounded by the platform and the group's maxSessionTTL")
 			return
 		}
+		if !modification.SessionApprovalIsEmpty(requested.Spec.ModificationApproval) {
+			auditCreateSessionApprovalRefused(c, user, addr.StorageNamespace, requested.Metadata.Name,
+				"namespace-grain workspaces do not support modification approval policies", group, requested.Spec.ModificationApproval)
+			fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support modification approval policies")
+			return
+		}
 	} else if err := validateSessionTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
-	}
-
-	session := &appv1.AgentSession{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: addr.StorageNamespace,
-			Name:      requested.Name,
-		},
-		Spec: appv1.AgentSessionSpec{
-			Owner: appv1.SessionOwner{
-				User:   user,
-				Client: requested.Spec.Owner.Client,
-			},
-			GroupRef: appv1.GroupRef{
-				Name:      group.Name,
-				UID:       string(group.UID),
-				Cluster:   group.Spec.Cluster,
-				Namespace: group.Namespace,
-			},
-			Mode:  mode,
-			Tools: tools,
-		},
-	}
-	if grain {
-		agentgrain.ApplyAddress(session, addr)
-	} else {
-		session.Spec.Sandbox = requested.Spec.Sandbox
 	}
 
 	cli, err := pivot()
@@ -159,7 +158,177 @@ func (h *Handler) createSession(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
 		return
 	}
+	storageKey := clientKey(addr.StorageNamespace, requested.Metadata.Name)
+	previous := &appv1.AgentSession{}
+	oldErr := cli.Direct().Get(c.Request.Context(), storageKey, previous)
+	if oldErr != nil && !apierrors.IsNotFound(oldErr) {
+		fail(c, http.StatusInternalServerError, "reading the existing session: %s", oldErr.Error())
+		return
+	}
+	oldExists := oldErr == nil
+	if oldExists && !requested.Recreate {
+		fail(c, http.StatusConflict, "the session %s/%s already exists; revoke it and use rebuild to replace a terminal session", addr.MemberNamespace, requested.Metadata.Name)
+		return
+	}
+	var rebuildFrom *appv1.AgentSession
+	requestedApproval := requested.Spec.ModificationApproval
+	ownerClient := requested.Spec.Owner.Client
+	sandboxSpec := requested.Spec.Sandbox
+	if oldExists && requested.Recreate {
+		switch {
+		case previous.Spec.GroupRef.UID != string(group.UID) || previous.Spec.GroupRef.Cluster != group.Spec.Cluster:
+			auditSessionRebuild(c, user, "refused", "the same-name session belongs to another group", previous, nil, requestedApproval)
+			fail(c, http.StatusConflict, "the session %s/%s belongs to another group and cannot be rebuilt here", addr.MemberNamespace, requested.Metadata.Name)
+			return
+		case previous.Spec.Owner.User != user:
+			auditSessionRebuild(c, user, "refused", "only the owner of the terminal session may rebuild it", previous, nil, requestedApproval)
+			fail(c, http.StatusForbidden, "only the owner of the terminal session may rebuild it")
+			return
+		case previous.Status.Phase != appv1.SessionPhaseRevoked && previous.Status.Phase != appv1.SessionPhaseExpired:
+			auditSessionRebuild(c, user, "refused", "only a terminal session may be rebuilt; revoke it first or wait for expiry", previous, nil, requestedApproval)
+			fail(c, http.StatusConflict, "the session %s/%s is %s; only a terminal session may be rebuilt (revoke it first or wait for expiry)", addr.MemberNamespace, requested.Metadata.Name, previous.Status.Phase)
+			return
+		}
+		rebuildFrom = previous.DeepCopy()
+		if requestedApproval == nil {
+			requestedApproval = previous.Spec.ModificationApproval.DeepCopy()
+		}
+		if ownerClient == "" {
+			ownerClient = rebuildFrom.Spec.Owner.Client
+		}
+		// A rebuild is the same session's successor: keep its tool allowlist and
+		// sandbox lifetime unless the request chose new ones for a new mode.
+		if len(requested.Spec.Tools) == 0 && mode == rebuildFrom.Spec.Mode && len(rebuildFrom.Spec.Tools) > 0 {
+			tools = append([]appv1.ToolName(nil), rebuildFrom.Spec.Tools...)
+			if err := validateTools(tools); err != nil {
+				fail(c, http.StatusBadRequest, "%s", err.Error())
+				return
+			}
+			if grain {
+				if disallowed := agentgrain.GrainDisallowedTools(tools); len(disallowed) > 0 {
+					names := make([]string, 0, len(disallowed))
+					for _, tool := range disallowed {
+						names = append(names, string(tool))
+					}
+					fail(c, http.StatusBadRequest, "namespace-grain sessions support readonly tools only; the tool(s) %s are not available in this workspace", strings.Join(names, ", "))
+					return
+				}
+			}
+		}
+		if !grain && requested.Spec.Sandbox.TTL == nil && mode == appv1.SessionModeSandbox {
+			sandboxSpec.TTL = rebuildFrom.Spec.Sandbox.TTL
+		}
+		if !grain {
+			if err := validateSessionTTL(sandboxSpec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+				fail(c, http.StatusBadRequest, "%s", err.Error())
+				return
+			}
+		}
+	}
+
+	prepared, err := prepareSessionApprovalForGroup(c.Request.Context(), group, user, requestedApproval)
+	if err != nil {
+		if rebuildFrom != nil {
+			auditSessionRebuild(c, user, "refused", modificationFailureReason(err), rebuildFrom, nil, requestedApproval)
+		} else {
+			auditCreateSessionApprovalRefused(c, user, addr.StorageNamespace, requested.Metadata.Name,
+				modificationFailureReason(err), group, requestedApproval)
+		}
+		writeModificationError(c, err)
+		return
+	}
+
+	session := &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: addr.StorageNamespace,
+			Name:      requested.Metadata.Name,
+		},
+		Spec: appv1.AgentSessionSpec{
+			Owner: appv1.SessionOwner{
+				User:   user,
+				Client: ownerClient,
+			},
+			GroupRef: appv1.GroupRef{
+				Name:      group.Name,
+				UID:       string(group.UID),
+				Cluster:   group.Spec.Cluster,
+				Namespace: group.Namespace,
+			},
+			Mode:                 mode,
+			Tools:                tools,
+			ModificationApproval: prepared,
+		},
+	}
+	if rebuildFrom != nil {
+		// Rebuilding an AI-workbench session keeps the markers that let the AI
+		// surface and its TTL apply to the replacement; ordinary sessions carry
+		// none.
+		if rebuildFrom.Labels[aiAccessLabel] == "true" {
+			session.Labels = map[string]string{aiAccessLabel: "true"}
+		}
+		if preset := rebuildFrom.Annotations[aiPresetAnnotation]; preset != "" {
+			session.Annotations = map[string]string{aiPresetAnnotation: preset}
+		}
+		if ttl, ok := rebuildFrom.Annotations[aiTTLAnnotation]; ok && ttl != "" {
+			if session.Annotations == nil {
+				session.Annotations = map[string]string{}
+			}
+			session.Annotations[aiTTLAnnotation] = ttl
+		}
+	}
+	if grain {
+		agentgrain.ApplyAddress(session, addr)
+	} else {
+		session.Spec.Sandbox = sandboxSpec
+	}
+
+	if rebuildFrom != nil {
+		uid := rebuildFrom.UID
+		if err := cli.Direct().Delete(c.Request.Context(), rebuildFrom, client.Preconditions{UID: &uid}); err != nil {
+			auditSessionRebuild(c, user, "refused", "deleting the terminal session failed: "+err.Error(), rebuildFrom, nil, requestedApproval)
+			if apierrors.IsConflict(err) {
+				fail(c, http.StatusConflict, "the terminal session changed while rebuilding; refresh and retry")
+				return
+			}
+			if apierrors.IsNotFound(err) {
+				fail(c, http.StatusConflict, "the terminal session disappeared while rebuilding; retry")
+				return
+			}
+			fail(c, http.StatusInternalServerError, "deleting the terminal session before rebuild: %s", err.Error())
+			return
+		}
+		// The object carries a finalizer until its sandbox is disposed of, and
+		// the name cannot be reused before the old object is gone.
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			probe := &appv1.AgentSession{}
+			probeErr := cli.Direct().Get(c.Request.Context(), storageKey, probe)
+			if apierrors.IsNotFound(probeErr) {
+				break
+			}
+			if probeErr != nil {
+				fail(c, http.StatusInternalServerError, "waiting for the terminal session to be removed: %s", probeErr.Error())
+				return
+			}
+			if time.Now().After(deadline) {
+				reason := "the old session is still being cleaned up; retry the rebuild"
+				auditSessionRebuild(c, user, "refused", reason, rebuildFrom, nil, requestedApproval)
+				fail(c, http.StatusConflict, "%s", reason)
+				return
+			}
+			select {
+			case <-c.Request.Context().Done():
+				fail(c, http.StatusGatewayTimeout, "waiting for the old session to be removed: %s", c.Request.Context().Err().Error())
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+
 	if err := cli.Direct().Create(c.Request.Context(), session); err != nil {
+		if rebuildFrom != nil {
+			auditSessionRebuild(c, user, "refused", "creating the replacement session failed: "+err.Error(), rebuildFrom, nil, requestedApproval)
+		}
 		if apierrors.IsAlreadyExists(err) {
 			fail(c, http.StatusConflict, "the session %s/%s already exists", addr.MemberNamespace, session.Name)
 			return
@@ -173,6 +342,11 @@ func (h *Handler) createSession(c *gin.Context) {
 	// pass that decides whether the session can become Ready at all.
 	session.Status.Phase = appv1.SessionPhasePending
 	presentSession(addr, session)
+	if rebuildFrom != nil {
+		auditSessionRebuild(c, user, "ok", "", rebuildFrom, session, prepared)
+	} else if prepared != nil {
+		auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "ok", "", session, prepared)
+	}
 	succeedAccepted(c, gin.H{"session": session})
 }
 
