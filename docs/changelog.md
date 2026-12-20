@@ -170,6 +170,11 @@
   cluster-wide verbs deliberately do not count as authority over a tenant.
 
 ## BugFix
+- keep terminal `AgentSession` phases final across in-flight reconciliations and
+  retry human revocations on conflict: a stale controller status write from a
+  pre-revoke `Ready` snapshot can no longer overwrite `Revoked` (or swap
+  terminal reasons), so an immediate same-name rebuild reliably sees the
+  terminal record instead of a resurrected `Ready` session
 - a ResourceQuota whose `kubecube.io/quota` parent does not exist is now admitted
   as an orphan instead of being refused by the ResourceQuota webhook. A tenant
   may hold no `CubeResourceQuota`; the child's own hard limits still apply, and
