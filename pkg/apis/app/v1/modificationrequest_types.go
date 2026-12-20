@@ -162,6 +162,33 @@ type ConsentRecord struct {
 	Message string `json:"message,omitempty"`
 }
 
+// DefaultApprovalRecord is the standing session-policy approval that let a
+// modification request skip owner consent and authority approval. The owner is
+// the executor of the single member write, bounded by live member RBAC.
+type DefaultApprovalRecord struct {
+	// Policy is the session policy that supplied the pre-approval.
+	Policy ObjectRef `json:"policy"`
+
+	// Tool is the request-only tool the policy pre-approved.
+	Tool ToolName `json:"tool"`
+
+	// Owner is the session owner who granted the standing approval and executes
+	// the one member write.
+	Owner string `json:"owner"`
+
+	// At is when the platform applied the standing approval.
+	At metav1.Time `json:"at"`
+
+	// Digest is the immutable request digest the standing approval was applied
+	// to.
+	// +optional
+	Digest string `json:"digest,omitempty"`
+
+	// Message explains the automatic approval.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
 // EscalationRecord explains why the same request moved from owner consent to
 // authority approval.
 type EscalationRecord struct {
@@ -234,6 +261,13 @@ type ModificationRequestStatus struct {
 	// when their consent independently passes the live modification-RBAC check.
 	// +optional
 	Approvals []ApprovalRecord `json:"approvals,omitempty"`
+
+	// DefaultApproval records a session-policy pre-approval. It replaces the
+	// owner consent and authority ledger: the request starts with its single
+	// execution claim and is executed as the owner. It is never set together
+	// with Consent or Approvals.
+	// +optional
+	DefaultApproval *DefaultApprovalRecord `json:"defaultApproval,omitempty"`
 
 	// +optional
 	Escalation *EscalationRecord `json:"escalation,omitempty"`

@@ -58,6 +58,45 @@ func ValidateModificationRequest(request *appv1.ModificationRequest) error {
 
 func validateInitialModificationStatus(request *appv1.ModificationRequest) error {
 	status := &request.Status
+	// A session policy's standing approval is decided at creation: the record
+	// starts with the single execution claim already owned by the session
+	// owner. Every other request starts PendingUser (or Rejected by a policy).
+	if status.Phase == appv1.ModificationRequestPhaseExecuting && status.DefaultApproval != nil {
+		if err := validateModificationFixedStatus(status); err != nil {
+			return err
+		}
+		approval := status.DefaultApproval
+		if approval.Digest != request.Spec.RequestDigest {
+			return fmt.Errorf("the default approval records the request digest it applied to")
+		}
+		if approval.Tool != request.Spec.Operation.Tool {
+			return fmt.Errorf("the default approval tool %q does not match the request tool %q", approval.Tool, request.Spec.Operation.Tool)
+		}
+		if status.Consent != nil || len(status.Approvals) != 0 || status.Escalation != nil || status.RejectedByPolicy != nil {
+			return fmt.Errorf("a default-approved request has no consent, authority ledger, escalation or policy rejection")
+		}
+		if status.Message == "" {
+			return fmt.Errorf("a default-approved request records a message explaining the automatic approval")
+		}
+		found := false
+		for i := range status.Policies {
+			if status.Policies[i].Namespace == approval.Policy.Namespace && status.Policies[i].Name == approval.Policy.Name &&
+				status.Policies[i].UID == approval.Policy.UID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("a default approval names the session policy, by reference UID, among the recorded policies")
+		}
+		if err := checkExecutingClaim(status); err != nil {
+			return err
+		}
+		if status.Execution.Executor != approval.Owner {
+			return fmt.Errorf("a default approval is executed by the session owner who granted it")
+		}
+		return nil
+	}
 	if phase := status.Phase; phase != appv1.ModificationRequestPhasePendingUser && phase != appv1.ModificationRequestPhaseRejected {
 		return fmt.Errorf("a modification request starts PendingUser (or Rejected by a policy), not %q", phase)
 	}
@@ -79,8 +118,21 @@ func validateInitialModificationStatus(request *appv1.ModificationRequest) error
 			return fmt.Errorf("a policy rejection records a message explaining the refusal")
 		}
 	}
-	if status.Consent != nil || len(status.Approvals) != 0 || status.Escalation != nil || status.Execution != nil {
+	if status.Consent != nil || len(status.Approvals) != 0 || status.Escalation != nil || status.Execution != nil || status.DefaultApproval != nil {
 		return fmt.Errorf("a fresh modification request has no consent, approval, escalation or execution")
+	}
+	return nil
+}
+
+// checkExecutingClaim validates the immutable execution claim on an Executing
+// request, whether the claim came from a human final approval or a session
+// policy's default approval.
+func checkExecutingClaim(status *appv1.ModificationRequestStatus) error {
+	if status.Execution == nil || status.Execution.AttemptUID == "" || status.Execution.Executor == "" || status.Execution.StartedAt == nil {
+		return fmt.Errorf("the execution claim records its attempt UID, executor and start time")
+	}
+	if status.Execution.FinishedAt != nil || status.Execution.Outcome != "" {
+		return fmt.Errorf("a fresh execution claim has no outcome or finish time")
 	}
 	return nil
 }
@@ -200,6 +252,20 @@ func validateModificationFixedStatus(status *appv1.ModificationRequestStatus) er
 			return fmt.Errorf("a recorded policy reference must name its namespace and object")
 		}
 	}
+	if approval := status.DefaultApproval; approval != nil {
+		if approval.Policy.Namespace == "" || approval.Policy.Name == "" || approval.Policy.UID == "" {
+			return fmt.Errorf("a default approval names its policy by namespace, name and UID")
+		}
+		if !modification.IsRequestTool(approval.Tool) {
+			return fmt.Errorf("the default approval tool %q is not a request-only modification tool", approval.Tool)
+		}
+		if approval.Owner == "" || approval.Owner != status.Owner {
+			return fmt.Errorf("a default approval names the session owner as its grantor")
+		}
+		if approval.At.IsZero() {
+			return fmt.Errorf("a default approval records when it applied")
+		}
+	}
 	return nil
 }
 
@@ -303,6 +369,21 @@ func validateModificationLedger(old, current *appv1.ModificationRequestStatus, r
 		case appv1.ConsentDecisionApprove, appv1.ConsentDecisionReject:
 		default:
 			return fmt.Errorf("the owner consent decision %q is neither approve nor reject", current.Consent.Decision)
+		}
+	}
+	if old.DefaultApproval != nil {
+		if !reflect.DeepEqual(old.DefaultApproval, current.DefaultApproval) {
+			return fmt.Errorf("a recorded default approval cannot be rewritten or removed")
+		}
+	} else if current.DefaultApproval != nil {
+		return fmt.Errorf("a default approval is recorded only when a request is created")
+	}
+	if current.DefaultApproval != nil {
+		if current.Consent != nil || len(current.Approvals) != 0 {
+			return fmt.Errorf("a default-approved request records no owner consent or authority approvals")
+		}
+		if current.DefaultApproval.Digest != requestDigest {
+			return fmt.Errorf("a default approval records the request digest it applied to")
 		}
 	}
 
@@ -413,16 +494,23 @@ func validateModificationState(old, current *appv1.ModificationRequestStatus) er
 	}
 	approvalsAdded := len(current.Approvals) - len(old.Approvals)
 	consentChanged := !reflect.DeepEqual(old.Consent, current.Consent)
+	auto := current.DefaultApproval != nil
 
 	switch newPhase {
 	case appv1.ModificationRequestPhasePendingUser:
 		if current.Consent != nil || len(current.Approvals) != 0 || current.Escalation != nil || current.Execution != nil {
 			return fmt.Errorf("a PendingUser request has no consent, approval, escalation or execution")
 		}
+		if auto {
+			return fmt.Errorf("a PendingUser request has no default approval")
+		}
 		if current.RejectedByPolicy != nil {
 			return fmt.Errorf("a pending request has no rejecting policy")
 		}
 	case appv1.ModificationRequestPhasePendingAuthority:
+		if auto {
+			return fmt.Errorf("a PendingAuthority request has no default approval")
+		}
 		if current.Consent == nil || current.Consent.Decision != appv1.ConsentDecisionApprove {
 			return fmt.Errorf("a PendingAuthority request has an approving owner consent")
 		}
@@ -439,28 +527,43 @@ func validateModificationState(old, current *appv1.ModificationRequestStatus) er
 			return fmt.Errorf("the escalation reason %q is not a known owner-consent escalation", current.Escalation.Reason)
 		}
 	case appv1.ModificationRequestPhaseExecuting:
-		if current.Consent == nil || current.Consent.Decision != appv1.ConsentDecisionApprove {
-			return fmt.Errorf("an Executing request has an approving owner consent")
-		}
-		if len(current.Approvals) < current.RequiredAuthorityApprovers {
-			return fmt.Errorf("an Executing request has reached the required authority quorum")
-		}
-		if oldPhase != appv1.ModificationRequestPhaseExecuting {
-			if approvalsAdded != 1 {
-				return fmt.Errorf("the final approval and the execution claim are one transition with exactly one new approval")
+		if auto {
+			if current.Consent != nil || len(current.Approvals) != 0 || current.Escalation != nil {
+				return fmt.Errorf("a default-approved Executing request has no consent, authority ledger or escalation")
 			}
-			finalApprover := current.Approvals[len(current.Approvals)-1].User
-			if current.Execution == nil || current.Execution.AttemptUID == "" || current.Execution.Executor == "" || current.Execution.StartedAt == nil {
-				return fmt.Errorf("the execution claim records its attempt UID, executor and start time")
+			if err := checkExecutingClaim(current); err != nil {
+				return err
 			}
-			if current.Execution.Executor != finalApprover {
-				return fmt.Errorf("the final approver %q is the executor of the single write", finalApprover)
+			if current.Execution.Executor != current.DefaultApproval.Owner {
+				return fmt.Errorf("a default approval is executed by the session owner who granted it")
 			}
-			if current.Execution.FinishedAt != nil || current.Execution.Outcome != "" {
-				return fmt.Errorf("a fresh execution claim has no outcome or finish time")
+			if oldPhase != appv1.ModificationRequestPhaseExecuting {
+				return fmt.Errorf("a default-approved request starts Executing; it cannot gain a default approval later")
 			}
-		} else if !reflect.DeepEqual(old.Execution, current.Execution) {
-			return fmt.Errorf("an executing request's attempt record cannot change")
+			if !reflect.DeepEqual(old.Execution, current.Execution) {
+				return fmt.Errorf("an executing request's attempt record cannot change")
+			}
+		} else {
+			if current.Consent == nil || current.Consent.Decision != appv1.ConsentDecisionApprove {
+				return fmt.Errorf("an Executing request has an approving owner consent")
+			}
+			if len(current.Approvals) < current.RequiredAuthorityApprovers {
+				return fmt.Errorf("an Executing request has reached the required authority quorum")
+			}
+			if oldPhase != appv1.ModificationRequestPhaseExecuting {
+				if approvalsAdded != 1 {
+					return fmt.Errorf("the final approval and the execution claim are one transition with exactly one new approval")
+				}
+				finalApprover := current.Approvals[len(current.Approvals)-1].User
+				if err := checkExecutingClaim(current); err != nil {
+					return err
+				}
+				if current.Execution.Executor != finalApprover {
+					return fmt.Errorf("the final approver %q is the executor of the single write", finalApprover)
+				}
+			} else if !reflect.DeepEqual(old.Execution, current.Execution) {
+				return fmt.Errorf("an executing request's attempt record cannot change")
+			}
 		}
 		if current.RejectedByPolicy != nil {
 			return fmt.Errorf("an executing request has no policy rejection")
@@ -472,10 +575,16 @@ func validateModificationState(old, current *appv1.ModificationRequestStatus) er
 		if approvalsAdded != 0 || consentChanged {
 			return fmt.Errorf("the approval ledger cannot change when execution finishes")
 		}
+		if auto != (old.DefaultApproval != nil) || (auto && !reflect.DeepEqual(old.DefaultApproval, current.DefaultApproval)) {
+			return fmt.Errorf("a finished request keeps its default approval record")
+		}
 		if err := checkFinishedExecution(old, current, newPhase); err != nil {
 			return err
 		}
 	case appv1.ModificationRequestPhaseRejected:
+		if auto {
+			return fmt.Errorf("a rejected request has no default approval")
+		}
 		if approvalsAdded != 0 {
 			return fmt.Errorf("a rejection does not add an approval")
 		}
@@ -497,6 +606,9 @@ func validateModificationState(old, current *appv1.ModificationRequestStatus) er
 			return fmt.Errorf("a rejection records its reason")
 		}
 	case appv1.ModificationRequestPhaseCancelled, appv1.ModificationRequestPhaseTimedOut:
+		if auto {
+			return fmt.Errorf("a %s request has no default approval", newPhase)
+		}
 		if approvalsAdded != 0 || consentChanged || current.Execution != nil {
 			return fmt.Errorf("a %s request keeps its ledger and has no executor", newPhase)
 		}
@@ -555,6 +667,10 @@ func ValidateModificationApprovalPolicyUpdate(old, current *appv1.ModificationAp
 	}
 	if old.Spec.Scope != current.Spec.Scope || modification.PolicyKey(old) != modification.PolicyKey(current) {
 		return fmt.Errorf("a modification approval policy's scope and scope identity are immutable")
+	}
+	if old.Spec.Scope == appv1.ModificationPolicyScopeSession &&
+		(old.Spec.Owner != current.Spec.Owner || !reflect.DeepEqual(old.Spec.SessionRef, current.Spec.SessionRef)) {
+		return fmt.Errorf("a session policy's owner and session reference are immutable")
 	}
 	return nil
 }

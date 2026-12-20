@@ -151,6 +151,67 @@ func TestExpiredExecutionEmitsUnknownAuditEvent(t *testing.T) {
 	}
 }
 
+func TestExpiredDefaultApprovedExecutionEmitsUnknownAuditEvent(t *testing.T) {
+	started := metav1.NewTime(testNow.Add(-2 * time.Minute))
+	execution := &appv1.ModificationExecution{
+		AttemptUID: "attempt-auto-1", Executor: "alice", StartedAt: &started, MemberRequestUID: "member-1",
+	}
+	request := newDefaultApprovedRequest(started, execution)
+	r, _ := newReconciler(t, testNow, 30*time.Second, request)
+	events := captureReconcilerAudit(t, r)
+
+	reconcileOnce(t, r)
+	if len(*events) != 1 {
+		t.Fatalf("expiry audit events = %d, want 1", len(*events))
+	}
+	event := (*events)[0]
+	if event.EventName != auditutils.ExpireModificationRequest.EventName {
+		t.Fatalf("event name = %q, want %q", event.EventName, auditutils.ExpireModificationRequest.EventName)
+	}
+	if event.Decision != "unknown" || event.Result != string(appv1.ModificationRequestPhaseUnknown) {
+		t.Fatalf("event decision/result = %q/%q", event.Decision, event.Result)
+	}
+	if event.RequestID != testName || event.EventType != "internal" || event.SessionUID != "sess-1" || event.GroupUID != "grp-1" {
+		t.Fatalf("event envelope = %+v", event)
+	}
+	record := decodeControllerAuditRecord(t, event)
+	if record.Event != "expire" || record.Actor != "controller" || record.Outcome != "unknown" ||
+		record.Phase != string(appv1.ModificationRequestPhaseUnknown) || record.Owner != "alice" {
+		t.Fatalf("record = %+v", record)
+	}
+	if record.DefaultApproval == nil ||
+		record.DefaultApproval.Policy != (modification.AuditRef{Namespace: testNamespace, Name: "map-session-abc", UID: "policy-uid-1"}) ||
+		record.DefaultApproval.Tool != string(appv1.ToolRequestScaleWorkload) ||
+		record.DefaultApproval.Owner != "alice" || record.DefaultApproval.Digest != "sha256:req" ||
+		record.DefaultApproval.At == "" || record.DefaultApproval.Message == "" {
+		t.Fatalf("record default approval = %+v", record.DefaultApproval)
+	}
+	// A standing grant skips the human quorum entirely: even though prod records
+	// two required approvers and none are in the ledger, nothing is missing.
+	if record.RequiredAuthorityApprovers != 2 || record.RemainingApprovals != 0 {
+		t.Fatalf("record quorum = %d required, %d remaining; want 2/0", record.RequiredAuthorityApprovers, record.RemainingApprovals)
+	}
+	if record.Consent != nil || len(record.Approvals) != 0 {
+		t.Fatalf("record carried a human decision: %+v", record)
+	}
+	if record.Execution == nil || record.Execution.AttemptUID != "attempt-auto-1" ||
+		record.Execution.Executor != "alice" ||
+		record.Execution.Outcome != string(appv1.ModificationExecutionOutcomeUnknown) ||
+		record.Execution.MemberRequestUID != "member-1" || record.Execution.FinishedAt == "" {
+		t.Fatalf("record execution = %+v", record.Execution)
+	}
+	if record.Action == nil || record.Action.Action != "expire" ||
+		record.Action.Actor != "controller" || record.Action.RemainingApprovals != 0 {
+		t.Fatalf("record action = %+v", record.Action)
+	}
+
+	// A second pass over the Unknown record emits nothing.
+	reconcileOnce(t, r)
+	if len(*events) != 1 {
+		t.Fatalf("terminal default-approved record emitted %d events", len(*events))
+	}
+}
+
 func TestWaitingReconcileDoesNotEmitAuditEvent(t *testing.T) {
 	deadline := testNow.Add(2 * time.Minute)
 	pending := newRequest(appv1.ModificationRequestPhasePendingUser, deadline, nil)

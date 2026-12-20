@@ -119,6 +119,128 @@ func TestModificationRequestDeepCopySeparatesDecisionInputs(t *testing.T) {
 	}
 }
 
+func TestModificationApprovalPolicyReadsSessionDefaultApprovals(t *testing.T) {
+	document := `{
+	  "spec": {
+	    "scope": "session",
+	    "owner": "alice",
+	    "sessionRef": {"namespace": "kubecube-project-demo-space1", "name": "sess-7f3a", "uid": "3d91-77aa"},
+	    "defaultAction": "Manual",
+	    "decisionTimeout": "5m",
+	    "allowedTools": ["request_scale_workload", "request_delete_workload"],
+	    "defaultApprovedMembers": [
+	      {
+	        "cluster": "member-a",
+	        "namespace": "demo-space1",
+	        "kind": "Deployment",
+	        "name": "web",
+	        "uid": "9c2f-11aa",
+	        "tools": ["request_scale_workload", "request_delete_workload"]
+	      }
+	    ]
+	  }
+	}`
+
+	policy := ModificationApprovalPolicy{}
+	if err := json.Unmarshal([]byte(document), &policy); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if policy.Spec.Scope != ModificationPolicyScopeSession || policy.Spec.Owner != "alice" {
+		t.Errorf("scope/owner = %+v, want session owned by alice", policy.Spec)
+	}
+	if policy.Spec.SessionRef == nil || policy.Spec.SessionRef.Namespace != "kubecube-project-demo-space1" ||
+		policy.Spec.SessionRef.Name != "sess-7f3a" || policy.Spec.SessionRef.UID != "3d91-77aa" {
+		t.Errorf("sessionRef = %+v, want the session identity", policy.Spec.SessionRef)
+	}
+	if len(policy.Spec.DefaultApprovedMembers) != 1 {
+		t.Fatalf("defaultApprovedMembers = %+v, want one member", policy.Spec.DefaultApprovedMembers)
+	}
+	member := policy.Spec.DefaultApprovedMembers[0]
+	if member.Cluster != "member-a" || member.Namespace != "demo-space1" || member.Kind != "Deployment" ||
+		member.Name != "web" || member.UID != "9c2f-11aa" {
+		t.Errorf("member identity = %+v", member)
+	}
+	if len(member.Tools) != 2 || member.Tools[0] != ToolRequestScaleWorkload || member.Tools[1] != ToolRequestDeleteWorkload {
+		t.Errorf("member tools = %+v", member.Tools)
+	}
+
+	// DeepCopy must separate the standing grants and the session reference.
+	copied := policy.DeepCopy()
+	copied.Spec.SessionRef.Name = "sess-other"
+	copied.Spec.DefaultApprovedMembers[0].Tools[0] = ToolRequestRestartWorkload
+	if policy.Spec.SessionRef.Name != "sess-7f3a" {
+		t.Errorf("source sessionRef changed through the copy: %+v", policy.Spec.SessionRef)
+	}
+	if policy.Spec.DefaultApprovedMembers[0].Tools[0] != ToolRequestScaleWorkload {
+		t.Errorf("source member tools changed through the copy: %+v", policy.Spec.DefaultApprovedMembers[0].Tools)
+	}
+}
+
+func TestModificationRequestReadsDefaultApprovalShape(t *testing.T) {
+	document := `{
+	  "status": {
+	    "phase": "Applied",
+	    "owner": "alice",
+	    "requiredAuthorityApprovers": 2,
+	    "defaultApproval": {
+	      "policy": {"namespace": "kubecube-system", "name": "map-session-abc", "uid": "policy-1"},
+	      "tool": "request_scale_workload",
+	      "owner": "alice",
+	      "at": "2026-12-19T12:00:00Z",
+	      "digest": "sha256:req",
+	      "message": "default-approved by session policy kubecube-system/map-session-abc; executing once as alice"
+	    },
+	    "execution": {
+	      "attemptUID": "attempt-1",
+	      "executor": "alice",
+	      "startedAt": "2026-12-19T12:00:00Z",
+	      "finishedAt": "2026-12-19T12:00:01Z",
+	      "outcome": "Applied",
+	      "memberRequestUID": "member-1",
+	      "message": "applied"
+	    },
+	    "message": "applied"
+	  }
+	}`
+
+	request := ModificationRequest{}
+	if err := json.Unmarshal([]byte(document), &request); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if request.Status.Phase != ModificationRequestPhaseApplied || request.Status.Owner != "alice" {
+		t.Errorf("status = %+v, want an Applied request owned by alice", request.Status)
+	}
+	approval := request.Status.DefaultApproval
+	if approval == nil {
+		t.Fatal("defaultApproval was not decoded")
+	}
+	if approval.Policy.Namespace != "kubecube-system" || approval.Policy.Name != "map-session-abc" || approval.Policy.UID != "policy-1" {
+		t.Errorf("default approval policy = %+v", approval.Policy)
+	}
+	if approval.Tool != ToolRequestScaleWorkload || approval.Owner != "alice" || approval.Digest != "sha256:req" ||
+		approval.Message == "" || approval.At.IsZero() {
+		t.Errorf("default approval = %+v", approval)
+	}
+	if request.Status.Consent != nil || len(request.Status.Approvals) != 0 {
+		t.Errorf("default-approved request carried a human decision: consent=%+v approvals=%+v", request.Status.Consent, request.Status.Approvals)
+	}
+	if request.Status.Execution == nil || request.Status.Execution.Executor != "alice" ||
+		request.Status.Execution.Outcome != ModificationExecutionOutcomeApplied ||
+		request.Status.Execution.FinishedAt == nil || request.Status.Execution.MemberRequestUID != "member-1" {
+		t.Errorf("execution = %+v", request.Status.Execution)
+	}
+
+	copied := request.DeepCopy()
+	copied.Status.DefaultApproval.Policy.Name = "map-other"
+	copied.Status.Execution.Executor = "bob"
+	if request.Status.DefaultApproval.Policy.Name != "map-session-abc" {
+		t.Errorf("source default approval changed through the copy: %+v", request.Status.DefaultApproval)
+	}
+	if request.Status.Execution.Executor != "alice" {
+		t.Errorf("source execution changed through the copy: %+v", request.Status.Execution)
+	}
+}
+
 func TestModificationApprovalPolicyReadsTheDesignedShape(t *testing.T) {
 	document := `{
 	  "spec": {

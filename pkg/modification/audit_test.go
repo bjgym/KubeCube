@@ -209,6 +209,87 @@ func TestApprovalOrderMatchesActorAndTime(t *testing.T) {
 	}
 }
 
+func TestDefaultApprovedAuditRecordReportsNoRemainingApprovals(t *testing.T) {
+	at := metav1.NewTime(time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC))
+	started := metav1.NewTime(time.Date(2026, 12, 20, 3, 0, 1, 0, time.UTC))
+	finished := metav1.NewTime(time.Date(2026, 12, 20, 3, 0, 2, 0, time.UTC))
+	request := auditTestRequest()
+	request.Status.Phase = appv1.ModificationRequestPhaseApplied
+	request.Status.Consent = nil
+	request.Status.Escalation = nil
+	request.Status.Approvals = nil
+	// A prod request still records two authority approvers, but the standing
+	// session grant bypassed the human quorum so none are missing.
+	request.Status.RequiredAuthorityApprovers = 2
+	request.Status.DefaultApproval = &appv1.DefaultApprovalRecord{
+		Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-1"},
+		Tool:    appv1.ToolRequestScaleWorkload,
+		Owner:   "alice",
+		At:      at,
+		Digest:  "sha256:req",
+		Message: "default-approved by session policy kubecube-system/map-session-abc; executing once as alice",
+	}
+	request.Status.Execution = &appv1.ModificationExecution{
+		AttemptUID: "attempt-1", Executor: "alice", Outcome: appv1.ModificationExecutionOutcomeApplied,
+		MemberRequestUID: "member-1", Message: "applied", StartedAt: &started, FinishedAt: &finished,
+	}
+	request.Status.Message = "applied"
+
+	record := NewAuditRecord("default-approve", request)
+	if record.Event != "default-approve" || record.Phase != "Applied" || record.Owner != "alice" {
+		t.Fatalf("identity = %+v", record)
+	}
+	if record.RemainingApprovals != 0 {
+		t.Fatalf("remaining approvals = %d, want 0 for a default-approved request", record.RemainingApprovals)
+	}
+	if record.DefaultApproval == nil {
+		t.Fatal("record lost the default approval")
+	}
+	if record.DefaultApproval.Policy != (AuditRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-1"}) ||
+		record.DefaultApproval.Tool != string(appv1.ToolRequestScaleWorkload) ||
+		record.DefaultApproval.Owner != "alice" ||
+		record.DefaultApproval.At != "2026-12-20T03:00:00Z" ||
+		record.DefaultApproval.Digest != "sha256:req" ||
+		record.DefaultApproval.Message != request.Status.DefaultApproval.Message {
+		t.Fatalf("default approval = %+v", record.DefaultApproval)
+	}
+	if record.Consent != nil || len(record.Approvals) != 0 || record.Escalation != nil || record.RejectedByPolicy != nil {
+		t.Fatalf("default-approved record carried a human decision: %+v", record)
+	}
+	if record.Execution == nil || record.Execution.Executor != "alice" || record.Execution.Outcome != "Applied" ||
+		record.Execution.AttemptUID != "attempt-1" || record.Execution.MemberRequestUID != "member-1" {
+		t.Fatalf("execution = %+v", record.Execution)
+	}
+
+	record.SetAction("default-approve", "alice", 0, true, at.Time, record.RequestDigest, record.Message)
+	if record.Action == nil || record.Action.Action != "default-approve" || record.Action.Actor != "alice" ||
+		!record.Action.Recorded || record.Action.Order != 0 || record.Action.RemainingApprovals != 0 ||
+		record.Action.Digest != "sha256:req" {
+		t.Fatalf("default-approve action = %+v", record.Action)
+	}
+
+	encoded := record.JSON()
+	if !json.Valid([]byte(encoded)) {
+		t.Fatalf("record is not valid JSON: %s", encoded)
+	}
+	for _, want := range []string{
+		`"defaultApproval":{`,
+		`"policy":{"namespace":"kubecube-system","name":"map-session-abc","uid":"policy-1"}`,
+		`"owner":"alice"`,
+		`"digest":"sha256:req"`,
+		`"remainingApprovals":0`,
+	} {
+		if !strings.Contains(encoded, want) {
+			t.Fatalf("record JSON %s does not contain %s", encoded, want)
+		}
+	}
+	for _, forbidden := range []string{`"consent"`, `"approvals"`, `"escalation"`, "capacity for a release", "spec:", "data:"} {
+		if strings.Contains(encoded, forbidden) {
+			t.Fatalf("default-approved record JSON leaked %q: %s", forbidden, encoded)
+		}
+	}
+}
+
 func TestNewAuditRecordHandlesPolicyRejectionAndNil(t *testing.T) {
 	rejected := &appv1.ModificationRequest{
 		ObjectMeta: metav1.ObjectMeta{Name: "mr-policy", Namespace: "kubecube-system"},

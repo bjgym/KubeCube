@@ -114,12 +114,13 @@ var (
 	CancelChangeRequest  = &EventInfo{"ChangeRequest.Cancel", "ChangeRequest.Cancel", "changerequest"}
 
 	// ModificationRequest events (human API and agent submission).
-	CreateModificationRequest  = &EventInfo{"ModificationRequest.Create", "ModificationRequest.Create", "modificationrequest"}
-	ConsentModificationRequest = &EventInfo{"ModificationRequest.Consent", "ModificationRequest.Consent", "modificationrequest"}
-	ApproveModificationRequest = &EventInfo{"ModificationRequest.Approve", "ModificationRequest.Approve", "modificationrequest"}
-	RejectModificationRequest  = &EventInfo{"ModificationRequest.Reject", "ModificationRequest.Reject", "modificationrequest"}
-	ExecuteModificationRequest = &EventInfo{"ModificationRequest.Execute", "ModificationRequest.Execute", "modificationrequest"}
-	CancelModificationRequest  = &EventInfo{"ModificationRequest.Cancel", "ModificationRequest.Cancel", "modificationrequest"}
+	CreateModificationRequest         = &EventInfo{"ModificationRequest.Create", "ModificationRequest.Create", "modificationrequest"}
+	ConsentModificationRequest        = &EventInfo{"ModificationRequest.Consent", "ModificationRequest.Consent", "modificationrequest"}
+	DefaultApproveModificationRequest = &EventInfo{"ModificationRequest.DefaultApprove", "ModificationRequest.DefaultApprove", "modificationrequest"}
+	ApproveModificationRequest        = &EventInfo{"ModificationRequest.Approve", "ModificationRequest.Approve", "modificationrequest"}
+	RejectModificationRequest         = &EventInfo{"ModificationRequest.Reject", "ModificationRequest.Reject", "modificationrequest"}
+	ExecuteModificationRequest        = &EventInfo{"ModificationRequest.Execute", "ModificationRequest.Execute", "modificationrequest"}
+	CancelModificationRequest         = &EventInfo{"ModificationRequest.Cancel", "ModificationRequest.Cancel", "modificationrequest"}
 	// TimeoutModificationRequest is written by the modification controller when
 	// the absolute decision deadline passes without the required decisions.
 	TimeoutModificationRequest = &EventInfo{"ModificationRequest.Timeout", "ModificationRequest.Timeout", "modificationrequest"}

@@ -1,30 +1,59 @@
 # v1.9.3
 
 ## Feature
-- add human-approved, content-bound modification requests for sandbox AI
+- add human-authorized, content-bound modification requests for sandbox AI
   sessions: `request_scale_workload`, `request_set_container_image`,
   `request_restart_workload` and `request_delete_workload` submit one typed,
   single-target operation as an immutable `ModificationRequest` with a pinned
   target UID and resourceVersion, a server-generated before/after preview and
-  an optional read-only technical snapshot. Only the session owner can consent;
-  dev and staging require one approval and production requires two distinct
-  approvers; the owner's consent counts toward that total only when they hold
-  live target RBAC. The approval that reaches quorum immediately executes once as
-  that same human through Kubernetes impersonation and no agent-session group,
-  and records `Applied`, `Failed` or `Unknown`; no approval creates a grant,
-  token or direct authorization.
-- add restrictive `ModificationApprovalPolicy` objects at owner, tenant, project
-  and platform scope (default `Manual` or `Reject`, allowed-tools intersection,
-  a 1-minute to 24-hour decision timeout with the shortest policy winning),
-  default-deny deadline expiry to `TimedOut`, execution-claim expiry to
-  `Unknown`, and owner/authority queues, policy settings, typed previews,
-  collapsed technical detail and deep links in the console. Audit records the
-  complete chain — creation, consent, approvals and rejections with ledger
-  order and remaining quorum, escalation, policy rejection, execution
-  attempt/executor/result, timeout, expiry and target/RBAC refusals — and
-  `AgentTool.Call` records now also carry the matched permission UID, target,
-  argument/result digests and route-accurate tool names without logging bodies
-  or Secret content.
+  an optional read-only technical snapshot. Unless the session owner's session
+  policy default-approves the declared member and tool, only the session owner
+  can consent; dev and staging require one approval and production requires two
+  distinct approvers, and the owner's consent counts toward that total only when
+  they hold live target RBAC. The approval that reaches quorum immediately
+  executes once as that same human through Kubernetes impersonation and no
+  agent-session group, and records `Applied`, `Failed` or `Unknown`; no approval
+  or default approval creates a grant, token or direct authorization.
+- add session-scoped owner default approval for modification requests: a session
+  owner manages one `ModificationApprovalPolicy` per session (`spec.scope:
+  session`, owner and UID-bound `sessionRef`) and may list up to 32
+  `defaultApprovedMembers` — declared group members pinned by cluster,
+  namespace, kind, name and UID, with request-only tools. A matching submission
+  (exact tool, member and target UID, still a declared group member, owner still
+  holding live member RBAC) skips owner consent and the authority quorum, starts
+  `Executing` and executes immediately once as the session owner in every
+  environment with live checks; stale UID, membership or owner RBAC is refused
+  before a request exists, guardrail `Reject` and excluded tools still win,
+  pending requests are not retroactively approved, and replay never re-executes.
+  `status.defaultApproval` records the
+  policy, tool, owner, time and digest; a matching request has no consent,
+  approval ledger or human actions.
+- replace the owner scope with session scope and make tenant, project and
+  platform policies administrator guardrails: `ModificationApprovalPolicy`
+  keeps `defaultAction` (`Manual` or `Reject`), an allowed-tools intersection
+  and a 1-minute to 24-hour decision timeout (the 15-minute platform default is
+  never extended), with `Reject` winning, default-deny deadline expiry to
+  `TimedOut` and execution-claim expiry to `Unknown`. Session policies alone may
+  carry default-approved members; guardrails cannot list them, and session
+  owner/sessionRef are immutable. The policy API lists only policies the caller
+  may manage and validates session ownership, live declared membership, member
+  UIDs and owner RBAC when a session policy is saved.
+- move policy management out of 审批: the console's manager-only `策略` tab holds
+  tenant, project and platform guardrails, while each owned session row in a
+  resource group has an `审批策略` action for that session's default action,
+  timeout, allowed tools and default-approved members; ordinary owners reach
+  resource groups and their modification queue. Queue rows and details carry a
+  distinct `默认审批通过` badge with policy, owner/executor and tool, suppress
+  consent/approve/reject/cancel controls and human approval progress, and show
+  the `Executing` or terminal state. Audit records the complete chain — creation,
+  consent, approvals and rejections with ledger order and remaining quorum,
+  escalation, policy rejection, an explicit `ModificationRequest.DefaultApprove`
+  event with policy/owner/digest and its single execution, execution
+  attempt/executor/result, timeout, expiry and target/RBAC refusals — and policy
+  mutations record the full spec plus a session policy's namespace, name and
+  UID. `AgentTool.Call` records now also carry the matched permission UID,
+  target, argument/result digests and route-accurate tool names without logging
+  bodies or Secret content.
 - add the `agent_environment` session capability so an AI using a resource
   group's MCP session can use that group's isolated agent environment: both AI
   presets, the built-in readonly/sandbox defaults and namespace-grain sessions
@@ -978,7 +1007,7 @@
 
 ## BugFix
 - add repeat ingress domain suffix identification [#129](https://github.com/kubecube-io/KubeCube/pull/129)
-- Fix get assigned resource [#128](Fix get assigned resource)
+- Fix get assigned resource [#128](https://github.com/kubecube-io/KubeCube/pull/128)
 - Fix audit outbound [#125](https://github.com/kubecube-io/KubeCube/pull/125)
 - Fix filter body [#121](https://github.com/kubecube-io/KubeCube/pull/121)
 - fix resource quota populate [#117](https://github.com/kubecube-io/KubeCube/pull/117)

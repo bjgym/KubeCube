@@ -65,6 +65,18 @@ type AuditEscalation struct {
 	At     string `json:"at"`
 }
 
+// AuditDefaultApproval is the standing session-policy pre-approval that
+// replaced owner consent and the authority ledger. The owner it names is also
+// the single executor of the member write.
+type AuditDefaultApproval struct {
+	Policy  AuditRef `json:"policy"`
+	Tool    string   `json:"tool,omitempty"`
+	Owner   string   `json:"owner,omitempty"`
+	At      string   `json:"at,omitempty"`
+	Digest  string   `json:"digest,omitempty"`
+	Message string   `json:"message,omitempty"`
+}
+
 // AuditAction is the decision or state transition this event records.
 //
 // Order is the 1-based position in the authority approval ledger. For an
@@ -103,38 +115,39 @@ type AuditExecution struct {
 // requester, the owner and the authority who executed the write. It contains
 // decisions, references and digests; never object content or Secret data.
 type AuditRecord struct {
-	Event                      string           `json:"event"`
-	RequestID                  string           `json:"requestId"`
-	RequestNamespace           string           `json:"requestNamespace,omitempty"`
-	Phase                      string           `json:"phase,omitempty"`
-	Outcome                    string           `json:"outcome,omitempty"`
-	Actor                      string           `json:"actor,omitempty"`
-	Owner                      string           `json:"owner,omitempty"`
-	Environment                string           `json:"environment,omitempty"`
-	SessionUID                 string           `json:"sessionUID,omitempty"`
-	SessionName                string           `json:"sessionName,omitempty"`
-	GroupUID                   string           `json:"groupUID,omitempty"`
-	GroupName                  string           `json:"groupName,omitempty"`
-	Tool                       string           `json:"tool,omitempty"`
-	Target                     AuditTarget      `json:"target"`
-	ArgsDigest                 string           `json:"argsDigest,omitempty"`
-	RequestDigest              string           `json:"requestDigest,omitempty"`
-	IdempotencyKey             string           `json:"idempotencyKey,omitempty"`
-	RequestedTimeout           string           `json:"requestedTimeout,omitempty"`
-	DecisionDeadline           string           `json:"decisionDeadline,omitempty"`
-	RequiredAuthorityApprovers int              `json:"requiredAuthorityApprovers,omitempty"`
-	RemainingApprovals         int              `json:"remainingApprovals"`
-	Approvals                  []AuditApproval  `json:"approvals,omitempty"`
-	Consent                    *AuditConsent    `json:"consent,omitempty"`
-	Action                     *AuditAction     `json:"action,omitempty"`
-	Escalation                 *AuditEscalation `json:"escalation,omitempty"`
-	Policies                   []AuditRef       `json:"policies,omitempty"`
-	RejectedByPolicy           *AuditRef        `json:"rejectedByPolicy,omitempty"`
-	SnapshotRef                *AuditRef        `json:"snapshotRef,omitempty"`
-	Execution                  *AuditExecution  `json:"execution,omitempty"`
-	RefusalStage               string           `json:"refusalStage,omitempty"`
-	Reason                     string           `json:"reason,omitempty"`
-	Message                    string           `json:"message,omitempty"`
+	Event                      string                `json:"event"`
+	RequestID                  string                `json:"requestId"`
+	RequestNamespace           string                `json:"requestNamespace,omitempty"`
+	Phase                      string                `json:"phase,omitempty"`
+	Outcome                    string                `json:"outcome,omitempty"`
+	Actor                      string                `json:"actor,omitempty"`
+	Owner                      string                `json:"owner,omitempty"`
+	Environment                string                `json:"environment,omitempty"`
+	SessionUID                 string                `json:"sessionUID,omitempty"`
+	SessionName                string                `json:"sessionName,omitempty"`
+	GroupUID                   string                `json:"groupUID,omitempty"`
+	GroupName                  string                `json:"groupName,omitempty"`
+	Tool                       string                `json:"tool,omitempty"`
+	Target                     AuditTarget           `json:"target"`
+	ArgsDigest                 string                `json:"argsDigest,omitempty"`
+	RequestDigest              string                `json:"requestDigest,omitempty"`
+	IdempotencyKey             string                `json:"idempotencyKey,omitempty"`
+	RequestedTimeout           string                `json:"requestedTimeout,omitempty"`
+	DecisionDeadline           string                `json:"decisionDeadline,omitempty"`
+	RequiredAuthorityApprovers int                   `json:"requiredAuthorityApprovers,omitempty"`
+	RemainingApprovals         int                   `json:"remainingApprovals"`
+	Approvals                  []AuditApproval       `json:"approvals,omitempty"`
+	Consent                    *AuditConsent         `json:"consent,omitempty"`
+	Action                     *AuditAction          `json:"action,omitempty"`
+	Escalation                 *AuditEscalation      `json:"escalation,omitempty"`
+	DefaultApproval            *AuditDefaultApproval `json:"defaultApproval,omitempty"`
+	Policies                   []AuditRef            `json:"policies,omitempty"`
+	RejectedByPolicy           *AuditRef             `json:"rejectedByPolicy,omitempty"`
+	SnapshotRef                *AuditRef             `json:"snapshotRef,omitempty"`
+	Execution                  *AuditExecution       `json:"execution,omitempty"`
+	RefusalStage               string                `json:"refusalStage,omitempty"`
+	Reason                     string                `json:"reason,omitempty"`
+	Message                    string                `json:"message,omitempty"`
 }
 
 // NewAuditRecord captures the immutable and ledger facts of one request. The
@@ -197,6 +210,16 @@ func NewAuditRecord(event string, request *appv1.ModificationRequest) AuditRecor
 	}
 	if escalation := request.Status.Escalation; escalation != nil {
 		record.Escalation = &AuditEscalation{Reason: escalation.Reason, At: auditTime(escalation.At.Time)}
+	}
+	if approval := request.Status.DefaultApproval; approval != nil {
+		record.DefaultApproval = &AuditDefaultApproval{
+			Policy:  auditRef(&approval.Policy),
+			Tool:    string(approval.Tool),
+			Owner:   approval.Owner,
+			At:      auditTime(approval.At.Time),
+			Digest:  approval.Digest,
+			Message: approval.Message,
+		}
 	}
 	if len(request.Status.Policies) > 0 {
 		record.Policies = make([]AuditRef, 0, len(request.Status.Policies))
@@ -293,6 +316,9 @@ func auditRemainingApprovals(request *appv1.ModificationRequest) int {
 	// The count says how much authority quorum was still missing when the event
 	// happened, including when the action ended the request (a rejection or
 	// cancellation before quorum). A completed quorum is always zero.
+	if request.Status.DefaultApproval != nil {
+		return 0
+	}
 	remaining := required - len(request.Status.Approvals)
 	if remaining < 0 {
 		return 0

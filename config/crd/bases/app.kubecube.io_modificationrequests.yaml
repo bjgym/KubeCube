@@ -387,6 +387,82 @@ spec:
                   all pre-execution approval stages.
                 format: date-time
                 type: string
+              defaultApproval:
+                description: 'DefaultApproval records a session-policy pre-approval.
+                  It replaces the owner consent and authority ledger: the request
+                  starts with its single execution claim and is executed as the owner.
+                  It is never set together with Consent or Approvals.'
+                properties:
+                  at:
+                    description: At is when the platform applied the standing approval.
+                    format: date-time
+                    type: string
+                  digest:
+                    description: Digest is the immutable request digest the standing
+                      approval was applied to.
+                    type: string
+                  message:
+                    description: Message explains the automatic approval.
+                    type: string
+                  owner:
+                    description: Owner is the session owner who granted the standing
+                      approval and executes the one member write.
+                    type: string
+                  policy:
+                    description: Policy is the session policy that supplied the pre-approval.
+                    properties:
+                      name:
+                        description: Name of the object.
+                        type: string
+                      namespace:
+                        description: Namespace the object lives in.
+                        type: string
+                      uid:
+                        description: UID of the object.
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - uid
+                    type: object
+                  tool:
+                    description: Tool is the request-only tool the policy pre-approved.
+                    enum:
+                    - list_group_resources
+                    - list_permissions
+                    - describe_group
+                    - request_permission
+                    - get_request
+                    - list_requests
+                    - await_request
+                    - cancel_request
+                    - get_resource
+                    - list_resources
+                    - get_events
+                    - get_logs
+                    - render_member
+                    - validate_change
+                    - list_chart_versions
+                    - resource_apply
+                    - resource_delete
+                    - pod_exec
+                    - sandbox_apply
+                    - sandbox_rollback
+                    - run_smoke_test
+                    - destroy_sandbox
+                    - propose_change
+                    - request_scale_workload
+                    - request_set_container_image
+                    - request_restart_workload
+                    - request_delete_workload
+                    - agent_environment
+                    type: string
+                required:
+                - at
+                - owner
+                - policy
+                - tool
+                type: object
               environment:
                 description: Environment is the strictest target environment recorded
                   at creation.

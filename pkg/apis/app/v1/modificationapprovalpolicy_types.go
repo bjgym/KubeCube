@@ -19,11 +19,13 @@ package v1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // ModificationPolicyScope is the scope a modification approval policy governs.
-// +kubebuilder:validation:Enum=owner;tenant;project;platform
+// A session policy belongs to one AgentSession and is managed by its owner; the
+// other scopes are administrator guardrails that only tighten requests.
+// +kubebuilder:validation:Enum=session;tenant;project;platform
 type ModificationPolicyScope string
 
 const (
-	ModificationPolicyScopeOwner    ModificationPolicyScope = "owner"
+	ModificationPolicyScopeSession  ModificationPolicyScope = "session"
 	ModificationPolicyScopeTenant   ModificationPolicyScope = "tenant"
 	ModificationPolicyScopeProject  ModificationPolicyScope = "project"
 	ModificationPolicyScopePlatform ModificationPolicyScope = "platform"
@@ -31,7 +33,8 @@ const (
 
 // ModificationPolicyDefaultAction is what happens when nobody explicitly acts.
 // "Manual" still means deny by inaction; "Reject" makes that denial immediate
-// and records the policy identity. Neither value can approve automatically.
+// and records the policy identity. A session policy may additionally list
+// default-approved members, whose matching requests execute once as the owner.
 // +kubebuilder:validation:Enum=Manual;Reject
 type ModificationPolicyDefaultAction string
 
@@ -40,16 +43,47 @@ const (
 	ModificationPolicyDefaultActionReject ModificationPolicyDefaultAction = "Reject"
 )
 
-// ModificationApprovalPolicySpec is a restrictive standing policy for
-// modification requests. Applicable policies combine conservatively: Reject
-// wins, allowed tools intersect and the shortest timeout wins.
+// ModificationDefaultApproval is one declared group member an owner has
+// pre-approved for specific modification tools in one session. The UID binds
+// the approval to the object instance; a replacement object needs a new grant.
+type ModificationDefaultApproval struct {
+	// Cluster is the member cluster the target lives in.
+	Cluster string `json:"cluster"`
+
+	// Namespace is the target's namespace.
+	Namespace string `json:"namespace"`
+
+	// Kind is the target's workload kind.
+	Kind string `json:"kind"`
+
+	// Name is the target's name.
+	Name string `json:"name"`
+
+	// UID is the target object's UID.
+	UID string `json:"uid"`
+
+	// Tools are the request-only modification tools this member is
+	// default-approved for.
+	Tools []ToolName `json:"tools"`
+}
+
+// ModificationApprovalPolicySpec is a standing policy for modification
+// requests. Administrator policies only restrict; applicable policies combine
+// conservatively: Reject wins, allowed tools intersect and the shortest
+// timeout wins. A session policy can additionally pre-approve selected declared
+// group members for selected request tools.
 type ModificationApprovalPolicySpec struct {
 	// Scope is the level at which this policy applies.
 	Scope ModificationPolicyScope `json:"scope"`
 
-	// Owner is the platform user governed when Scope is owner.
+	// Owner is the session owner when Scope is session.
 	// +optional
 	Owner string `json:"owner,omitempty"`
+
+	// SessionRef names the AgentSession this policy belongs to when Scope is
+	// session. The UID binds it to that instance, not to a recreated name.
+	// +optional
+	SessionRef *ObjectRef `json:"sessionRef,omitempty"`
 
 	// Tenant is the tenant name governed when Scope is tenant.
 	// +optional
@@ -74,6 +108,13 @@ type ModificationApprovalPolicySpec struct {
 	// the platform catalogue remains the outer allowlist.
 	// +optional
 	AllowedTools []ToolName `json:"allowedTools,omitempty"`
+
+	// DefaultApprovedMembers are declared group members whose matching
+	// modification requests skip human approval and execute once as the session
+	// owner. Only a session policy may carry them, and a policy with
+	// DefaultAction Reject cannot also list default-approved members.
+	// +optional
+	DefaultApprovedMembers []ModificationDefaultApproval `json:"defaultApprovedMembers,omitempty"`
 }
 
 // +kubebuilder:webhook:path=/validate-app-kubecube-io-v1-modificationapprovalpolicy,mutating=false,failurePolicy=fail,groups=app.kubecube.io,resources=modificationapprovalpolicies,verbs=create;update,versions=v1,name=vmodificationapprovalpolicy.app.kubecube.io,sideEffects=None,admissionReviewVersions=v1

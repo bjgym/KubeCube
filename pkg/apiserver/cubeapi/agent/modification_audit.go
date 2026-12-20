@@ -297,6 +297,51 @@ func sendModificationCreate(c *gin.Context, request *appv1.ModificationRequest, 
 	sendDetachedModificationEvent(event)
 }
 
+// sendModificationDefaultApprove records the session policy's standing
+// approval together with the one execution it claimed. It replaces the human
+// final-approval event: the owner pre-authorized this member, but the owner is
+// still the executor, and the record carries both the policy reference and the
+// attempt/outcome.
+func sendModificationDefaultApprove(c *gin.Context, request *appv1.ModificationRequest, session *appv1.AgentSession) {
+	if request == nil || session == nil || request.Status.DefaultApproval == nil {
+		return
+	}
+	record := modification.NewAuditRecord("default-approve", request)
+	record.Actor = request.Status.DefaultApproval.Owner
+	record.Outcome = modificationAuditOutcome(request.Status.Phase)
+	at := request.Status.DefaultApproval.At.Time
+	if at.IsZero() {
+		at = time.Now()
+	}
+	digest := request.Status.DefaultApproval.Digest
+	if digest == "" {
+		digest = request.Spec.RequestDigest
+	}
+	record.SetAction("default-approve", record.Actor, 0, true, at, digest, request.Status.Message)
+	event := &auditmw.Event{
+		EventName:         auditutils.DefaultApproveModificationRequest.EventName,
+		EventType:         constants.EventTypeAgentCall,
+		RequestMethod:     http.MethodPost,
+		ResponseStatus:    http.StatusAccepted,
+		Url:               "/api/v1/cube/agent/modification-requests",
+		SessionUID:        record.SessionUID,
+		GroupUID:          record.GroupUID,
+		RequestID:         request.Name,
+		Tool:              record.Tool,
+		Decision:          "approve",
+		ArgsHash:          record.ArgsDigest,
+		Result:            string(request.Status.Phase),
+		RequestParameters: record.JSON(),
+		ResourceReports:   []auditmw.Resource{{ResourceType: "modificationrequest", ResourceName: request.Name}},
+	}
+	if c != nil && c.Request != nil {
+		event.Url = c.Request.URL.Path
+		event.SourceIpAddress = c.ClientIP()
+		event.UserAgent = c.Request.UserAgent()
+	}
+	sendDetachedModificationEvent(event)
+}
+
 // auditModificationDecision records one successful consent, approval, rejection,
 // cancellation or final execution. The final approval and its execution are one
 // record: the approver, ledger position, digest and the attempt/executor/outcome
@@ -416,18 +461,21 @@ func (h *Handler) auditModificationDecision(c *gin.Context, event *auditutils.Ev
 // action or refusal. Policy specs are configuration, not Secret content, so
 // the changed restriction can be reconstructed from the audit record.
 type modificationPolicyAudit struct {
-	Event     string                                `json:"event"`
-	Actor     string                                `json:"actor,omitempty"`
-	Policy    string                                `json:"policy,omitempty"`
-	Namespace string                                `json:"namespace,omitempty"`
-	UID       string                                `json:"uid,omitempty"`
-	Scope     string                                `json:"scope,omitempty"`
-	Owner     string                                `json:"owner,omitempty"`
-	Tenant    string                                `json:"tenant,omitempty"`
-	Project   string                                `json:"project,omitempty"`
-	Spec      *appv1.ModificationApprovalPolicySpec `json:"spec,omitempty"`
-	Outcome   string                                `json:"outcome,omitempty"`
-	Reason    string                                `json:"reason,omitempty"`
+	Event            string                                `json:"event"`
+	Actor            string                                `json:"actor,omitempty"`
+	Policy           string                                `json:"policy,omitempty"`
+	Namespace        string                                `json:"namespace,omitempty"`
+	UID              string                                `json:"uid,omitempty"`
+	Scope            string                                `json:"scope,omitempty"`
+	Owner            string                                `json:"owner,omitempty"`
+	SessionNamespace string                                `json:"sessionNamespace,omitempty"`
+	SessionName      string                                `json:"sessionName,omitempty"`
+	SessionUID       string                                `json:"sessionUID,omitempty"`
+	Tenant           string                                `json:"tenant,omitempty"`
+	Project          string                                `json:"project,omitempty"`
+	Spec             *appv1.ModificationApprovalPolicySpec `json:"spec,omitempty"`
+	Outcome          string                                `json:"outcome,omitempty"`
+	Reason           string                                `json:"reason,omitempty"`
 }
 
 // auditPolicyMutation records a policy create/update/delete or a refused
@@ -447,6 +495,11 @@ func auditPolicyMutation(c *gin.Context, event *auditutils.EventInfo, caller, ac
 		payload.UID = string(policy.UID)
 		payload.Scope = string(policy.Spec.Scope)
 		payload.Owner = policy.Spec.Owner
+		if policy.Spec.SessionRef != nil {
+			payload.SessionNamespace = policy.Spec.SessionRef.Namespace
+			payload.SessionName = policy.Spec.SessionRef.Name
+			payload.SessionUID = policy.Spec.SessionRef.UID
+		}
 		payload.Tenant = policy.Spec.Tenant
 		payload.Project = policy.Spec.Project
 		spec := policy.Spec.DeepCopy()

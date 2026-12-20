@@ -37,6 +37,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
@@ -311,7 +312,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 	}
 	owner := session.Spec.Owner.User
 	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
-		Owner: owner, Tenant: targetScope.Tenant, Project: targetScope.Project,
+		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(tool, resolution) {
 		// A policy that prohibits the tool refuses the submission before any
@@ -350,6 +351,25 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 	}})
 	if target.UID == "" || target.ResourceVersion == "" {
 		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
+		return
+	}
+	autoMatch, err := resolveDefaultApproval(ctx, &session, tool, &target, object, resolution)
+	if err != nil {
+		chain := audit.ChainFrom(c)
+		details := map[string]interface{}{
+			"event":   "deny",
+			"stage":   "default-approval",
+			"outcome": "refused",
+			"actor":   "agent:" + session.Name,
+			"owner":   owner,
+			"tool":    string(tool),
+			"reason":  modificationFailureReason(err),
+		}
+		if chain.Target != nil {
+			details["target"] = chain.Target
+		}
+		c = audit.SetChain(c, audit.Chain{Details: details})
+		failModificationSubmit(c, err)
 		return
 	}
 	preview, err := modification.BuildPreview(tool, operation, target, object, name)
@@ -402,6 +422,9 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		cleanupModificationSnapshot(ctx, cli, snapshotRef, nil)
 		fail(c, http.StatusInternalServerError, "hashing the modification request: %s", err.Error())
 		return
+	}
+	if autoMatch != nil {
+		applyDefaultApprovalStatus(&status, autoMatch, tool, owner, requestDigest, metav1.Now())
 	}
 
 	request := &appv1.ModificationRequest{
@@ -464,6 +487,23 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 	record := modificationCreationRecord(request, &session)
 	setModificationSubmitChain(c, request, &session, record)
 	sendModificationCreate(c, request, &session)
+	if autoMatch != nil {
+		result := executeModificationRequest(request)
+		finished, finishErr := finishModificationExecution(request, result)
+		if finishErr != nil {
+			clog.Warn("modification request %s/%s: recording default-approved execution result: %v", request.Namespace, request.Name, finishErr)
+			latest := &appv1.ModificationRequest{}
+			if getErr := cli.Direct().Get(ctx, types.NamespacedName{Namespace: request.Namespace, Name: request.Name}, latest); getErr == nil {
+				request = latest
+			}
+		} else if finished != nil {
+			request = finished
+		}
+		requestregistry.Notify(request.Name)
+		finalRecord := modificationCreationRecord(request, &session)
+		setModificationSubmitChain(c, request, &session, finalRecord)
+		sendModificationDefaultApprove(c, request, &session)
+	}
 	succeedAccepted(c, requestregistry.ReceiptOfModificationRequest(request))
 }
 
@@ -541,16 +581,35 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 	}
 	owner := session.Spec.Owner.User
 	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
-		Owner: owner, Tenant: targetScope.Tenant, Project: targetScope.Project,
+		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(typeName, resolution) {
 		return nil, modFail(http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", typeName)
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
 	status := initialModificationStatus(existing.CreationTimestamp.Time, owner, environment, resolution, existing.Spec.RequestedTimeout)
+	if !resolution.Reject && len(resolution.DefaultApprovals) > 0 {
+		targetObject, err := resolveModificationTarget(ctx, target.Cluster, &target)
+		if err != nil {
+			return nil, modFail(http.StatusConflict, "reading the default-approved target before initializing the request: %s", err.Error())
+		}
+		autoMatch, err := resolveDefaultApproval(ctx, session, typeName, &target, targetObject, resolution)
+		if err != nil {
+			return nil, err
+		}
+		if autoMatch != nil {
+			applyDefaultApprovalStatus(&status, autoMatch, typeName, owner, existing.Spec.RequestDigest, metav1.NewTime(time.Now()))
+		}
+	}
 
 	var initialized *appv1.ModificationRequest
+	// owned is true only when this invocation wrote the status. An initializer
+	// that adopted another invocation's Executing claim must not execute it:
+	// the winner owns that attempt, and the controller lease covers a winner
+	// that disappeared before recording a result.
+	owned := false
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		owned = false
 		current := &appv1.ModificationRequest{}
 		if err := cli.Direct().Get(ctx, types.NamespacedName{Namespace: existing.Namespace, Name: existing.Name}, current); err != nil {
 			return err
@@ -567,10 +626,29 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 			return err
 		}
 		initialized = current.DeepCopy()
+		owned = true
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	// A default-approved request left without status by a crashed initializer
+	// is recovered with its execution claim; perform that one execution now so
+	// retry does not strand a valid standing approval in Executing.
+	if owned && initialized != nil && initialized.Status.Phase == appv1.ModificationRequestPhaseExecuting &&
+		initialized.Status.DefaultApproval != nil {
+		result := executeModificationRequest(initialized)
+		finished, finishErr := finishModificationExecution(initialized, result)
+		if finishErr != nil {
+			clog.Warn("recovering default-approved modification %s/%s: recording execution result: %v", initialized.Namespace, initialized.Name, finishErr)
+			sendModificationDefaultApprove(nil, initialized, session)
+			return initialized, nil
+		}
+		if finished != nil {
+			sendModificationDefaultApprove(nil, finished, session)
+			return finished, nil
+		}
+		sendModificationDefaultApprove(nil, initialized, session)
 	}
 	return initialized, nil
 }

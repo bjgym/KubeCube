@@ -37,6 +37,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 )
 
@@ -517,13 +518,21 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 		result.Message = "TARGET_CHANGED: the target UID or resourceVersion no longer matches the approved request"
 		return result
 	}
+	if request.Status.DefaultApproval != nil && object.GetLabels()[resourcegroup.Label] != request.Spec.GroupRef.UID {
+		result.Message = "TARGET_CHANGED: the default-approved target is no longer a declared member of the request's resource group"
+		return result
+	}
 	allowed, err := targetRBAC(ctx, target.Cluster, executor, request.Spec.Operation.Tool, target.Kind, target.Namespace)
 	if err != nil {
 		result.Message = "live executor RBAC could not be checked: " + err.Error()
 		return result
 	}
 	if !allowed {
-		result.Message = "the final approver no longer holds live modification RBAC for this operation"
+		if request.Status.DefaultApproval != nil {
+			result.Message = "the default approval's session owner no longer holds live modification RBAC for this operation"
+		} else {
+			result.Message = "the final approver no longer holds live modification RBAC for this operation"
+		}
 		return result
 	}
 

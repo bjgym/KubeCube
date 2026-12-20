@@ -90,6 +90,54 @@ func claim(request *appv1.ModificationRequest, executor string) {
 	}
 }
 
+func validSessionApprovalPolicy() *appv1.ModificationApprovalPolicy {
+	return &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-session-abc", Namespace: "kubecube-system", UID: "policy-uid-1"},
+		Spec: appv1.ModificationApprovalPolicySpec{
+			Scope: appv1.ModificationPolicyScopeSession,
+			Owner: "alice",
+			SessionRef: &appv1.ObjectRef{
+				Namespace: "shop", Name: "sess-1", UID: "session-uid",
+			},
+			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{
+				{
+					Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "target-uid",
+					Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+				},
+			},
+		},
+	}
+}
+
+// autoApproveRequest turns a pending request into the initial status a session
+// policy's standing approval writes: Executing with the single execution claim
+// owned by the session owner and no human decisions.
+func autoApproveRequest(request *appv1.ModificationRequest, policyName, policyUID, owner string) {
+	now := metav1.Now()
+	request.Status.Phase = appv1.ModificationRequestPhaseExecuting
+	request.Status.DefaultApproval = &appv1.DefaultApprovalRecord{
+		Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: policyName, UID: policyUID},
+		Tool:    request.Spec.Operation.Tool,
+		Owner:   owner,
+		At:      now,
+		Digest:  request.Spec.RequestDigest,
+		Message: "default-approved by session policy kubecube-system/" + policyName + "; executing once as " + owner,
+	}
+	request.Status.Execution = &appv1.ModificationExecution{
+		AttemptUID: "attempt-auto-1", Executor: owner, StartedAt: &now,
+	}
+	request.Status.Message = request.Status.DefaultApproval.Message
+	request.Status.Policies = []appv1.ObjectRef{
+		{Namespace: "kubecube-system", Name: policyName, UID: policyUID},
+	}
+}
+
+func defaultApprovedRequest(environment appv1.Environment, required int) *appv1.ModificationRequest {
+	request := validModificationRequest(environment, required)
+	autoApproveRequest(request, "map-session-abc", "policy-uid-1", "alice")
+	return request
+}
+
 func TestValidateModificationRequestCreate(t *testing.T) {
 	valid := validModificationRequest(appv1.EnvironmentProd, 2)
 	if err := ValidateModificationRequest(valid); err != nil {
@@ -308,6 +356,381 @@ func TestSpecAndLedgerAreImmutable(t *testing.T) {
 	removed.Status.Approvals = nil
 	if err := ValidateModificationRequestUpdate(first, removed); err == nil {
 		t.Fatal("removing an approval must be refused")
+	}
+}
+
+func TestValidateModificationRequestAcceptsInitialDefaultApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		environment appv1.Environment
+		required    int
+	}{
+		{"dev", appv1.EnvironmentDev, 1},
+		{"prod", appv1.EnvironmentProd, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := defaultApprovedRequest(tc.environment, tc.required)
+			if err := ValidateModificationRequest(request); err != nil {
+				t.Fatalf("initial default-approved request refused: %v", err)
+			}
+
+			// The API creates the record first and writes this status next, so
+			// the empty-status create and the initial status update must both
+			// accept the exact same shape.
+			fresh := request.DeepCopy()
+			fresh.Status = appv1.ModificationRequestStatus{}
+			if err := ValidateModificationRequest(fresh); err != nil {
+				t.Fatalf("fresh record with a default-approved status refused: %v", err)
+			}
+			if err := ValidateModificationRequestUpdate(fresh, request.DeepCopy()); err != nil {
+				t.Fatalf("initial status update with a default approval refused: %v", err)
+			}
+
+			// A guardrail policy recorded alongside the session policy is fine;
+			// the default approval only has to name one of the recorded policies.
+			guarded := request.DeepCopy()
+			guarded.Status.Policies = append([]appv1.ObjectRef{
+				{Namespace: "kubecube-system", Name: "map-platform-allow", UID: "policy-uid-platform"},
+			}, guarded.Status.Policies...)
+			if err := ValidateModificationRequest(guarded); err != nil {
+				t.Fatalf("default approval with a guardrail policy refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateModificationRequestRejectsMalformedDefaultApproval(t *testing.T) {
+	now := metav1.Now()
+	base := func() *appv1.ModificationRequest {
+		return defaultApprovedRequest(appv1.EnvironmentDev, 1)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*appv1.ModificationRequest)
+	}{
+		{"Executing without default approval", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval = nil
+		}},
+		{"pending with default approval", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhasePendingUser
+		}},
+		{"rejected with default approval", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhaseRejected
+			r.Status.RejectedByPolicy = &appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-platform-deny", UID: "policy-uid-deny"}
+			r.Status.Message = "rejected by policy"
+		}},
+		{"applied at creation", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhaseApplied
+		}},
+		{"failed at creation", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhaseFailed
+		}},
+		{"unknown at creation", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhaseUnknown
+		}},
+		{"timed out at creation", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhaseTimedOut
+		}},
+		{"cancelled at creation", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhaseCancelled
+		}},
+		{"PendingAuthority at creation", func(r *appv1.ModificationRequest) {
+			r.Status.Phase = appv1.ModificationRequestPhasePendingAuthority
+		}},
+		{"default approval without execution claim", func(r *appv1.ModificationRequest) {
+			r.Status.Execution = nil
+		}},
+		{"execution missing attempt UID", func(r *appv1.ModificationRequest) {
+			r.Status.Execution.AttemptUID = ""
+		}},
+		{"execution missing executor", func(r *appv1.ModificationRequest) {
+			r.Status.Execution.Executor = ""
+		}},
+		{"execution missing start time", func(r *appv1.ModificationRequest) {
+			r.Status.Execution.StartedAt = nil
+		}},
+		{"execution already finished", func(r *appv1.ModificationRequest) {
+			r.Status.Execution.FinishedAt = &now
+		}},
+		{"execution already has an outcome", func(r *appv1.ModificationRequest) {
+			r.Status.Execution.Outcome = appv1.ModificationExecutionOutcomeApplied
+		}},
+		{"executor differs from default approver", func(r *appv1.ModificationRequest) {
+			r.Status.Execution.Executor = "bob"
+		}},
+		{"default approval tool mismatch", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Tool = appv1.ToolRequestDeleteWorkload
+		}},
+		{"default approval tool not request-only", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Tool = appv1.ToolResourceApply
+		}},
+		{"default approval digest mismatch", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Digest = "sha256:other"
+		}},
+		{"default approval digest missing", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Digest = ""
+		}},
+		{"default approval owner mismatch", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Owner = "bob"
+		}},
+		{"default approval owner missing", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Owner = ""
+		}},
+		{"default approval time missing", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.At = metav1.Time{}
+		}},
+		{"default approval policy missing UID", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Policy.UID = ""
+		}},
+		{"default approval policy missing namespace", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Policy.Namespace = ""
+		}},
+		{"default approval policy missing name", func(r *appv1.ModificationRequest) {
+			r.Status.DefaultApproval.Policy.Name = ""
+		}},
+		{"default approval policy not among recorded policies", func(r *appv1.ModificationRequest) {
+			r.Status.Policies = []appv1.ObjectRef{{Namespace: "kubecube-system", Name: "map-other", UID: "policy-other"}}
+		}},
+		{"recorded policies missing", func(r *appv1.ModificationRequest) {
+			r.Status.Policies = nil
+		}},
+		{"message missing", func(r *appv1.ModificationRequest) {
+			r.Status.Message = ""
+		}},
+		{"owner consent recorded", func(r *appv1.ModificationRequest) {
+			r.Status.Consent = &appv1.ConsentRecord{User: "alice", Decision: appv1.ConsentDecisionApprove, At: now, Digest: r.Spec.RequestDigest}
+		}},
+		{"authority approval recorded", func(r *appv1.ModificationRequest) {
+			r.Status.Approvals = []appv1.ApprovalRecord{{User: "bob", At: now, Digest: r.Spec.RequestDigest}}
+		}},
+		{"escalation recorded", func(r *appv1.ModificationRequest) {
+			r.Status.Escalation = &appv1.EscalationRecord{Reason: "InsufficientAuthority", At: now}
+		}},
+		{"policy rejection recorded", func(r *appv1.ModificationRequest) {
+			r.Status.RejectedByPolicy = &appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-deny", UID: "policy-uid-deny"}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request := base()
+			tc.mutate(request)
+			if err := ValidateModificationRequest(request); err == nil {
+				t.Fatal("ValidateModificationRequest accepted a malformed default-approved status")
+			}
+			fresh := base()
+			fresh.Status = appv1.ModificationRequestStatus{}
+			if err := ValidateModificationRequestUpdate(fresh, request); err == nil {
+				t.Fatal("initial status update accepted a malformed default-approved status")
+			}
+		})
+	}
+}
+
+func TestValidateModificationRequestDefaultApprovalTransitions(t *testing.T) {
+	executing := defaultApprovedRequest(appv1.EnvironmentDev, 1)
+	if err := ValidateModificationRequest(executing); err != nil {
+		t.Fatalf("initial default-approved request refused: %v", err)
+	}
+
+	if err := ValidateModificationRequestUpdate(executing, executing.DeepCopy()); err != nil {
+		t.Fatalf("unchanged Executing default-approved status refused: %v", err)
+	}
+
+	finish := func(phase appv1.ModificationRequestPhase, outcome appv1.ModificationExecutionOutcome, message string) *appv1.ModificationRequest {
+		finishedAt := metav1.Now()
+		request := executing.DeepCopy()
+		request.Status.Phase = phase
+		request.Status.Execution.FinishedAt = &finishedAt
+		request.Status.Execution.Outcome = outcome
+		request.Status.Execution.Message = message
+		request.Status.Message = message
+		return request
+	}
+	applied := finish(appv1.ModificationRequestPhaseApplied, appv1.ModificationExecutionOutcomeApplied, "the write was accepted")
+	if err := ValidateModificationRequestUpdate(executing, applied); err != nil {
+		t.Fatalf("Executing -> Applied refused: %v", err)
+	}
+	failed := finish(appv1.ModificationRequestPhaseFailed, appv1.ModificationExecutionOutcomeFailed, "the write definitely failed")
+	if err := ValidateModificationRequestUpdate(executing, failed); err != nil {
+		t.Fatalf("Executing -> Failed refused: %v", err)
+	}
+	unknown := finish(appv1.ModificationRequestPhaseUnknown, appv1.ModificationExecutionOutcomeUnknown, "the write outcome is unknown")
+	if err := ValidateModificationRequestUpdate(executing, unknown); err != nil {
+		t.Fatalf("Executing -> Unknown refused: %v", err)
+	}
+
+	// A terminal status is immutable.
+	if err := ValidateModificationRequestUpdate(applied, applied.DeepCopy()); err != nil {
+		t.Fatalf("unchanged terminal status refused: %v", err)
+	}
+	rewritten := applied.DeepCopy()
+	rewritten.Status.Execution.Outcome = appv1.ModificationExecutionOutcomeFailed
+	if err := ValidateModificationRequestUpdate(applied, rewritten); err == nil {
+		t.Fatal("rewriting a terminal execution outcome of a default-approved request must be refused")
+	}
+	rephased := applied.DeepCopy()
+	rephased.Status.Phase = appv1.ModificationRequestPhaseFailed
+	if err := ValidateModificationRequestUpdate(applied, rephased); err == nil {
+		t.Fatal("moving a default-approved request from Applied to Failed must be refused")
+	}
+	changedDefault := applied.DeepCopy()
+	changedDefault.Status.DefaultApproval.Message = "a different explanation"
+	if err := ValidateModificationRequestUpdate(applied, changedDefault); err == nil {
+		t.Fatal("rewriting a recorded default approval must be refused")
+	}
+	removedDefault := applied.DeepCopy()
+	removedDefault.Status.DefaultApproval = nil
+	if err := ValidateModificationRequestUpdate(applied, removedDefault); err == nil {
+		t.Fatal("removing a recorded default approval must be refused")
+	}
+
+	// While Executing, the attempt record and the default approval stay fixed.
+	rewrittenAttempt := executing.DeepCopy()
+	rewrittenAttempt.Status.Execution.AttemptUID = "attempt-auto-2"
+	if err := ValidateModificationRequestUpdate(executing, rewrittenAttempt); err == nil {
+		t.Fatal("rewriting the execution attempt of a default-approved request must be refused")
+	}
+	rewrittenApproval := executing.DeepCopy()
+	rewrittenApproval.Status.DefaultApproval.Message = "rewritten"
+	if err := ValidateModificationRequestUpdate(executing, rewrittenApproval); err == nil {
+		t.Fatal("rewriting the default approval while Executing must be refused")
+	}
+	removedApproval := executing.DeepCopy()
+	removedApproval.Status.DefaultApproval = nil
+	if err := ValidateModificationRequestUpdate(executing, removedApproval); err == nil {
+		t.Fatal("removing the default approval while Executing must be refused")
+	}
+
+	// An Executing claim can only finish; it cannot turn into a rejection,
+	// cancellation or timeout.
+	for _, phase := range []appv1.ModificationRequestPhase{
+		appv1.ModificationRequestPhaseRejected, appv1.ModificationRequestPhaseCancelled, appv1.ModificationRequestPhaseTimedOut,
+	} {
+		other := executing.DeepCopy()
+		other.Status.Phase = phase
+		other.Status.Message = "withdrawn"
+		other.Status.Execution = nil
+		if err := ValidateModificationRequestUpdate(executing, other); err == nil {
+			t.Fatalf("Executing default-approved request accepted transition to %s", phase)
+		}
+	}
+}
+
+func TestValidateModificationRequestDefaultApprovalCanOnlyBeRecordedAtCreation(t *testing.T) {
+	now := metav1.Now()
+	initial := validModificationRequest(appv1.EnvironmentDev, 1)
+	if err := ValidateModificationRequest(initial); err != nil {
+		t.Fatalf("initial pending request refused: %v", err)
+	}
+	humanExecuting := initial.DeepCopy()
+	consentApprove(humanExecuting, "alice")
+	appendApproval(humanExecuting, "alice")
+	claim(humanExecuting, "alice")
+	if err := ValidateModificationRequestUpdate(initial, humanExecuting); err != nil {
+		t.Fatalf("human owner execution refused: %v", err)
+	}
+	lateDefault := &appv1.DefaultApprovalRecord{
+		Policy:  appv1.ObjectRef{Namespace: "kubecube-system", Name: "map-session-abc", UID: "policy-uid-1"},
+		Tool:    appv1.ToolRequestScaleWorkload,
+		Owner:   "alice",
+		At:      now,
+		Digest:  humanExecuting.Spec.RequestDigest,
+		Message: "late default approval",
+	}
+
+	// A human-pending request cannot gain a default approval.
+	pendingLate := initial.DeepCopy()
+	pendingLate.Status.DefaultApproval = lateDefault
+	if err := ValidateModificationRequestUpdate(initial, pendingLate); err == nil {
+		t.Fatal("adding a default approval to a pending request must be refused")
+	}
+
+	// A human Executing request cannot gain one either, even with the owner
+	// consent and authority approval that normally justify execution.
+	autoHuman := humanExecuting.DeepCopy()
+	autoHuman.Status.DefaultApproval = lateDefault
+	autoHuman.Status.Message = lateDefault.Message
+	if err := ValidateModificationRequestUpdate(humanExecuting, autoHuman); err == nil {
+		t.Fatal("adding a default approval to an Executing request must be refused")
+	}
+
+	// A terminal human request cannot gain one.
+	humanApplied := humanExecuting.DeepCopy()
+	finishedAt := metav1.Now()
+	humanApplied.Status.Phase = appv1.ModificationRequestPhaseApplied
+	humanApplied.Status.Execution.FinishedAt = &finishedAt
+	humanApplied.Status.Execution.Outcome = appv1.ModificationExecutionOutcomeApplied
+	humanApplied.Status.Execution.Message = "applied"
+	humanApplied.Status.Message = "applied"
+	autoApplied := humanApplied.DeepCopy()
+	autoApplied.Status.DefaultApproval = lateDefault
+	if err := ValidateModificationRequestUpdate(humanApplied, autoApplied); err == nil {
+		t.Fatal("adding a default approval to a terminal request must be refused")
+	}
+}
+
+func TestValidateModificationApprovalPolicySession(t *testing.T) {
+	base := validSessionApprovalPolicy()
+	if err := ValidateModificationApprovalPolicy(base); err != nil {
+		t.Fatalf("valid session policy refused: %v", err)
+	}
+
+	updated := base.DeepCopy()
+	updated.Spec.AllowedTools = []appv1.ToolName{appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload}
+	updated.Spec.DecisionTimeout = &metav1.Duration{Duration: 10 * time.Minute}
+	updated.Spec.DefaultApprovedMembers = append(updated.Spec.DefaultApprovedMembers, appv1.ModificationDefaultApproval{
+		Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "api", UID: "api-uid",
+		Tools: []appv1.ToolName{appv1.ToolRequestDeleteWorkload},
+	})
+	if err := ValidateModificationApprovalPolicyUpdate(base, updated); err != nil {
+		t.Fatalf("updating a session policy's restrictions/members refused: %v", err)
+	}
+
+	ownerChanged := base.DeepCopy()
+	ownerChanged.Spec.Owner = "bob"
+	if err := ValidateModificationApprovalPolicyUpdate(base, ownerChanged); err == nil {
+		t.Fatal("changing a session policy's owner must be refused")
+	}
+	uidChanged := base.DeepCopy()
+	uidChanged.Spec.SessionRef.UID = "other-session-uid"
+	if err := ValidateModificationApprovalPolicyUpdate(base, uidChanged); err == nil {
+		t.Fatal("changing a session policy's session UID must be refused")
+	}
+	nameChanged := base.DeepCopy()
+	nameChanged.Spec.SessionRef.Name = "sess-2"
+	if err := ValidateModificationApprovalPolicyUpdate(base, nameChanged); err == nil {
+		t.Fatal("changing a session policy's session name must be refused")
+	}
+	namespaceChanged := base.DeepCopy()
+	namespaceChanged.Spec.SessionRef.Namespace = "other"
+	if err := ValidateModificationApprovalPolicyUpdate(base, namespaceChanged); err == nil {
+		t.Fatal("changing a session policy's session namespace must be refused")
+	}
+	removedRef := base.DeepCopy()
+	removedRef.Spec.SessionRef = nil
+	if err := ValidateModificationApprovalPolicyUpdate(base, removedRef); err == nil {
+		t.Fatal("removing a session policy's session reference must be refused")
+	}
+	scopeChanged := base.DeepCopy()
+	scopeChanged.Spec.Scope = appv1.ModificationPolicyScopeTenant
+	scopeChanged.Spec.Tenant = "t1"
+	scopeChanged.Spec.SessionRef = nil
+	scopeChanged.Spec.Owner = ""
+	if err := ValidateModificationApprovalPolicyUpdate(base, scopeChanged); err == nil {
+		t.Fatal("moving a session policy to another scope must be refused")
+	}
+
+	// Creation validation rejects a session policy with a rejecting default
+	// action alongside standing grants.
+	rejecting := base.DeepCopy()
+	rejecting.Spec.DefaultAction = appv1.ModificationPolicyDefaultActionReject
+	if err := ValidateModificationApprovalPolicy(rejecting); err == nil {
+		t.Fatal("a rejecting session policy with default-approved members must be refused")
+	}
+	noRef := base.DeepCopy()
+	noRef.Spec.SessionRef = nil
+	if err := ValidateModificationApprovalPolicy(noRef); err == nil {
+		t.Fatal("a session policy without a session reference must be refused")
 	}
 }
 

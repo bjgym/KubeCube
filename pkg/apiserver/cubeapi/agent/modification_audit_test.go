@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -694,7 +695,10 @@ func TestModificationAllowedToolRefusalAuditChain(t *testing.T) {
 }
 
 func TestModificationPolicyAuditRecordsChangesAndRefusals(t *testing.T) {
-	_, _ = modTestPlatform(t, appv1.EnvironmentDev, nil, nil)
+	_, _ = modTestPlatformWithTarget(t, appv1.EnvironmentDev, modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), nil, nil)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == "alice" && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+	})
 	captured := &capturedModificationAudit{}
 	human := newManualAuditRouter(captured)
 	policyPath := "/api/v1/cube/modificationapprovalpolicies"
@@ -706,24 +710,81 @@ func TestModificationPolicyAuditRecordsChangesAndRefusals(t *testing.T) {
 		}
 		return payload
 	}
+	sessionRefJSON := `{"namespace":"demo-space1","name":"sess-1","uid":"session-uid-1"}`
+	createBody := []byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":` + sessionRefJSON + `,"defaultAction":"Manual","decisionTimeout":"10m","allowedTools":["request_scale_workload"],"defaultApprovedMembers":[{"namespace":"demo-space1","kind":"Deployment","name":"web","tools":["request_scale_workload"]}]}}`)
 
-	created := perform(human, http.MethodPost, policyPath, "alice",
-		[]byte(`{"spec":{"scope":"owner","owner":"alice","defaultAction":"Reject","decisionTimeout":"10m","allowedTools":["request_scale_workload"]}}`))
+	created := perform(human, http.MethodPost, policyPath, "alice", createBody)
 	if created.Code != http.StatusOK {
-		t.Fatalf("alice create owner policy = %d: %s", created.Code, created.Body.String())
+		t.Fatalf("alice create session policy = %d: %s", created.Code, created.Body.String())
+	}
+	var sessionPolicy appv1.ModificationApprovalPolicy
+	if err := json.Unmarshal(created.Body.Bytes(), &sessionPolicy); err != nil {
+		t.Fatalf("decoding created session policy: %v", err)
 	}
 	if captured.eventName != auditutils.CreateModificationApprovalPolicy.EventName {
 		t.Fatalf("policy create event = %q", captured.eventName)
 	}
 	createPayload := decodePolicyAudit(captured.eventBody)
 	if createPayload.Event != "create" || createPayload.Actor != "alice" || createPayload.Outcome != "ok" ||
-		createPayload.Policy == "" || createPayload.Scope != "owner" || createPayload.Spec == nil ||
-		createPayload.Spec.DefaultAction != appv1.ModificationPolicyDefaultActionReject ||
-		len(createPayload.Spec.AllowedTools) != 1 {
+		createPayload.Policy != sessionPolicy.Name || createPayload.Scope != "session" || createPayload.Owner != "alice" ||
+		createPayload.SessionNamespace != "demo-space1" || createPayload.SessionName != "sess-1" || createPayload.SessionUID != "session-uid-1" ||
+		createPayload.Spec == nil || createPayload.Spec.SessionRef == nil || createPayload.Spec.SessionRef.UID != "session-uid-1" ||
+		createPayload.Spec.DefaultAction != appv1.ModificationPolicyDefaultActionManual ||
+		len(createPayload.Spec.AllowedTools) != 1 || len(createPayload.Spec.DefaultApprovedMembers) != 1 {
 		t.Fatalf("policy create payload = %+v", createPayload)
+	}
+	member := createPayload.Spec.DefaultApprovedMembers[0]
+	if member.Cluster != testCluster || member.Namespace != modTestNamespace || member.Kind != "Deployment" ||
+		member.Name != "web" || member.UID != modTestTargetUID || len(member.Tools) != 1 ||
+		member.Tools[0] != appv1.ToolRequestScaleWorkload {
+		t.Fatalf("policy create payload member = %+v, want the live identity filled in", member)
 	}
 	if captured.chain.Decision != "allow" || captured.chain.Result != "ok" {
 		t.Fatalf("policy create chain = %+v", captured.chain)
+	}
+
+	// Updating the session policy records the same session identity and the
+	// resolved default-approved members.
+	updatedBody := []byte(`{"spec":{"scope":"session","owner":"alice","sessionRef":` + sessionRefJSON + `,"defaultAction":"Manual","decisionTimeout":"5m","allowedTools":["request_scale_workload"],"defaultApprovedMembers":[{"namespace":"demo-space1","kind":"Deployment","name":"web","tools":["request_scale_workload"]}]}}`)
+	updated := perform(human, http.MethodPut, policyPath+"/"+sessionPolicy.Name, "alice", updatedBody)
+	if updated.Code != http.StatusOK {
+		t.Fatalf("alice update session policy = %d: %s", updated.Code, updated.Body.String())
+	}
+	if captured.eventName != auditutils.UpdateModificationApprovalPolicy.EventName {
+		t.Fatalf("policy update event = %q", captured.eventName)
+	}
+	updateOK := decodePolicyAudit(captured.eventBody)
+	if updateOK.Event != "update" || updateOK.Actor != "alice" || updateOK.Outcome != "ok" ||
+		updateOK.Policy != sessionPolicy.Name || updateOK.Scope != "session" ||
+		updateOK.SessionNamespace != "demo-space1" || updateOK.SessionName != "sess-1" || updateOK.SessionUID != "session-uid-1" ||
+		updateOK.Spec == nil || updateOK.Spec.DecisionTimeout == nil ||
+		updateOK.Spec.DecisionTimeout.Duration != 5*time.Minute ||
+		len(updateOK.Spec.DefaultApprovedMembers) != 1 || updateOK.Spec.DefaultApprovedMembers[0].UID != modTestTargetUID {
+		t.Fatalf("policy update payload = %+v", updateOK)
+	}
+	if captured.chain.Decision != "allow" || captured.chain.Result != "ok" {
+		t.Fatalf("policy update chain = %+v", captured.chain)
+	}
+
+	// Another user cannot create the session policy: the refusal carries the
+	// session identity and the resolved member.
+	refusedSession := perform(human, http.MethodPost, policyPath, "bob", createBody)
+	if refusedSession.Code != http.StatusForbidden {
+		t.Fatalf("bob create alice's session policy = %d: %s", refusedSession.Code, refusedSession.Body.String())
+	}
+	if captured.eventName != auditutils.CreateModificationApprovalPolicy.EventName {
+		t.Fatalf("refused session create event = %q", captured.eventName)
+	}
+	refusedSessionPayload := decodePolicyAudit(captured.eventBody)
+	if refusedSessionPayload.Event != "create" || refusedSessionPayload.Actor != "bob" || refusedSessionPayload.Outcome != "refused" ||
+		refusedSessionPayload.Scope != "session" || refusedSessionPayload.Owner != "alice" ||
+		refusedSessionPayload.SessionNamespace != "demo-space1" || refusedSessionPayload.SessionName != "sess-1" ||
+		refusedSessionPayload.SessionUID != "session-uid-1" || refusedSessionPayload.Reason == "" ||
+		refusedSessionPayload.Spec == nil || len(refusedSessionPayload.Spec.DefaultApprovedMembers) != 1 {
+		t.Fatalf("refused session create payload = %+v", refusedSessionPayload)
+	}
+	if captured.chain.Decision != "deny" || captured.chain.Result != "refused" {
+		t.Fatalf("refused session create chain = %+v", captured.chain)
 	}
 
 	// Alice cannot create a tenant policy: the RBAC refusal is audited.

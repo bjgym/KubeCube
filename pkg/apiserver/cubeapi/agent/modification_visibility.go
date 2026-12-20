@@ -47,6 +47,9 @@ type modificationView struct {
 }
 
 func remainingAuthorityApprovals(request *appv1.ModificationRequest) int {
+	if request.Status.DefaultApproval != nil {
+		return 0
+	}
 	remaining := request.Status.RequiredAuthorityApprovers - len(request.Status.Approvals)
 	if remaining < 0 {
 		return 0
@@ -213,7 +216,11 @@ func modificationViewOf(ctx context.Context, caller string, request *appv1.Modif
 		}
 
 	case appv1.ModificationRequestPhaseExecuting:
-		view.Why = "the final approval claimed the one execution attempt"
+		if request.Status.DefaultApproval != nil {
+			view.Why = "the session policy's default approval claimed the one execution attempt as the owner"
+		} else {
+			view.Why = "the final approval claimed the one execution attempt"
+		}
 	case appv1.ModificationRequestPhaseApplied:
 		view.Why = "the Kubernetes write was accepted; this does not claim rollout completion"
 	case appv1.ModificationRequestPhaseFailed:
