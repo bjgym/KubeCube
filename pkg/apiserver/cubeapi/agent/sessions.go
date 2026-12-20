@@ -17,6 +17,7 @@ limitations under the License.
 package agent
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/gin-gonic/gin"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
@@ -444,21 +446,41 @@ func (h *Handler) revokeSession(c *gin.Context) {
 		return
 	}
 
-	session.Status.Phase = appv1.SessionPhaseRevoked
-	session.Status.TokenJTI = ""
-
 	cli, err := pivot()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
 		return
 	}
-	if err := cli.Direct().Status().Update(c.Request.Context(), session); err != nil {
+	updated, err := revokeSessionStatus(c.Request.Context(), cli.Direct(), session.Namespace, session.Name)
+	if err != nil {
 		fail(c, http.StatusInternalServerError, "revoking the agent session: %s", err.Error())
 		return
 	}
 
-	presentSession(addr, session)
-	succeed(c, session)
+	presentSession(addr, updated)
+	succeed(c, updated)
+}
+
+// revokeSessionStatus marks a session Revoked and clears its token id against
+// the latest object. A controller status write that was already in flight from
+// a Ready snapshot can race the human revoke; retrying on conflict makes the
+// revocation win, and the controller's terminal guard then keeps it final.
+func revokeSessionStatus(ctx context.Context, direct client.Client, namespace, name string) (*appv1.AgentSession, error) {
+	var updated *appv1.AgentSession
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.AgentSession{}
+		if err := direct.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, current); err != nil {
+			return err
+		}
+		current.Status.Phase = appv1.SessionPhaseRevoked
+		current.Status.TokenJTI = ""
+		if err := direct.Status().Update(ctx, current); err != nil {
+			return err
+		}
+		updated = current
+		return nil
+	})
+	return updated, err
 }
 
 // issueToken issues the one token a session may carry, or rotates the one it has.

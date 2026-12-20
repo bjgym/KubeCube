@@ -342,6 +342,71 @@ func TestReadySessionIsRetiredWhenItsGroupDisappears(t *testing.T) {
 	}
 }
 
+// A status write that started from a stale Ready snapshot must not undo a
+// revocation or expiry that committed while the reconciliation was in flight.
+// This is the race a rebuild hits when the owner revokes a terminal session and
+// immediately recreates it under the same name.
+func TestStaleStatusWriteNeverResurrectsATerminalSession(t *testing.T) {
+	cases := []struct {
+		name    string
+		phase   appv1.SessionPhase
+		journal string
+	}{
+		{name: "revoked", phase: appv1.SessionPhaseRevoked, journal: "jti-revoked"},
+		{name: "expired", phase: appv1.SessionPhaseExpired, journal: "jti-expired"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := newSession(appv1.SessionModeReadOnly)
+			session.Status = appv1.AgentSessionStatus{Phase: tc.phase, TokenJTI: ""}
+			r, fakeClient := newReconciler(t, session)
+
+			stale := appv1.AgentSessionStatus{
+				Phase:     appv1.SessionPhaseReady,
+				ExpiresAt: &metav1.Time{Time: time.Now().Add(time.Hour)},
+				TokenJTI:  tc.journal,
+			}
+			if err := r.writeStatus(context.Background(), types.NamespacedName{Name: testSessionName, Namespace: testNamespace}, stale); err != nil {
+				t.Fatalf("stale status write: %v", err)
+			}
+
+			got := readSession(t, fakeClient)
+			if got.Status.Phase != tc.phase {
+				t.Errorf("phase = %q, want terminal %q to survive the stale Ready write", got.Status.Phase, tc.phase)
+			}
+			if got.Status.TokenJTI != "" {
+				t.Errorf("tokenJTI = %q, want the terminal session to keep no token id", got.Status.TokenJTI)
+			}
+		})
+	}
+}
+
+// A terminal session may still have its leftover token id cleared, but a
+// different terminal phase must not replace the one that ended it.
+func TestTerminalStatusWritesOnlyClearTheTokenID(t *testing.T) {
+	session := newSession(appv1.SessionModeReadOnly)
+	session.Status = appv1.AgentSessionStatus{Phase: appv1.SessionPhaseRevoked, TokenJTI: "jti-left"}
+	r, fakeClient := newReconciler(t, session)
+
+	if err := r.retireToken(context.Background(), types.NamespacedName{Name: testSessionName, Namespace: testNamespace}, session); err != nil {
+		t.Fatalf("retireToken: %v", err)
+	}
+	got := readSession(t, fakeClient)
+	if got.Status.Phase != appv1.SessionPhaseRevoked || got.Status.TokenJTI != "" {
+		t.Errorf("after retireToken phase=%q tokenJTI=%q, want revoked with an empty token id", got.Status.Phase, got.Status.TokenJTI)
+	}
+
+	staleExpired := got.Status
+	staleExpired.Phase = appv1.SessionPhaseExpired
+	if err := r.writeStatus(context.Background(), types.NamespacedName{Name: testSessionName, Namespace: testNamespace}, staleExpired); err != nil {
+		t.Fatalf("stale terminal write: %v", err)
+	}
+	got = readSession(t, fakeClient)
+	if got.Status.Phase != appv1.SessionPhaseRevoked {
+		t.Errorf("phase = %q, want the original Revoked terminal phase kept", got.Status.Phase)
+	}
+}
+
 func conditionOf(session *appv1.AgentSession, conditionType string) *metav1.Condition {
 	for i := range session.Status.Conditions {
 		if session.Status.Conditions[i].Type == conditionType {

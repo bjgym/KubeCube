@@ -438,6 +438,16 @@ func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, 
 		if err := r.Get(ctx, key, session); err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		// A terminal phase is final. A reconciliation that observed the session
+		// before a human revoked or retired it can still arrive here with a
+		// Ready/Pending snapshot; writing that snapshot back would resurrect the
+		// session (and its old token id) after the revocation that ended it.
+		// Only a write that keeps the same terminal phase — token retirement —
+		// may proceed.
+		if isTerminal(session.Status.Phase) &&
+			(!isTerminal(status.Phase) || status.Phase != session.Status.Phase) {
+			return nil
+		}
 		if reflect.DeepEqual(session.Status, status) {
 			return nil
 		}

@@ -645,17 +645,17 @@ func (h *Handler) revokeAISession(c *gin.Context) {
 		return
 	}
 	if session.Status.Phase != appv1.SessionPhaseRevoked {
-		session.Status.Phase = appv1.SessionPhaseRevoked
-		session.Status.TokenJTI = ""
 		cli, err := pivot()
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "%s", err.Error())
 			return
 		}
-		if err := cli.Direct().Status().Update(c.Request.Context(), session); err != nil {
+		updated, err := revokeSessionStatus(c.Request.Context(), cli.Direct(), session.Namespace, session.Name)
+		if err != nil {
 			fail(c, http.StatusInternalServerError, "revoking the AI session: %s", err.Error())
 			return
 		}
+		session = updated
 	}
 	succeed(c, aiSessionViewOf(addr, group, session))
 }
