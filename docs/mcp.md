@@ -163,9 +163,10 @@ content.
 After pinning the target, the platform checks the requesting session's embedded
 `spec.modificationApproval.defaultApprovedMembers`. That policy is this session's
 own field, its grant must name this tool and target identity, and the target's
-UID must equal the stored UID. The target must still carry the session group's
-declaration label, and the owner must still hold live member RBAC for the exact
-operation. When these hold and no guardrail rejects the request or disallows the
+UID must equal the stored UID. The target must still be a member of the
+session's group — the group-bound environment anchor itself or an object its
+ownerReferences reach — and the owner must still hold live member RBAC for the
+exact operation. When these hold and no guardrail rejects the request or disallows the
 tool, the request starts `Executing` with its single execution claim and owner
 executor; the submission performs the write once and records `Applied`, `Failed`
 or `Unknown`. A stale UID, lost group membership or lost owner RBAC for a
