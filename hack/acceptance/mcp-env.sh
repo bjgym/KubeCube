@@ -45,7 +45,7 @@ REVIEWER_A_PASS="${REVIEWER_A_PASS:-ReviewerA@123}"
 REVIEWER_B="${REVIEWER_B:-reviewer-b}"
 REVIEWER_B_PASS="${REVIEWER_B_PASS:-ReviewerB@123}"
 OWNER_USER="${OWNER_USER:-alice}"
-MCP_SMOKE_IMAGE="${MCP_SMOKE_IMAGE:-busybox:1.36}"
+MCP_SMOKE_IMAGE="${MCP_SMOKE_IMAGE:-docker-hub.gitee.work/gitee-test/busybox:1.36}"
 CURL_MAX="${CURL_MAX:-30}"
 
 PASSED=0

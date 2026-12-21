@@ -213,6 +213,7 @@
 - the install bundle's archives are written with `--no-xattrs`; GNU tar no longer
   prints an "Ignoring unknown extended header keyword" warning for every file
   when the bundle is extracted on Linux
+- resolve the sibling chart from the local cube script and preserve full warden image references
 - keep terminal `AgentSession` phases final across in-flight reconciliations and
   retry human revocations on conflict: a stale controller status write from a
   pre-revoke `Ready` snapshot can no longer overwrite `Revoked` (or swap
