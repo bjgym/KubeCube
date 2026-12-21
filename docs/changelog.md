@@ -170,6 +170,21 @@
   cluster-wide verbs deliberately do not count as authority over a tenant.
 
 ## BugFix
+- one-command member onboarding reaches a pivot over plain HTTP or a self-signed
+  HTTPS certificate: the generated command carries `--console` explicitly (a
+  piped script has no original URL to infer), fetches the bootstrap with
+  `curl -k`, and runs the pipeline under `set -o pipefail` so a failed download
+  no longer exits 0. The one-time token now mints a per-cluster
+  `kubecube-onboard-<hash>` identity bound to the chart's `warden-role` and to a
+  ClusterRole that allows `get`/`patch` only on its own `Cluster`, replacing the
+  shared `kubecube-onboard` account whose create-only rule made
+  `install_member.sh` refuse a working credential. The command also carries
+  `KUBECUBE_IMAGE_REGISTRY`, `KUBECUBE_IMAGE_PROJECT` and `KUBECUBE_IMAGE_TAG`
+  from the cube deployment, so online members can pull from the pivot's built-in
+  registry
+- the install bundle's archives are written with `--no-xattrs`; GNU tar no longer
+  prints an "Ignoring unknown extended header keyword" warning for every file
+  when the bundle is extracted on Linux
 - keep terminal `AgentSession` phases final across in-flight reconciliations and
   retry human revocations on conflict: a stale controller status write from a
   pre-revoke `Ready` snapshot can no longer overwrite `Revoked` (or swap

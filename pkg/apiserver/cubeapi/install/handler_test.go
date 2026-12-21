@@ -190,3 +190,67 @@ func (r *recordingMinter) Mint(clusterName, pivotAPI string) (string, error) {
 	r.pivotAPI = pivotAPI
 	return "apiVersion: v1\nclusters: []\n# " + clusterName, nil
 }
+
+// The command the console prints has to survive the environments a real pivot
+// comes in, not just the one it was first tested on.
+//
+// A pivot in `certs.mode: auto` serves a self-signed certificate, so the initial
+// fetch needs `-k`; a console behind plain HTTP (frontend.tls.enabled false) must
+// keep its http origin and port instead of the old `https://<host>:30444`
+// fallback; and the member's image registry and tag travel in the command so an
+// online install needs no hand-edited install.conf. The pipeline is wrapped in a
+// subshell with pipefail so a failed curl is not reported as a successful install.
+func TestMintedCommandCarriesTheConsoleOriginAndImages(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	dir := t.TempDir()
+	for _, artifact := range Artifacts {
+		if err := os.WriteFile(filepath.Join(dir, artifact.Name), []byte(artifact.Name), 0600); err != nil {
+			t.Fatalf("cannot stage %v: %v", artifact.Name, err)
+		}
+	}
+	t.Setenv(BundleDirEnv, dir)
+	t.Setenv("PIVOT_CUBE_HOST", "192.0.2.10:30443")
+	t.Setenv("KUBECUBE_IMAGE_REGISTRY", "192.0.2.10:30500")
+	t.Setenv("KUBECUBE_IMAGE_PROJECT", "kubecube")
+	t.Setenv("KUBECUBE_IMAGE_TAG", "onboard-1")
+
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	h := &handler{store: store, now: func() time.Time { return now }, credentials: stubMinter{}}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/cube/install/token",
+		strings.NewReader(`{"clusterName":"c1"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("Origin", "http://console.corp:30080")
+	c.Set(constants.UserName, "admin")
+	h.mintToken(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("mint answered %d: %s", w.Code, w.Body.String())
+	}
+
+	body := mintResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("cannot read the mint response: %v", err)
+	}
+	if body.ConsoleOrigin != "http://console.corp:30080" {
+		t.Errorf("ConsoleOrigin = %q, want the plain-HTTP origin unchanged", body.ConsoleOrigin)
+	}
+	for _, want := range []string{
+		`set -o pipefail`,
+		`curl -fsSLk "http://console.corp:30080/api/v1/cube/install/bootstrap/member-bootstrap.sh?token=`,
+		`--console "http://console.corp:30080"`,
+		`--image-registry "192.0.2.10:30500"`,
+		`--image-project "kubecube"`,
+		`--image-tag "onboard-1"`,
+	} {
+		if !strings.Contains(body.Command, want) {
+			t.Errorf("command does not contain %q:\n%s", want, body.Command)
+		}
+	}
+	if strings.HasPrefix(body.Command, "curl ") {
+		t.Errorf("command is not wrapped to propagate a failed fetch: %s", body.Command)
+	}
+}

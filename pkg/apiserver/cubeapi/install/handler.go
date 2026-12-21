@@ -26,6 +26,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/response"
 )
@@ -181,7 +182,7 @@ func (h *handler) mintToken(c *gin.Context) {
 		return
 	}
 
-	origin := consoleOrigin(c)
+	origin := strings.TrimRight(consoleOrigin(c), "/")
 
 	// The address is decided here, with the operator's own console in hand, and
 	// written down: the credential endpoint is called later by a shell on another
@@ -215,7 +216,7 @@ func (h *handler) mintToken(c *gin.Context) {
 		PivotAPI:       pivotAPI,
 		PivotAPIServer: apiServer,
 		ConsoleOrigin:  origin,
-		Command:        commandFor(origin, token.Secret, clusterName, pivotAPI, apiServer),
+		Command:        commandFor(origin, token.Secret, clusterName, pivotAPI, apiServer, env.ImageRegistry(), env.ImageProject(), env.ImageTag()),
 	})
 }
 
@@ -380,9 +381,36 @@ func consoleOrigin(c *gin.Context) string {
 // It is built here rather than in the console so that the quoting is one
 // implementation's problem: a cluster name with a quote in it, an address with a
 // port, and a token with URL-safe characters all have to survive one round trip.
-func commandFor(origin, token, clusterName, pivotAPI, pivotAPIServer string) string {
+//
+// Two details the first version got wrong on a live pivot:
+//
+//   - the initial fetch was plain `curl -fsSL`, so a pivot serving its
+//     self-signed certificate from `certs.mode: auto` refused the script before
+//     any of the script's own TLS fallback could run. `-k` makes the fetch work
+//     against that certificate and against plain HTTP alike; the credential the
+//     script later fetches still carries the API server CA and is verified.
+//   - the pipeline's exit status was bash's, so a curl that failed answered 0 and
+//     looked like a successful install. `set -o pipefail` inside a subshell keeps
+//     the shell's own options untouched while making a failed fetch fail the
+//     command.
+//
+// `--console` is passed explicitly rather than inferred from the command's URL:
+// when the script is piped to bash there is no BASH_EXECUTION_STRING to read, and
+// the old fallback assumed the console's HTTPS NodePort. A console behind
+// plain HTTP needs the scheme and port the operator actually used.
+func commandFor(origin, token, clusterName, pivotAPI, pivotAPIServer, imageRegistry, imageProject, imageTag string) string {
 	scriptURL := fmt.Sprintf("%v%v/bootstrap/member-bootstrap.sh?token=%v&cluster=%v",
 		origin, constants.ApiPathRoot+subPath, token, clusterName)
-	return fmt.Sprintf("curl -fsSL %q | bash -s -- --pivot %q --api-server %q --cluster %q --token %q",
-		scriptURL, pivotAPI, pivotAPIServer, clusterName, token)
+	command := fmt.Sprintf("(set -o pipefail; curl -fsSLk %q | bash -s -- --pivot %q --api-server %q --cluster %q --token %q --console %q",
+		scriptURL, pivotAPI, pivotAPIServer, clusterName, token, origin)
+	if imageRegistry != "" {
+		command += fmt.Sprintf(" --image-registry %q", imageRegistry)
+	}
+	if imageProject != "" {
+		command += fmt.Sprintf(" --image-project %q", imageProject)
+	}
+	if imageTag != "" {
+		command += fmt.Sprintf(" --image-tag %q", imageTag)
+	}
+	return command + ")"
 }

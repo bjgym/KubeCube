@@ -23,10 +23,11 @@ INSTALL_BUNDLE_DIR ?= /opt/kubecube/install
 # is the one seen here), and GNU tar — the tar a Linux pivot and a member's host
 # use — turns each of those into a `._name` AppleDouble entry beside the real file.
 # bsdtar on the build host does not show them, so a bundle built on macOS looked
-# correct there and unpacked into twice as many files on the member. Setting
-# COPYFILE_DISABLE=1 makes bsdtar leave the attributes out, which is what makes the
-# archive's contents identical whichever tar reads it.
-TAR_NO_MACOS_METADATA := COPYFILE_DISABLE=1 tar
+# correct there and unpacked into twice as many files on the member. COPYFILE_DISABLE=1
+# keeps AppleDouble entries out; `--no-xattrs` is what drops the pax extended
+# header that still made every GNU tar extraction of the bundle print
+# "Ignoring unknown extended header keyword 'LIBARCHIVE.xattr...'" for each file.
+TAR_NO_MACOS_METADATA := COPYFILE_DISABLE=1 tar --no-xattrs
 # Produce CRDs that work back to Kubernetes 1.11 (no version conversion)
 CRD_OPTIONS ?= "crd:trivialVersions=true,preserveUnknownFields=false"
 

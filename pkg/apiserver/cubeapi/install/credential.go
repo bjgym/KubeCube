@@ -18,23 +18,23 @@ package install
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"os"
-	"strings"
-
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
@@ -60,20 +60,26 @@ type CredentialMinter interface {
 }
 
 const (
-	// onboardingServiceAccount is the identity a member's first registration
-	// uses. It is a dedicated account rather than the warden's own: the chart
-	// already creates a warden identity with the platform's narrow rule set,
-	// and a separate onboarding identity means a command that leaks yields
-	// exactly "create one Cluster object" and nothing else. Its tokens can be
-	// revoked without disturbing a warden that is already healthy.
-	onboardingServiceAccount = "kubecube-onboard"
+	// onboardingServiceAccountPrefix names the identity one cluster's warden is
+	// given on the pivot. One identity per cluster rather than one shared
+	// account: the warden needs the warden role's reads and registration, and it
+	// needs to write the scoped kubeconfig back onto its own Cluster object.
+	// A shared account would let every member's warden patch every other member's
+	// Cluster object, while a per-cluster account's ClusterRole names exactly one
+	// Cluster in its resourceNames.
+	onboardingServiceAccountPrefix = "kubecube-onboard-"
 
-	// tokenTTL is how long the minted credential is good for. It only has to
-	// survive the minutes between the bootstrap downloading it and the installer
-	// replacing it with the in-cluster ServiceAccount token, so it is
-	// deliberately short: a credential the platform stops needing should stop
-	// working.
-	tokenTTL = time.Hour
+	// wardenRoleName is the chart-owned ClusterRole a warden is bound to on its
+	// pivot. The per-cluster account is bound to the same role the manual member
+	// installer mints a warden-agent token for, so register mode does not grow a
+	// second rule set. The chart owns the role; this code only binds to it.
+	wardenRoleName = "warden-role"
+
+	// wardenCredentialTTL is how long the issued kubeconfig is good for. The
+	// warden reads it once at startup and does not renew it, and the manual
+	// installer's Secret token had no expiry, so this is set long enough to match
+	// that lifetime rather than the short life of a registration-only token.
+	wardenCredentialTTL = 10 * 365 * 24 * time.Hour
 )
 
 // ServiceAccountMinter mints the registration credential from a ServiceAccount.
@@ -93,18 +99,6 @@ func (m *ServiceAccountMinter) Mint(clusterName, pivotAPI string) (string, error
 		ns = env.CubeNamespace()
 	}
 
-	// The identity is the chart's, not this code's.
-	//
-	// It used to be created here when absent, which was wrong in a way that took
-	// a real upgrade to show: a deployment whose objects are managed by Helm
-	// cannot adopt an object that something else created, so a pivot that had
-	// served one command could no longer be upgraded. The rule that keeps it
-	// simple is the ordinary one — the chart owns what it declares, and code
-	// that needs a declared object reports its absence rather than importing it.
-	if err := m.requireServiceAccount(ns); err != nil {
-		return "", err
-	}
-
 	internal, err := multicluster.Interface().Get(constants.LocalCluster)
 	if err != nil || internal == nil || internal.Config == nil {
 		return "", fmt.Errorf("the platform has no client configuration to mint a token from: %v", err)
@@ -115,49 +109,128 @@ func (m *ServiceAccountMinter) Mint(clusterName, pivotAPI string) (string, error
 		return "", fmt.Errorf("cannot build the clientset: %v", err)
 	}
 
+	ctx := context.Background()
+	saName, err := ensureOnboardingIdentity(ctx, cs, ns, clusterName)
+	if err != nil {
+		return "", err
+	}
+
 	granted, err := cs.CoreV1().ServiceAccounts(ns).CreateToken(
-		context.Background(),
-		onboardingServiceAccount,
+		ctx,
+		saName,
 		&authenticationv1.TokenRequest{
 			Spec: authenticationv1.TokenRequestSpec{
 				// No audience is named: the token is for the pivot's own API
 				// server and nothing else, which is what an unset audience
 				// means here.
-				ExpirationSeconds: ptr(int64(tokenTTL.Seconds())),
+				ExpirationSeconds: ptr(int64(wardenCredentialTTL.Seconds())),
 			},
 		},
 		metav1.CreateOptions{},
 	)
 	if err != nil {
-		return "", fmt.Errorf("cannot mint a token for %v/%v: %v", ns, onboardingServiceAccount, err)
+		return "", fmt.Errorf("cannot mint a token for %v/%v: %v", ns, saName, err)
 	}
 
 	return kubeConfigFor(internal.Config, granted.Status.Token, clusterName, pivotAPI)
 }
 
-// requireServiceAccount reports whether the onboarding identity exists, and says
-// what to do when it does not.
+// onboardingIdentityName answers the deterministic name shared by the
+// ServiceAccount, its ClusterRole and its own binding for one cluster.
 //
-// It does not create it. An object a controller creates cannot be adopted by a
-// Helm release that later declares it, and the failure is not "this command did
-// not work" but "this pivot can no longer be upgraded" — which is a much worse
-// thing to hand someone. A missing account means the chart that owns it is older
-// than this binary, and the fix is to upgrade the chart.
-func (m *ServiceAccountMinter) requireServiceAccount(ns string) error {
-	cli := clients.Interface().Kubernetes(constants.LocalCluster).Direct()
-	ctx := context.Background()
+// A cluster name can be 253 characters and an object name can hold only part of
+// that shape; hashing the name keeps the object name short, stable for the same
+// cluster, and distinct for two clusters whose names begin the same way.
+func onboardingIdentityName(clusterName string) string {
+	sum := sha256.Sum256([]byte(clusterName))
+	return onboardingServiceAccountPrefix + hex.EncodeToString(sum[:6])
+}
 
-	existing := &corev1.ServiceAccount{}
-	err := cli.Get(ctx, client.ObjectKey{Name: onboardingServiceAccount, Namespace: ns}, existing)
-	if err == nil {
-		return nil
+// onboardingObjects builds every object one cluster's onboarding identity needs.
+//
+// The ClusterRole names the one Cluster it may read and patch. Binding the
+// account to the chart-owned warden role supplies the reads and registration a
+// running warden needs; that role is shared and deliberately carries no write
+// to Cluster objects, which is why the narrow per-cluster rule is separate.
+func onboardingObjects(clusterName, namespace string) (*corev1.ServiceAccount, *rbacv1.ClusterRole, *rbacv1.ClusterRoleBinding, *rbacv1.ClusterRoleBinding) {
+	name := onboardingIdentityName(clusterName)
+	labels := map[string]string{"kubecube.io/component": "onboarding"}
+	annotations := map[string]string{"kubecube.io/onboarding-cluster": clusterName}
+
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels, Annotations: annotations},
 	}
-	if apierrors.IsNotFound(err) {
-		return fmt.Errorf(
-			"the onboarding identity %v/%v does not exist: this pivot's chart is older than this binary, upgrade the chart so it creates the account, its ClusterRole and its binding",
-			ns, onboardingServiceAccount)
+
+	role := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations},
+		Rules: []rbacv1.PolicyRule{
+			{
+				APIGroups:     []string{"cluster.kubecube.io"},
+				Resources:     []string{"clusters"},
+				ResourceNames: []string{clusterName},
+				Verbs:         []string{"get", "patch"},
+			},
+		},
 	}
-	return err
+
+	ownBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     name,
+		},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: name, Namespace: namespace},
+		},
+	}
+
+	wardenBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-warden", Labels: labels, Annotations: annotations},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     wardenRoleName,
+		},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: name, Namespace: namespace},
+		},
+	}
+
+	return sa, role, ownBinding, wardenBinding
+}
+
+// ensureOnboardingIdentity creates the per-cluster identity and returns its
+// ServiceAccount name. An object that already exists is left alone: the objects
+// are a pure function of the cluster name, so a second command for the same
+// cluster reuses them.
+func ensureOnboardingIdentity(ctx context.Context, cs kubernetes.Interface, namespace, clusterName string) (string, error) {
+	// The chart owns warden-role. A pivot whose chart predates it would produce a
+	// credential that can register a cluster and then cannot run a warden, so
+	// report the missing role here rather than after an install.
+	if _, err := cs.RbacV1().ClusterRoles().Get(ctx, wardenRoleName, metav1.GetOptions{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("this pivot has no %v ClusterRole: its chart is older than this binary; upgrade the chart", wardenRoleName)
+		}
+		return "", fmt.Errorf("cannot read the %v ClusterRole: %v", wardenRoleName, err)
+	}
+
+	sa, role, ownBinding, wardenBinding := onboardingObjects(clusterName, namespace)
+
+	if _, err := cs.CoreV1().ServiceAccounts(namespace).Create(ctx, sa, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("cannot create the onboarding ServiceAccount %v/%v: %v", namespace, sa.Name, err)
+	}
+	if _, err := cs.RbacV1().ClusterRoles().Create(ctx, role, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("cannot create the onboarding ClusterRole %v: %v", role.Name, err)
+	}
+	if _, err := cs.RbacV1().ClusterRoleBindings().Create(ctx, ownBinding, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("cannot create the onboarding ClusterRoleBinding %v: %v", ownBinding.Name, err)
+	}
+	if _, err := cs.RbacV1().ClusterRoleBindings().Create(ctx, wardenBinding, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return "", fmt.Errorf("cannot bind the onboarding identity to %v: %v", wardenRoleName, err)
+	}
+
+	return sa.Name, nil
 }
 
 // kubeConfigFor renders a kubeconfig for the minted token.
@@ -172,10 +245,6 @@ func kubeConfigFor(restConfig *rest.Config, token, clusterName, pivotAPI string)
 	clusterEntryName := "pivot"
 	userName := clusterName + "-onboard"
 
-	// The pivot dials its own API server through a ClusterIP, which a member
-	// cannot reach: the member is outside the cluster. The address that works from
-	// outside is the NodePort the chart publishes, and it is the one the operator's
-	// command already carries.
 	// The address the command already carries. It was decided while the console
 	// was in hand and written down with the token; resolving it here again would
 	// answer with a different value, because this request has no origin.
