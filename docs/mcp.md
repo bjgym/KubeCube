@@ -529,8 +529,9 @@ bound or released, and binding changes only that anchor's
 `kubecube.io/resource-group` label. The environment's own composite record and
 its MCP endpoint are not members: the endpoint's tools run only inside the
 isolated runtime, not against production. The environment MCP endpoint
-(`kubecube-agentenv`'s `/mcp/group`) maps the session's group to its anchor and
-verifies the bearer session token against
+(`kubecube-agentenv`'s `/mcp/group`) maps the session's group UID to the group's
+one AI environment record (the anchor beside it remains unbound until a person
+binds it) and verifies the bearer session token against
 `GET /api/v1/cube/agent/session`, requires the session to be current and Ready
 and to carry the `agent_environment` tool, and maps the session's group UID to
 the group's one environment record. A revoked, expired or unready session stops
