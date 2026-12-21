@@ -146,8 +146,9 @@ func TestLoaderPopulatesGrantUID(t *testing.T) {
 	}
 
 	objects := []*unstructured.Unstructured{
-		unstructuredOf("apps/v1", "Deployment", "web", "uid-web", map[string]string{resourcegroup.Label: "group-uid"}),
-		unstructuredOf("v1", "ConfigMap", "config", "uid-config", map[string]string{resourcegroup.Label: "group-uid"}),
+		environmentAnchor(map[string]string{resourcegroup.Label: "group-uid"}),
+		unstructuredOf("apps/v1", "Deployment", "web", "uid-web", nil, anchorOwner()),
+		unstructuredOf("v1", "ConfigMap", "config", "uid-config", nil, anchorOwner()),
 	}
 	loader := Loader{
 		Objects: func(context.Context, *appv1.AgentSession) ([]*unstructured.Unstructured, error) {

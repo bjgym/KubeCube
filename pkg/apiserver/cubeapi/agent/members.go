@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/kinds"
@@ -63,6 +64,10 @@ func (h *Handler) declareMember(c *gin.Context) {
 	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
+	if agentgrain.IsGrainGroup(group) {
+		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot bind an environment anchor; environments are available only on cluster-grain members")
+		return
+	}
 
 	declaration := &memberRequest{}
 	if err := decodeBody(c, declaration); err != nil {
@@ -95,16 +100,31 @@ func (h *Handler) declareMember(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
+	if !resourcegroup.IsAnchor(gvk.GroupKind()) {
+		fail(c, http.StatusBadRequest,
+			"only an environment anchor (%s) can be declared into a group; environment resources join through their anchor's ownerReference", resourcegroup.AnchorKind)
+		return
+	}
 
 	member, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Get(c.Request.Context(), declaration.Name, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the declared object", err)
 		return
 	}
+	member.SetGroupVersionKind(gvk)
 
 	if uid := member.GetLabels()[resourcegroup.Label]; uid != "" && uid != groupUID {
 		fail(c, http.StatusConflict,
 			"the object %s is already a member of group %s, and an object belongs to at most one group", declaration.Name, uid)
+		return
+	}
+	rules := resourcegroup.Group{
+		UID:            groupUID,
+		Namespace:      addr.MemberNamespace,
+		TemplatePolicy: group.Spec.TemplatePolicy,
+	}
+	if reason := (resourcegroup.Declaration{Group: rules, Object: member}).Check(); reason != "" {
+		fail(c, http.StatusConflict, "the environment anchor cannot join the group: %s", reason)
 		return
 	}
 
@@ -144,6 +164,10 @@ func (h *Handler) releaseMember(c *gin.Context) {
 	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
+	if agentgrain.IsGrainGroup(group) {
+		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot host an environment anchor; environments and their agent environments are available only on cluster-grain members")
+		return
+	}
 
 	groupUID := string(group.UID)
 	if groupUID == "" {
@@ -166,12 +190,18 @@ func (h *Handler) releaseMember(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
+	if !resourcegroup.IsAnchor(gvk.GroupKind()) {
+		fail(c, http.StatusBadRequest,
+			"only an environment anchor (%s) can be released from a group; environment resources are removed by deleting the environment, not by releasing them", resourcegroup.AnchorKind)
+		return
+	}
 
 	member, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Get(c.Request.Context(), memberName, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the member", err)
 		return
 	}
+	member.SetGroupVersionKind(gvk)
 	if uid := member.GetLabels()[resourcegroup.Label]; uid != groupUID {
 		fail(c, http.StatusConflict, "the object %s is not a member of group %s", memberName, group.Name)
 		return

@@ -173,7 +173,15 @@ func listGroupResources(c *gin.Context) {
 		return
 	}
 
+	group, err := GroupOfSession(c.Request.Context(), &session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "reading the session's group: %s", err.Error())
+		return
+	}
+	policy := permission.KindPolicyOf(group.Spec.Scope)
 	inventory := resourcegroup.TakeInventory(objects, session.Spec.GroupRef.UID)
+	inventory.Declared = filterRefsByKind(inventory.Declared, policy)
+	inventory.Derived = filterRefsByKind(inventory.Derived, policy)
 
 	succeed(c, gin.H{
 		"group":     session.Spec.GroupRef.Name,
@@ -182,6 +190,24 @@ func listGroupResources(c *gin.Context) {
 		"derived":   memberViews(inventory.Derived, "derived"),
 		"conflicts": inventory.Conflicts,
 	})
+}
+
+// filterRefsByKind enforces the group's kind policy on the agent's list answer,
+// the same policy the per-object decision enforces. The environment anchor is
+// the group's structural node and is not filtered, matching the decision path.
+func filterRefsByKind(refs []resourcegroup.Ref, policy permission.KindPolicy) []resourcegroup.Ref {
+	out := make([]resourcegroup.Ref, 0, len(refs))
+	for _, ref := range refs {
+		gv, err := schema.ParseGroupVersion(ref.APIVersion)
+		if err != nil {
+			continue
+		}
+		gvk := gv.WithKind(ref.Kind)
+		if resourcegroup.IsAnchor(gvk.GroupKind()) || !policy.Refuses(gvk) {
+			out = append(out, ref)
+		}
+	}
+	return out
 }
 
 // describeSession answers the authenticated session's scope for an optional

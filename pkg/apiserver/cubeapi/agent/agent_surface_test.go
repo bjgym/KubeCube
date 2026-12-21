@@ -280,7 +280,8 @@ func TestAgentSurfaceListsDeclaredMembers(t *testing.T) {
 	withMemberMapper(t, memberMapper())
 	withMemberReads(t, newFakeDynamic())
 	withGroupObjects(t, []*unstructured.Unstructured{
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{resourcegroup.Label: testGroupUID}),
+		unstructuredObject("app.kubecube.io/v1", "AgentEnvironment", testNamespace, "env-1", map[string]string{resourcegroup.Label: testGroupUID}),
+		ownedBy("apps/v1", "Deployment", testNamespace, "web", "app.kubecube.io/v1", "AgentEnvironment", "env-1"),
 	})
 
 	router := newSurfaceRouter(readySession(), stubResolver{decision: permission.Decision{Allowed: true}})
@@ -294,11 +295,14 @@ func TestAgentSurfaceListsDeclaredMembers(t *testing.T) {
 		Derived  []memberView `json:"derived"`
 	}
 	decodeInto(t, recorder, &answer)
-	if len(answer.Declared) != 1 || answer.Declared[0].Name != "web" {
-		t.Errorf("the declared members = %+v, want web", answer.Declared)
+	if len(answer.Declared) != 1 || answer.Declared[0].Name != "env-1" {
+		t.Errorf("the declared members = %+v, want the environment anchor", answer.Declared)
 	}
 	if answer.Declared[0].Class != "declared" {
 		t.Errorf("the member's class = %q, want declared", answer.Declared[0].Class)
+	}
+	if len(answer.Derived) != 1 || answer.Derived[0].Name != "web" {
+		t.Errorf("the derived members = %+v, want the deployment under the anchor", answer.Derived)
 	}
 	if !strings.Contains(recorder.Body.String(), "web") {
 		t.Errorf("the answer does not name the member: %s", recorder.Body.String())
@@ -690,15 +694,26 @@ func assertNoImpersonation(t *testing.T, configs []*rest.Config) {
 }
 
 func surfaceDeploymentResources() []*metav1.APIResourceList {
-	return []*metav1.APIResourceList{{
-		GroupVersion: "apps/v1",
-		APIResources: []metav1.APIResource{{
-			Name:       "deployments",
-			Kind:       "Deployment",
-			Namespaced: true,
-			Verbs:      []string{"get", "list"},
-		}},
-	}}
+	return []*metav1.APIResourceList{
+		{
+			GroupVersion: "apps/v1",
+			APIResources: []metav1.APIResource{{
+				Name:       "deployments",
+				Kind:       "Deployment",
+				Namespaced: true,
+				Verbs:      []string{"get", "list"},
+			}},
+		},
+		{
+			GroupVersion: "app.kubecube.io/v1",
+			APIResources: []metav1.APIResource{{
+				Name:       "agentenvironments",
+				Kind:       "AgentEnvironment",
+				Namespaced: true,
+				Verbs:      []string{"get", "list"},
+			}},
+		},
+	}
 }
 
 // A grain session reads its member cluster with the stored credential and walks
@@ -711,8 +726,9 @@ func TestAgentSurfaceGrainGroupWalkUsesStoredCredentialAndMemberNamespace(t *tes
 		surfaceDeploymentResources())
 	withMemberMapper(t, memberMapper())
 	member := newFakeDynamic(
-		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "web",
+		unstructuredObject("app.kubecube.io/v1", "AgentEnvironment", surfaceGrainNamespace, "env-1",
 			map[string]string{resourcegroup.Label: testGroupUID}),
+		ownedBy("apps/v1", "Deployment", surfaceGrainNamespace, "web", "app.kubecube.io/v1", "AgentEnvironment", "env-1"),
 		unstructuredObject("apps/v1", "Deployment", storage, "storage-decoy",
 			map[string]string{resourcegroup.Label: testGroupUID}),
 	)
@@ -729,8 +745,8 @@ func TestAgentSurfaceGrainGroupWalkUsesStoredCredentialAndMemberNamespace(t *tes
 		Derived  []memberView `json:"derived"`
 	}
 	decodeInto(t, recorder, &answer)
-	if len(answer.Declared) != 1 || answer.Declared[0].Name != "web" {
-		t.Fatalf("the grain declared members = %+v, want the member-namespace Deployment web", answer.Declared)
+	if len(answer.Declared) != 1 || answer.Declared[0].Name != "env-1" {
+		t.Fatalf("the grain declared members = %+v, want the member-namespace env-1", answer.Declared)
 	}
 	if answer.Declared[0].Namespace != surfaceGrainNamespace {
 		t.Errorf("member namespace = %q, want the logical member namespace %q",
@@ -878,8 +894,8 @@ func TestAgentSurfaceGrainAuthorizesAgainstBaselineMembership(t *testing.T) {
 		surfaceDeploymentResources())
 	withMemberMapper(t, memberMapper())
 	member := newFakeDynamic(
-		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "web",
-			map[string]string{resourcegroup.Label: testGroupUID}),
+		anchorObject(surfaceGrainNamespace, "env-1", "node-mysql", map[string]string{resourcegroup.Label: testGroupUID}),
+		ownedBy("apps/v1", "Deployment", surfaceGrainNamespace, "web", "app.kubecube.io/v1", "AgentEnvironment", "env-1"),
 		unstructuredObject("apps/v1", "Deployment", surfaceGrainNamespace, "other", nil),
 	)
 	configs := withMemberReadsRecordingConfig(t, member)

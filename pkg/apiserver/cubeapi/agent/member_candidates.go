@@ -135,6 +135,10 @@ func (h *Handler) listMemberCandidates(c *gin.Context) {
 	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
+	if agentgrain.IsGrainGroup(group) {
+		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot host an environment anchor; environments and their agent environments are available only on cluster-grain members")
+		return
+	}
 
 	objects, err := candidateObjectsFor(c.Request.Context(), group, user)
 	if err != nil {
@@ -157,15 +161,12 @@ func (h *Handler) listMemberCandidates(c *gin.Context) {
 // It is a variable so a test can supply the namespace walk without a cluster.
 var candidateObjectsFor = readCandidateObjects
 
-// readCandidateObjects reads only candidate kinds instead of walking every
-// namespaced resource in the group's namespace.
+// readCandidateObjects reads the environment anchors in the group's namespace.
 //
-// The member list has to walk every kind because a derived member can be any
-// object reached through an owner chain. Candidates are different: an object
-// with an ownerReference is a child and joins through its owner, so the picker
-// only needs objects without an owner, in a small set of useful kinds. Reading
-// those kinds is fast even when the cluster serves hundreds of CRDs, and the
-// walk skips any object already labelled for a group.
+// Only an anchor is a candidate for declaration: every other environment
+// resource joins through the anchor's ownerReference and cannot be brought into
+// a group on its own. Reading one kind is also fast regardless of how many
+// other resources the cluster serves.
 func readCandidateObjects(ctx context.Context, group *appv1.ResourceGroup, user string) ([]*unstructured.Unstructured, error) {
 	if group.Spec.Cluster == "" {
 		return nil, fmt.Errorf("the group names no cluster, so there is nothing to read")
@@ -178,32 +179,22 @@ func readCandidateObjects(ctx context.Context, group *appv1.ResourceGroup, user 
 	if err != nil {
 		return nil, err
 	}
-	resources := defaultCandidateResources(group)
-	if len(group.Spec.Scope.AllowedKinds) > 0 {
-		if access.discovery == nil {
-			return nil, fmt.Errorf("the cluster %q cannot be enumerated", group.Spec.Cluster)
-		}
-		resourceLists, err := access.discovery.ServerPreferredNamespacedResources()
-		if err != nil && len(resourceLists) == 0 {
-			return nil, fmt.Errorf("reading what the cluster serves: %w", err)
-		}
-		resources = candidateResourcesFor(resourceLists, group)
+	gvr := schema.GroupVersionResource{
+		Group:    appv1.GroupVersion.Group,
+		Version:  appv1.GroupVersion.Version,
+		Resource: "agentenvironments",
 	}
-
-	listed := listCandidateResources(ctx, access.dynamic, namespace, resources)
-	objects := make([]*unstructured.Unstructured, 0, len(listed))
-	for _, item := range listed {
-		// A child joins through its owner, and an object already labelled for
-		// any group is either a current member or another group's.
-		if len(item.GetOwnerReferences()) > 0 {
-			continue
-		}
-		if _, taken := resourcegroup.GroupOf(item); taken {
-			continue
-		}
+	list, err := access.dynamic.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing environment anchors: %w", err)
+	}
+	objects := make([]*unstructured.Unstructured, 0, len(list.Items))
+	for i := range list.Items {
+		item := &list.Items[i]
+		item.SetGroupVersionKind(appv1.GroupVersion.WithKind(resourcegroup.AnchorKind))
 		objects = append(objects, item)
 		if len(objects) >= maxGroupObjects {
-			return objects[:maxGroupObjects], nil
+			break
 		}
 	}
 	return objects, nil
@@ -341,10 +332,9 @@ func memberCandidates(objects []*unstructured.Unstructured, group *appv1.Resourc
 	}
 
 	rules := resourcegroup.Group{
-		UID:          string(group.UID),
-		Namespace:    namespace,
-		AllowedKinds: scopeKinds(group.Spec.Scope.AllowedKinds),
-		DeniedKinds:  scopeKinds(group.Spec.Scope.DeniedKinds),
+		UID:            string(group.UID),
+		Namespace:      namespace,
+		TemplatePolicy: group.Spec.TemplatePolicy,
 	}
 
 	out := make([]memberCandidateView, 0, len(objects))
@@ -363,9 +353,6 @@ func memberCandidates(objects []*unstructured.Unstructured, group *appv1.Resourc
 			continue
 		}
 		if members[ref] {
-			continue
-		}
-		if len(object.GetOwnerReferences()) > 0 {
 			continue
 		}
 		declaration := resourcegroup.Declaration{Group: rules, Object: object}

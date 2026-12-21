@@ -46,6 +46,11 @@ import (
 // before the closure existed.
 type GroupObjectsFunc func(ctx context.Context, session *appv1.AgentSession) ([]*unstructured.Unstructured, error)
 
+// GroupFunc reads the group a session is scoped to, so the group's kind policy
+// can be applied to every decision. A nil one leaves the decision without a
+// kind policy, which is the old behavior for callers that have not wired it.
+type GroupFunc func(ctx context.Context, session *appv1.AgentSession) (*appv1.ResourceGroup, error)
+
 // Loader assembles the authorization state of one session.
 //
 // It reads the authorizations on the pivot and answers membership from the
@@ -67,6 +72,10 @@ type Loader struct {
 	// reads the platform's own client, which is what production runs with; a
 	// test supplies a fake so the decision's shape does not need a cluster.
 	Authorizations func(ctx context.Context, namespace string) ([]appv1.AgentPermission, error)
+
+	// Group reads the ResourceGroup whose membership and kind policy bound the
+	// session. A nil one skips the kind policy for callers that predate it.
+	Group GroupFunc
 }
 
 // Resolve builds the resolver for one session.
@@ -112,9 +121,24 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 		return nil, err
 	}
 
+	var kinds KindPolicy
+	if l.Group != nil {
+		group, err := l.Group(ctx, session)
+		if err != nil {
+			return nil, fmt.Errorf("reading the session's group: %w", err)
+		}
+		if group != nil {
+			if uid := string(group.UID); uid != "" && session.Spec.GroupRef.UID != "" && uid != session.Spec.GroupRef.UID {
+				return nil, fmt.Errorf("the group named by the session has been replaced")
+			}
+			kinds = KindPolicyOf(group.Spec.Scope)
+		}
+	}
+
 	return Set{
 		Grants:  grants,
 		Members: members,
+		Kinds:   kinds,
 	}, nil
 }
 

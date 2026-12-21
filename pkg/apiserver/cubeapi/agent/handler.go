@@ -304,6 +304,41 @@ func getSessionObject(ctx context.Context, c *gin.Context, cluster, namespace, n
 	return session, addr, true
 }
 
+// GroupOfSession reads the ResourceGroup a session is scoped to. The session
+// and its group live in the same pivot namespace: for a cluster-grain member
+// that is the member namespace, and for a namespace-grain member it is the
+// synthetic storage namespace derived from the member namespace. The group is
+// read through the platform's own client because this feeds the session's
+// authorization state, which is the platform's answer and not a caller's.
+func GroupOfSession(ctx context.Context, session *appv1.AgentSession) (*appv1.ResourceGroup, error) {
+	if session == nil {
+		return nil, fmt.Errorf("no session was given, so its group cannot be read")
+	}
+	cli, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	group := &appv1.ResourceGroup{}
+	key := clientKey(session.Namespace, session.Spec.GroupRef.Name)
+	if err := cli.Direct().Get(ctx, key, group); err != nil {
+		// A caller-supplied reference can name the logical namespace while the
+		// object is stored under the synthetic one; the session itself always
+		// carries the storage address, so try that before reporting failure.
+		if session.Spec.GroupRef.Namespace != "" && session.Spec.GroupRef.Namespace != session.Namespace {
+			alt := clientKey(session.Spec.GroupRef.Namespace, session.Spec.GroupRef.Name)
+			if err := cli.Direct().Get(ctx, alt, group); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, err
+		}
+	}
+	if string(group.UID) != session.Spec.GroupRef.UID {
+		return nil, fmt.Errorf("the group named by the session has been replaced")
+	}
+	return group, nil
+}
+
 // sessionCluster is the cluster a session's object names, which is the cluster
 // its RBAC lives in. An empty one is a refusal rather than a default: deciding
 // about the pivot instead would answer a question nobody asked.

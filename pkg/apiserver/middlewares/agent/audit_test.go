@@ -701,7 +701,7 @@ func TestAgentAuthSeedsTheAuditChain(t *testing.T) {
 	authorization := auditHeader{"Authorization", "Bearer " + token}
 
 	events := &auditEvents{}
-	engine := newAuditTestRouter(events, AgentAuth(nil))
+	engine := newAuditTestRouter(events, AgentAuth(nil, nil))
 	engine.GET("/api/v1/cube/agent/group", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})

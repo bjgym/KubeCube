@@ -219,6 +219,7 @@ func modTestPlatformWithSession(t *testing.T, environment appv1.Environment, tar
 	pivot = append(pivot, extraPivot...)
 	member := []client.Object{
 		modTestNamespaceObject(modTestNamespace, modTestTenant, modTestProject, environment),
+		modTestGroupAnchor(map[string]string{"kubecube.io/resource-group": testGroupUID}),
 		target,
 	}
 	member = append(member, extraMember...)

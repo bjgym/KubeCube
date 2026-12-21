@@ -26,7 +26,6 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/modification"
-	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 )
 
@@ -105,7 +104,11 @@ func prepareSessionApproval(ctx context.Context, group appv1.GroupRef, owner str
 			return nil, modFail(http.StatusConflict, "the default-approved member %s/%s %s/%s was replaced (UID mismatch); remove the old entry and select the member again", member.Kind, member.Name, member.Cluster, member.Namespace)
 		}
 		member.UID = uid
-		if object.GetLabels()[resourcegroup.Label] != group.UID {
+		memberOfGroup, err := objectIsGroupMember(ctx, member.Cluster, group.UID, object)
+		if err != nil {
+			return nil, modFail(http.StatusServiceUnavailable, "checking membership of %s/%s %s/%s: %s", member.Kind, member.Name, member.Cluster, member.Namespace, err.Error())
+		}
+		if !memberOfGroup {
 			return nil, modFail(http.StatusBadRequest, "%s/%s %s/%s is not a declared member of this session's resource group", member.Kind, member.Name, member.Cluster, member.Namespace)
 		}
 		for _, tool := range member.Tools {

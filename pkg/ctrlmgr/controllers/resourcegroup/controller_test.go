@@ -87,6 +87,14 @@ func labelled(name, uid string, owners ...metav1.OwnerReference) *unstructured.U
 	return member("apps/v1", "Deployment", name, uid, map[string]string{rg.Label: testGroupUID}, owners...)
 }
 
+// anchor is the environment anchor the group declares. The declared members are
+// anchors; what an environment owns joins through its ownerReference.
+func anchor(name, uid, template string) *unstructured.Unstructured {
+	o := member("app.kubecube.io/v1", "AgentEnvironment", name, uid, map[string]string{rg.Label: testGroupUID})
+	_ = unstructured.SetNestedField(o.Object, template, "spec", "templateName")
+	return o
+}
+
 func owned(apiVersion, kind, name, uid, ownerAPIVersion, ownerKind, ownerName, ownerUID string) *unstructured.Unstructured {
 	return member(apiVersion, kind, name, uid, nil, metav1.OwnerReference{
 		APIVersion: ownerAPIVersion,
@@ -140,7 +148,8 @@ func readGroup(t *testing.T, c client.Client) *appv1.ResourceGroup {
 // whole inventory, and each half is counted separately.
 func TestReconcileRecordsTheMembership(t *testing.T) {
 	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{
-		labelled("web", "dep-uid"),
+		anchor("env-1", "env-uid", "node-mysql"),
+		owned("apps/v1", "Deployment", "web", "dep-uid", "app.kubecube.io/v1", "AgentEnvironment", "env-1", "env-uid"),
 		owned("apps/v1", "ReplicaSet", "web-6d4f", "rs-uid", "apps/v1", "Deployment", "web", "dep-uid"),
 		owned("v1", "Pod", "web-6d4f-x2k", "pod-uid", "apps/v1", "ReplicaSet", "web-6d4f", "rs-uid"),
 	}}
@@ -155,8 +164,8 @@ func TestReconcileRecordsTheMembership(t *testing.T) {
 	if group.Status.GroupUID != testGroupUID {
 		t.Errorf("status.groupUID = %q, want %q", group.Status.GroupUID, testGroupUID)
 	}
-	if group.Status.Members.Declared != 1 || group.Status.Members.Derived != 2 {
-		t.Errorf("members = %+v, want 1 declared and 2 derived", group.Status.Members)
+	if group.Status.Members.Declared != 1 || group.Status.Members.Derived != 3 {
+		t.Errorf("members = %+v, want 1 declared anchor and its three derived objects", group.Status.Members)
 	}
 	if group.Status.Members.UnlabelledWarnings != 0 {
 		t.Errorf("unlabelledWarnings = %d, want 0", group.Status.Members.UnlabelledWarnings)
@@ -172,8 +181,8 @@ func TestReconcileRecordsTheMembership(t *testing.T) {
 	}
 
 	declared := decodeDeclared(group.Annotations[DeclaredAnnotation])
-	if len(declared) != 1 || declared[0].Name != "web" {
-		t.Errorf("recorded members = %v, want the declared deployment web", declared)
+	if len(declared) != 1 || declared[0].Name != "env-1" {
+		t.Errorf("recorded members = %v, want the declared environment anchor env-1", declared)
 	}
 }
 
@@ -181,16 +190,16 @@ func TestReconcileRecordsTheMembership(t *testing.T) {
 // deleted is not, because an ordinary deletion is not a mistake.
 func TestReconcileReportsAMemberThatLostTheLabel(t *testing.T) {
 	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{
-		labelled("web", "dep-uid"),
-		labelled("api", "api-uid"),
+		anchor("env-1", "env-uid", "node-mysql"),
+		anchor("env-2", "env2-uid", "node-mysql"),
 	}}
 	r, fakeClient, recorder := newReconciler(t, lister)
 	mustReconcile(t, r)
 
 	// the label is removed from one member, the object stays
 	lister.objects = []*unstructured.Unstructured{
-		member("apps/v1", "Deployment", "web", "dep-uid", nil),
-		labelled("api", "api-uid"),
+		member("app.kubecube.io/v1", "AgentEnvironment", "env-1", "env-uid", nil),
+		anchor("env-2", "env2-uid", "node-mysql"),
 	}
 	mustReconcile(t, r)
 
@@ -199,7 +208,7 @@ func TestReconcileReportsAMemberThatLostTheLabel(t *testing.T) {
 	if condition == nil || condition.Status != metav1.ConditionTrue {
 		t.Fatalf("membership stripped condition = %+v, want it true", condition)
 	}
-	if !strings.Contains(condition.Message, "Deployment demo-space1/web") {
+	if !strings.Contains(condition.Message, "AgentEnvironment demo-space1/env-1") {
 		t.Errorf("condition message %q does not name the member", condition.Message)
 	}
 	if group.Status.Members.UnlabelledWarnings != 1 {
@@ -220,8 +229,8 @@ func TestReconcileReportsAMemberThatLostTheLabel(t *testing.T) {
 
 	// a different stripped set is a new warning
 	lister.objects = []*unstructured.Unstructured{
-		member("apps/v1", "Deployment", "web", "dep-uid", nil),
-		member("apps/v1", "Deployment", "api", "api-uid", nil),
+		member("app.kubecube.io/v1", "AgentEnvironment", "env-2", "env2-uid", nil),
+		anchor("env-3", "env3-uid", "node-mysql"),
 	}
 	mustReconcile(t, r)
 	if event := nextEvent(recorder); !strings.Contains(event, MembershipStrippedCondition) {
@@ -242,14 +251,14 @@ func TestReconcileReportsAMemberThatLostTheLabel(t *testing.T) {
 
 // The label coming back clears the condition, so recovery needs no manual edit.
 func TestReconcileClearsTheConditionWhenTheLabelComesBack(t *testing.T) {
-	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}}
 	r, fakeClient, _ := newReconciler(t, lister)
 	mustReconcile(t, r)
 
-	lister.objects = []*unstructured.Unstructured{member("apps/v1", "Deployment", "web", "dep-uid", nil)}
+	lister.objects = []*unstructured.Unstructured{member("app.kubecube.io/v1", "AgentEnvironment", "env-1", "env-uid", nil)}
 	mustReconcile(t, r)
 
-	lister.objects = []*unstructured.Unstructured{labelled("web", "dep-uid")}
+	lister.objects = []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}
 	mustReconcile(t, r)
 
 	group := readGroup(t, fakeClient)
@@ -376,7 +385,7 @@ func TestReconcileWritesAReadyConditionWithTheReason(t *testing.T) {
 	}
 
 	// Declaring a member flips it, and the message stops carrying the advice.
-	lister.objects = []*unstructured.Unstructured{labelled("web", "dep-uid")}
+	lister.objects = []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}
 	mustReconcile(t, r)
 
 	group = readGroup(t, fakeClient)
@@ -390,7 +399,7 @@ func TestReconcileWritesAReadyConditionWithTheReason(t *testing.T) {
 
 	// A degraded inventory turns it False again, naming what broke: the
 	// condition carries the degradation rather than leaving it to a word.
-	lister.objects = []*unstructured.Unstructured{member("apps/v1", "Deployment", "web", "dep-uid", nil)}
+	lister.objects = []*unstructured.Unstructured{member("app.kubecube.io/v1", "AgentEnvironment", "env-1", "env-uid", nil)}
 	mustReconcile(t, r)
 
 	group = readGroup(t, fakeClient)
@@ -411,7 +420,7 @@ func TestReconcileRecordsTheEnvironmentOfTheNamespace(t *testing.T) {
 	viewer := &fakeNamespaceViewer{
 		namespaceLabels: map[string]string{constants.EnvironmentLabel: "staging"},
 	}
-	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}}
 	r, fakeClient, _ := newReconciler(t, lister)
 	r.Namespaces = viewer
 
@@ -430,7 +439,7 @@ func TestReconcileRecordsTheEnvironmentOfTheNamespace(t *testing.T) {
 // rule.
 func TestReconcileRecordsProductionWhenNothingIsLabelled(t *testing.T) {
 	viewer := &fakeNamespaceViewer{}
-	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}}
 	r, fakeClient, _ := newReconciler(t, lister)
 	r.Namespaces = viewer
 
@@ -448,7 +457,7 @@ func TestReconcileRecordsProductionWhenNothingIsLabelled(t *testing.T) {
 // "production".
 func TestReconcileKeepsTheLastEnvironmentWhenTheNamespaceCannotBeRead(t *testing.T) {
 	viewer := &fakeNamespaceViewer{err: context.DeadlineExceeded}
-	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}}
 	r, fakeClient, _ := newReconciler(t, lister)
 	r.Namespaces = viewer
 

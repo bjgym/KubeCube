@@ -162,7 +162,7 @@ func TestReconcileGrainGroupReadsMemberNamespace(t *testing.T) {
 	setupGrainCluster(t)
 	storage := grainStorage()
 	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{
-		grainMemberObject("apps/v1", "Deployment", grainNamespace, "web", map[string]string{rg.Label: grainGroupID}),
+		grainMemberObject("app.kubecube.io/v1", "AgentEnvironment", grainNamespace, "env-1", map[string]string{rg.Label: grainGroupID}),
 	}}
 	viewer := &grainNamespaceViewer{namespaceLabels: map[string]string{constants.EnvironmentLabel: "staging"}}
 	r, fakeClient := newGrainReconciler(t, grainGroup(storage, grainAddressAnnotations()))
@@ -211,7 +211,7 @@ func TestReconcileGrainGroupWithoutValidTargetFailsSafely(t *testing.T) {
 	for name, annotations := range cases {
 		t.Run(name, func(t *testing.T) {
 			lister := &fakeMemberLister{objects: []*unstructured.Unstructured{
-				grainMemberObject("apps/v1", "Deployment", grainNamespace, "web", map[string]string{rg.Label: grainGroupID}),
+				grainMemberObject("app.kubecube.io/v1", "AgentEnvironment", grainNamespace, "env-1", map[string]string{rg.Label: grainGroupID}),
 			}}
 			viewer := &grainNamespaceViewer{namespaceLabels: map[string]string{constants.EnvironmentLabel: "staging"}}
 			r, fakeClient := newGrainReconciler(t, grainGroup(storage, annotations))
@@ -244,7 +244,7 @@ func TestReconcileGrainGroupWithoutValidTargetFailsSafely(t *testing.T) {
 func TestReconcileNormalGroupKeepsMemberNamespace(t *testing.T) {
 	setupGrainCluster(t)
 
-	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{labelled("web", "dep-uid")}}
+	lister := &fakeMemberLister{objects: []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}}
 	viewer := &grainNamespaceViewer{namespaceLabels: map[string]string{constants.EnvironmentLabel: "staging"}}
 	r, fakeClient, _ := newReconciler(t, lister)
 	r.Namespaces = viewer

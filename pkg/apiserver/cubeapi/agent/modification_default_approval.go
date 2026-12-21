@@ -27,7 +27,6 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/modification"
-	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
 // defaultApprovalMatch is a session policy's standing grant that matched the
@@ -72,7 +71,11 @@ func resolveDefaultApproval(
 	if target.UID == "" || candidate.Member.UID != target.UID {
 		return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s was replaced (UID mismatch); update the session's approval policy and submit again", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
 	}
-	if object == nil || object.GetLabels()[resourcegroup.Label] != session.Spec.GroupRef.UID {
+	memberOfGroup, err := objectIsGroupMember(ctx, target.Cluster, session.Spec.GroupRef.UID, object)
+	if err != nil {
+		return nil, modFail(http.StatusServiceUnavailable, "checking membership of the default-approved %s %s/%s: %s", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name, err.Error())
+	}
+	if !memberOfGroup {
 		return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s is no longer a declared member of this session's resource group; update the session's approval policy", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
 	}
 	owner := session.Spec.Owner.User

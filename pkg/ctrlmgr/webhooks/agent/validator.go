@@ -200,6 +200,9 @@ func ValidateResourceGroup(ctx context.Context, client client.Client, group *app
 	if group.Spec.Cluster == "" {
 		return fmt.Errorf("a resource group has to say which cluster its members live in")
 	}
+	if err := validateTemplatePolicy(group.Spec.TemplatePolicy); err != nil {
+		return err
+	}
 	if group.Spec.Agent.DefaultMode != "" &&
 		group.Spec.Agent.DefaultMode != appv1.SessionModeReadOnly &&
 		group.Spec.Agent.DefaultMode != appv1.SessionModeSandbox {
@@ -212,6 +215,51 @@ func ValidateResourceGroup(ctx context.Context, client client.Client, group *app
 		namespace = group.Namespace
 	}
 	return checkGroupNamespace(ctx, client, namespace)
+}
+
+// validateTemplatePolicy refuses a policy that cannot decide a template
+// unambiguously. The template definitions belong to agentenv and are checked
+// against the live set when an environment anchor is declared; KubeCube can
+// only check the names written here, which is why the lists must be clean.
+func validateTemplatePolicy(policy appv1.TemplatePolicy) error {
+	for label, lists := range map[string][2][]string{
+		"environment": {policy.AllowedEnvironmentTemplates, policy.DeniedEnvironmentTemplates},
+		"middleware":  {policy.AllowedMiddlewareTemplates, policy.DeniedMiddlewareTemplates},
+	} {
+		allowed := lists[0]
+		denied := lists[1]
+		if err := validateTemplateNames(label, allowed, denied); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTemplateNames(label string, allowed, denied []string) error {
+	seenAllowed := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		if name == "" {
+			return fmt.Errorf("the %s template policy has an empty name in its allowed list", label)
+		}
+		if seenAllowed[name] {
+			return fmt.Errorf("the %s template policy lists %q more than once as allowed", label, name)
+		}
+		seenAllowed[name] = true
+	}
+	seenDenied := make(map[string]bool, len(denied))
+	for _, name := range denied {
+		if name == "" {
+			return fmt.Errorf("the %s template policy has an empty name in its denied list", label)
+		}
+		if seenDenied[name] {
+			return fmt.Errorf("the %s template policy lists %q more than once as denied", label, name)
+		}
+		if seenAllowed[name] {
+			return fmt.Errorf("the %s template policy both allows and denies %q", label, name)
+		}
+		seenDenied[name] = true
+	}
+	return nil
 }
 
 // checkGroupNamespace refuses a group in the tree's middle nodes. It reads the
@@ -269,6 +317,9 @@ func treeNodeRoleOf(ns *corev1.Namespace) (string, bool) {
 func ValidateResourceGroupUpdate(old, current *appv1.ResourceGroup) error {
 	if old.Spec.Cluster != current.Spec.Cluster {
 		return fmt.Errorf("a group's cluster cannot change: its members live there, and moving the group would leave them behind")
+	}
+	if err := validateTemplatePolicy(current.Spec.TemplatePolicy); err != nil {
+		return err
 	}
 	return nil
 }

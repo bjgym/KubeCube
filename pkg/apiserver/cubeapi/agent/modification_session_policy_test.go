@@ -36,15 +36,43 @@ import (
 	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 )
 
-const modTestSessionUID = "session-uid-1"
+const (
+	modTestSessionUID = "session-uid-1"
+	modTestAnchorName = "env-1"
+	modTestAnchorUID  = "anchor-uid-1"
+)
+
+// modTestGroupAnchor is the environment anchor the session's resource group
+// declares. Its label is the membership: the workload below joins through the
+// ownerReference, not through a group label of its own.
+func modTestGroupAnchor(labels map[string]string) *appv1.AgentEnvironment {
+	return &appv1.AgentEnvironment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      modTestAnchorName,
+			Namespace: modTestNamespace,
+			UID:       types.UID(modTestAnchorUID),
+			Labels:    labels,
+		},
+		Spec: appv1.AgentEnvironmentSpec{
+			EnvironmentID: modTestAnchorName, EnvironmentName: "web", TemplateName: "node-mysql",
+		},
+	}
+}
+
+func modTestAnchorOwner() metav1.OwnerReference {
+	return metav1.OwnerReference{
+		APIVersion: "app.kubecube.io/v1", Kind: "AgentEnvironment",
+		Name: modTestAnchorName, UID: types.UID(modTestAnchorUID),
+	}
+}
 
 // modTestGroupMemberDeployment is a workload the session's resource group
-// declares: it carries the group label a session policy's default approval
-// requires.
+// declares: it is owned by the environment anchor the group has declared, and
+// it carries no group label of its own.
 func modTestGroupMemberDeployment(namespace, name string, replicas int32, uid string) *appsv1.Deployment {
 	deployment := modTestDeploymentIn(namespace, name, replicas)
 	deployment.UID = types.UID(uid)
-	deployment.Labels = map[string]string{resourcegroup.Label: testGroupUID}
+	deployment.OwnerReferences = []metav1.OwnerReference{modTestAnchorOwner()}
 	return deployment
 }
 
@@ -52,7 +80,7 @@ func modTestGroupMemberDaemonSet(namespace, name, uid string) *appsv1.DaemonSet 
 	return &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: namespace, UID: types.UID(uid), ResourceVersion: modTestTargetRV,
-			Labels: map[string]string{resourcegroup.Label: testGroupUID},
+			OwnerReferences: []metav1.OwnerReference{modTestAnchorOwner()},
 		},
 		Spec: appsv1.DaemonSetSpec{
 			Template: corev1.PodTemplateSpec{

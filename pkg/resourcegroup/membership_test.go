@@ -21,8 +21,8 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
@@ -60,10 +60,10 @@ func group() Group {
 	return Group{UID: groupUID, Namespace: groupNS}
 }
 
-func TestDeclarationAllowsAnOrdinaryObject(t *testing.T) {
+func TestDeclarationAllowsAnEnvironmentAnchor(t *testing.T) {
 	d := Declaration{
 		Group:  group(),
-		Object: obj("v1", "ConfigMap", groupNS, "settings", nil),
+		Object: anchor("env-1234", "", "node-mysql"),
 	}
 
 	if reason := d.Check(); reason != "" {
@@ -71,22 +71,24 @@ func TestDeclarationAllowsAnOrdinaryObject(t *testing.T) {
 	}
 }
 
-func TestDeclarationRefusesClusterScopedObjects(t *testing.T) {
+func TestDeclarationRefusesAnOrdinaryObject(t *testing.T) {
 	for _, o := range []*unstructured.Unstructured{
-		obj("rbac.authorization.k8s.io/v1", "ClusterRole", "", "reader", nil),
-		obj("v1", "Namespace", "", "someone-elses", nil),
+		obj("v1", "ConfigMap", groupNS, "settings", nil),
+		obj("apps/v1", "Deployment", groupNS, "web", nil),
 	} {
 		d := Declaration{Group: group(), Object: o}
-		if reason := d.Check(); !strings.Contains(reason, "cluster-scoped") {
-			t.Errorf("%s: Check = %q, want a cluster-scoped refusal", o.GetKind(), reason)
+		if reason := d.Check(); !strings.Contains(reason, "environment anchor") {
+			t.Errorf("%s: Check = %q, want an anchor-only refusal", o.GetKind(), reason)
 		}
 	}
 }
 
 func TestDeclarationRefusesAnotherNamespace(t *testing.T) {
+	o := anchor("env-1234", "", "node-mysql")
+	o.SetNamespace("somewhere-else")
 	d := Declaration{
 		Group:  group(),
-		Object: obj("v1", "ConfigMap", "somewhere-else", "settings", nil),
+		Object: o,
 	}
 
 	reason := d.Check()
@@ -99,11 +101,16 @@ func TestDeclarationRefusesAnotherNamespace(t *testing.T) {
 // member: declaring it would put the platform's own fan-out inside a group's
 // scope and let an agent reach objects nobody put there.
 func TestDeclarationRefusesMaterializedCopies(t *testing.T) {
+	o := anchor("env-1234", "", "node-mysql")
+	labels := o.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels[constants.MaterializedFromLabel] = "kubecube-project-demo"
+	o.SetLabels(labels)
 	d := Declaration{
-		Group: group(),
-		Object: obj("v1", "ConfigMap", groupNS, "alert-policy", map[string]string{
-			constants.MaterializedFromLabel: "kubecube-project-demo",
-		}),
+		Group:  group(),
+		Object: o,
 	}
 
 	reason := d.Check()
@@ -120,12 +127,12 @@ func TestDeclarationRefusesASecondGroup(t *testing.T) {
 	}{
 		{
 			name:   "the label names another group",
-			object: obj("v1", "ConfigMap", groupNS, "settings", map[string]string{Label: "another-group-uid"}),
+			object: anchor("env-1234", "another-group-uid", "node-mysql"),
 		},
 		{
 			name:       "the platform records another group",
-			object:     obj("v1", "ConfigMap", groupNS, "settings", nil),
-			declaredBy: map[Ref]string{RefOf(obj("v1", "ConfigMap", groupNS, "settings", nil)): "another-group-uid"},
+			object:     anchor("env-1234", "", "node-mysql"),
+			declaredBy: map[Ref]string{RefOf(anchor("env-1234", "", "node-mysql")): "another-group-uid"},
 		},
 	}
 
@@ -140,7 +147,7 @@ func TestDeclarationRefusesASecondGroup(t *testing.T) {
 }
 
 func TestDeclarationIsIdempotentForItsOwnGroup(t *testing.T) {
-	o := obj("v1", "ConfigMap", groupNS, "settings", map[string]string{Label: groupUID})
+	o := anchor("env-1234", groupUID, "node-mysql")
 	d := Declaration{
 		Group:      group(),
 		Object:     o,
@@ -152,44 +159,54 @@ func TestDeclarationIsIdempotentForItsOwnGroup(t *testing.T) {
 	}
 }
 
-func TestDeclarationRefusesDenylistedKinds(t *testing.T) {
-	pvc := Declaration{
-		Group:  group(),
-		Object: obj("v1", "PersistentVolumeClaim", groupNS, "data", nil),
-	}
-	if reason := pvc.Check(); !strings.Contains(reason, "PersistentVolumeClaim") {
-		t.Errorf("Check = %q, want the claim refused", reason)
+func TestDeclarationHonoursTemplatePolicy(t *testing.T) {
+	policy := Group{
+		UID:       groupUID,
+		Namespace: groupNS,
+		TemplatePolicy: appv1.TemplatePolicy{
+			AllowedEnvironmentTemplates: []string{"node-mysql"},
+			AllowedMiddlewareTemplates:  []string{"mysql", "redis"},
+		},
 	}
 
-	narrowed := Declaration{
-		Group: Group{
-			UID:         groupUID,
-			Namespace:   groupNS,
-			DeniedKinds: []schema.GroupKind{{Kind: "Secret"}},
-		},
-		Object: obj("v1", "Secret", groupNS, "credentials", nil),
+	allowed := Declaration{Group: policy, Object: anchor("env-1", "", "node-mysql", "mysql")}
+	if reason := allowed.Check(); reason != "" {
+		t.Fatalf("Check = %q, want the allowed templates accepted", reason)
 	}
-	if reason := narrowed.Check(); !strings.Contains(reason, "denylist") {
-		t.Errorf("Check = %q, want the group's own denylist to refuse it", reason)
+
+	env := Declaration{Group: policy, Object: anchor("env-2", "", "other-template")}
+	if reason := env.Check(); !strings.Contains(reason, "does not allow") || !strings.Contains(reason, "other-template") {
+		t.Fatalf("Check = %q, want the environment template refused", reason)
+	}
+
+	mw := Declaration{Group: policy, Object: anchor("env-3", "", "node-mysql", "mysql", "kafka")}
+	if reason := mw.Check(); !strings.Contains(reason, "does not allow") || !strings.Contains(reason, "kafka") {
+		t.Fatalf("Check = %q, want the middleware template refused", reason)
+	}
+
+	// An anchor without a template name cannot be compared with the policy.
+	noTemplate := anchor("env-4", "", "")
+	if reason := (Declaration{Group: policy, Object: noTemplate}).Check(); !strings.Contains(reason, "does not name") {
+		t.Fatalf("Check = %q, want the missing template name refused", reason)
 	}
 }
 
-func TestDeclarationHonoursAllowedKinds(t *testing.T) {
-	g := Group{
-		UID:          groupUID,
-		Namespace:    groupNS,
-		AllowedKinds: []schema.GroupKind{{Group: "apps", Kind: "Deployment"}},
+func TestTemplatePolicyDenyWinsAndEmptyAllowMeansAll(t *testing.T) {
+	p := appv1.TemplatePolicy{
+		DeniedEnvironmentTemplates: []string{"prod-only"},
+		AllowedMiddlewareTemplates: []string{"mysql"},
 	}
-
-	allowed := Declaration{Group: g, Object: obj("apps/v1", "Deployment", groupNS, "web", nil)}
-	if reason := allowed.Check(); reason != "" {
-		t.Fatalf("Check = %q, want the allowed kind accepted", reason)
+	if !p.AllowsEnvironmentTemplate("dev") {
+		t.Error("an empty allow list should accept a template outside the deny list")
 	}
-
-	refused := Declaration{Group: g, Object: obj("v1", "ConfigMap", groupNS, "settings", nil)}
-	reason := refused.Check()
-	if !strings.Contains(reason, "allowed kinds") || !strings.Contains(reason, "apps/Deployment") {
-		t.Fatalf("Check = %q, want it to name the allowed kinds", reason)
+	if p.AllowsEnvironmentTemplate("prod-only") {
+		t.Error("the deny list should win")
+	}
+	if p.AllowsMiddlewareTemplate("redis") {
+		t.Error("a non-empty allow list should refuse an unlisted middleware template")
+	}
+	if !p.AllowsMiddlewareTemplate("mysql") {
+		t.Error("an allowed middleware template should be accepted")
 	}
 }
 

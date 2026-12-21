@@ -113,6 +113,42 @@ spec:
                       type: string
                     type: array
                 type: object
+              templatePolicy:
+                description: TemplatePolicy narrows the environment and middleware
+                  templates a group may use. Template definitions stay owned by agentenv;
+                  the group only states which of them it accepts. A name is the template's
+                  name, which is what the environment anchor records for its own environment
+                  template and its current middleware templates (a Kit is imported
+                  as a middleware template and has no separate object). An empty allow
+                  list means every template outside the deny list; a name in both
+                  lists is refused.
+                properties:
+                  allowedEnvironmentTemplates:
+                    description: AllowedEnvironmentTemplates, when set, is the only
+                      set of environment templates this group accepts.
+                    items:
+                      type: string
+                    type: array
+                  allowedMiddlewareTemplates:
+                    description: AllowedMiddlewareTemplates, when set, is the only
+                      set of middleware templates (including imported Kits) this group
+                      accepts.
+                    items:
+                      type: string
+                    type: array
+                  deniedEnvironmentTemplates:
+                    description: DeniedEnvironmentTemplates is refused even when the
+                      allow list is empty.
+                    items:
+                      type: string
+                    type: array
+                  deniedMiddlewareTemplates:
+                    description: DeniedMiddlewareTemplates is refused even when the
+                      allow list is empty.
+                    items:
+                      type: string
+                    type: array
+                type: object
             required:
             - cluster
             type: object

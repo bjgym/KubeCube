@@ -26,12 +26,12 @@ package resourcegroup
 
 import (
 	"fmt"
-	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/kinds"
 )
@@ -109,12 +109,19 @@ type Group struct {
 	// label selector.
 	Namespace string
 
-	// AllowedKinds, when set, is the only set of kinds a member may be.
+	// AllowedKinds, when set, is the only set of kinds the group's
+	// environment resources may have. It is an AI authorization policy; the
+	// anchor declared into the group is the structural node and is not
+	// filtered by it.
 	AllowedKinds []schema.GroupKind
 
-	// DeniedKinds narrows further. It can only narrow: the rules below hold
-	// whatever a group asks for.
+	// DeniedKinds narrows the kinds the group's environment resources may
+	// have, whatever AllowedKinds says.
 	DeniedKinds []schema.GroupKind
+
+	// TemplatePolicy is the group's environment and middleware template
+	// policy, checked against the anchor's recorded template names.
+	TemplatePolicy appv1.TemplatePolicy
 }
 
 // denylistedKinds are namespaced kinds the platform refuses as members. A
@@ -123,6 +130,16 @@ type Group struct {
 // sandbox and authorize against, and a claim is none of those safely.
 var denylistedKinds = []schema.GroupKind{
 	{Kind: "PersistentVolumeClaim"},
+}
+
+// AnchorKind is the only kind a person may declare into a group. Every
+// environment resource under the anchor is reached through ownerReferences and
+// is never declared by hand.
+const AnchorKind = "AgentEnvironment"
+
+// IsAnchor reports whether a kind is the group's one declarable kind.
+func IsAnchor(gk schema.GroupKind) bool {
+	return gk.Group == appv1.GroupVersion.Group && gk.Kind == AnchorKind
 }
 
 // Declaration is a candidate member.
@@ -150,6 +167,10 @@ func (d Declaration) Check() string {
 
 	gvk := d.Object.GroupVersionKind()
 
+	if !IsAnchor(gvk.GroupKind()) {
+		return fmt.Sprintf("%s is not an environment anchor, and only an environment anchor can be declared into a group", kinds.String(gvk.GroupKind()))
+	}
+
 	if kinds.IsClusterScoped(gvk.GroupKind()) {
 		return "is cluster-scoped, and a group holds namespaced objects only"
 	}
@@ -169,7 +190,7 @@ func (d Declaration) Check() string {
 		return alreadyDeclared(uid)
 	}
 
-	if reason := d.refusesKind(gvk.GroupKind()); reason != "" {
+	if reason := d.refusesTemplate(); reason != "" {
 		return reason
 	}
 
@@ -180,33 +201,39 @@ func alreadyDeclared(uid string) string {
 	return fmt.Sprintf("already belongs to group %s, and an object belongs to at most one group", uid)
 }
 
-func (d Declaration) refusesKind(gk schema.GroupKind) string {
-	for _, denied := range denylistedKinds {
-		if denied == gk {
-			return fmt.Sprintf("is a %s, which a group refuses as a member", gk.Kind)
-		}
-	}
-
-	for _, denied := range d.Group.DeniedKinds {
-		if denied == gk {
-			return "is refused by this group's denylist"
-		}
-	}
-
-	if len(d.Group.AllowedKinds) == 0 {
+// refusesTemplate checks the environment template and the current middleware
+// templates the anchor records against the group's policy.
+func (d Declaration) refusesTemplate() string {
+	policy := d.Group.TemplatePolicy
+	if len(policy.AllowedEnvironmentTemplates) == 0 && len(policy.DeniedEnvironmentTemplates) == 0 &&
+		len(policy.AllowedMiddlewareTemplates) == 0 && len(policy.DeniedMiddlewareTemplates) == 0 {
+		// A group with no template policy accepts whatever the environment
+		// uses; the anchor does not have to carry names for the check.
 		return ""
 	}
-
-	for _, allowed := range d.Group.AllowedKinds {
-		if allowed == gk {
-			return ""
+	spec, found, err := unstructured.NestedMap(d.Object.Object, "spec")
+	if err != nil || !found {
+		return "has no readable environment anchor spec"
+	}
+	templateName, _ := spec["templateName"].(string)
+	if templateName == "" {
+		return "does not name its environment template, so the group cannot check its template policy"
+	}
+	if !policy.AllowsEnvironmentTemplate(templateName) {
+		return fmt.Sprintf("uses environment template %q, which this group does not allow", templateName)
+	}
+	if len(policy.AllowedMiddlewareTemplates) == 0 && len(policy.DeniedMiddlewareTemplates) == 0 {
+		return ""
+	}
+	middlewares, _ := spec["middlewareTemplates"].([]interface{})
+	for _, value := range middlewares {
+		name, _ := value.(string)
+		if name == "" {
+			return "lists an empty middleware template name, so the group cannot check its template policy"
+		}
+		if !policy.AllowsMiddlewareTemplate(name) {
+			return fmt.Sprintf("uses middleware template %q, which this group does not allow", name)
 		}
 	}
-
-	allowed := make([]string, 0, len(d.Group.AllowedKinds))
-	for _, gk := range d.Group.AllowedKinds {
-		allowed = append(allowed, kinds.String(gk))
-	}
-
-	return fmt.Sprintf("is not in this group's allowed kinds (%s)", strings.Join(allowed, ", "))
+	return ""
 }

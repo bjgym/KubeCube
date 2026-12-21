@@ -25,7 +25,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,7 +36,6 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
 	mcfake "github.com/kubecube-io/kubecube/pkg/multicluster/client/fake"
-	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
@@ -457,60 +455,36 @@ func TestGrainReadySessionIssuesToken(t *testing.T) {
 	}
 }
 
-func TestGrainMemberDeclareListAndRelease(t *testing.T) {
+func TestGrainMemberBindingIsRejected(t *testing.T) {
 	storage := agentgrain.StorageNamespaceFor(grainUID, grainNS)
-	member := unstructuredObject("apps/v1", "Deployment", grainNS, "web", map[string]string{"app": "shop-web"})
+	member := anchorObject(grainNS, "env-1", "node-mysql", map[string]string{"app": "shop-web"})
 	startGrainPlatform(t, []client.Object{grainGroup(storage)}, nil)
 	withMemberMapper(t, memberMapper())
 	withMemberReads(t, newFakeDynamic(member))
 	router := newManualRouter()
 
 	declared := perform(router, http.MethodPost, "/api/v1/cube/resourcegroups/gym/shop-web/members?cluster=sit-98", grainUser,
-		[]byte(`{"apiVersion":"apps/v1","kind":"Deployment","name":"web"}`))
-	if declared.Code != http.StatusOK {
-		t.Fatalf("POST member = %d: %s", declared.Code, declared.Body.String())
+		[]byte(`{"apiVersion":"app.kubecube.io/v1","kind":"AgentEnvironment","name":"env-1"}`))
+	if declared.Code != http.StatusBadRequest {
+		t.Fatalf("POST member = %d, want 400: %s", declared.Code, declared.Body.String())
 	}
-	var declareAnswer struct {
-		Member struct {
-			Namespace string `json:"namespace"`
-		} `json:"member"`
-	}
-	decodeInto(t, declared, &declareAnswer)
-	if declareAnswer.Member.Namespace != grainNS {
-		t.Errorf("declared member namespace = %q, want %q", declareAnswer.Member.Namespace, grainNS)
-	}
-
-	// The fake member cluster has the label written in the target member
-	// namespace; the storage namespace never reaches the member call.
-	withMemberObjects(t, []*unstructured.Unstructured{
-		unstructuredObject("apps/v1", "Deployment", grainNS, "web", map[string]string{
-			resourcegroup.Label: grainGroupUID,
-			"app":               "shop-web",
-		}),
-	})
-	listed := perform(router, http.MethodGet, "/api/v1/cube/resourcegroups/gym/shop-web/members?cluster=sit-98", grainUser, nil)
-	if listed.Code != http.StatusOK {
-		t.Fatalf("GET members = %d: %s", listed.Code, listed.Body.String())
-	}
-	var memberList struct {
-		Namespace string `json:"namespace"`
-		Declared  []struct {
-			Name string `json:"name"`
-		} `json:"declared"`
-	}
-	decodeInto(t, listed, &memberList)
-	if memberList.Namespace != grainNS || len(memberList.Declared) != 1 || memberList.Declared[0].Name != "web" {
-		t.Errorf("member list = %+v", memberList)
+	if !strings.Contains(declared.Body.String(), "namespace-grain") {
+		t.Errorf("POST member refusal does not name the namespace-grain reason: %s", declared.Body.String())
 	}
 
 	released := perform(router, http.MethodDelete,
-		"/api/v1/cube/resourcegroups/gym/shop-web/members/Deployment/web?apiVersion=apps/v1&cluster=sit-98", grainUser, nil)
-	if released.Code != http.StatusOK {
-		t.Fatalf("DELETE member = %d: %s", released.Code, released.Body.String())
+		"/api/v1/cube/resourcegroups/gym/shop-web/members/AgentEnvironment/env-1?apiVersion=app.kubecube.io/v1&cluster=sit-98", grainUser, nil)
+	if released.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE member = %d, want 400: %s", released.Code, released.Body.String())
+	}
+	if !strings.Contains(released.Body.String(), "namespace-grain") {
+		t.Errorf("DELETE member refusal does not name the namespace-grain reason: %s", released.Body.String())
 	}
 
+	// The administrator boundary decides first: an ordinary grain user is
+	// refused with 403, not told about the binding rule.
 	forbidden := perform(router, http.MethodPost, "/api/v1/cube/resourcegroups/gym/shop-web/members?cluster=sit-98", grainOtherUser,
-		[]byte(`{"apiVersion":"apps/v1","kind":"Deployment","name":"web"}`))
+		[]byte(`{"apiVersion":"app.kubecube.io/v1","kind":"AgentEnvironment","name":"env-1"}`))
 	if forbidden.Code != http.StatusForbidden {
 		t.Errorf("POST member as non-admin = %d, want 403", forbidden.Code)
 	}
