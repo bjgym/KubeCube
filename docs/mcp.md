@@ -518,10 +518,17 @@ scope, baseline or audit as a governed object, and its tools run only inside the
 isolated runtime, not against production. The environment MCP endpoint
 (`kubecube-agentenv`'s `/mcp/group`) verifies the bearer session token against
 `GET /api/v1/cube/agent/session`, requires the session to be current and Ready
-and to carry the `agent_environment` tool, and maps the session's group UID to
-the group's one environment record. A revoked, expired or unready session stops
-working on the next call; a session of another group cannot reach this
-environment; no platform service credential is given to the caller.
+and to carry the `agent_environment` tool, and resolves the group's environment
+access: an environment template allowlist and one bound environment. Both are
+visible and editable in the group's 智能体环境接入 panel through agentenv's
+`GET`/`PUT /api/v1/agentenv/v1/agent-environment-access/{groupUID}`; the
+binding can follow the AI working-environment scheme or name any runtime in the
+group's namespace, and the template allowlist can allow all, a subset or none.
+An environment whose template is not allowed is refused even when it is
+running. A revoked, expired or unready session stops working on the next call;
+a session of another group cannot reach this environment; no platform service
+credential is given to the caller. Manual changes apply on the next call and
+are not overwritten by a provisioning scheme.
 `GET /api/v1/cube/agent/session` answers the authenticated session's scope for
 this check and never echoes the token or its id.
 
