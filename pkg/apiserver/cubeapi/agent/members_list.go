@@ -81,7 +81,7 @@ func (h *Handler) listMembers(c *gin.Context) {
 		"group":     group.Name,
 		"namespace": addr.MemberNamespace,
 		"groupUID":  group.Status.GroupUID,
-		"declared":  memberViews(inventory.Declared, string(rg.ClassDeclared)),
+		"declared":  memberViewsWithObjects(inventory.Declared, string(rg.ClassDeclared), objects),
 		"derived":   derivedMemberViews(inventory.Derived, graph),
 		"conflicts": inventory.Conflicts,
 	}

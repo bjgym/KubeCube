@@ -186,7 +186,7 @@ func listGroupResources(c *gin.Context) {
 	succeed(c, gin.H{
 		"group":     session.Spec.GroupRef.Name,
 		"groupUID":  session.Spec.GroupRef.UID,
-		"declared":  memberViews(inventory.Declared, "declared"),
+		"declared":  memberViewsWithObjects(inventory.Declared, "declared", objects),
 		"derived":   memberViews(inventory.Derived, "derived"),
 		"conflicts": inventory.Conflicts,
 	})
@@ -275,6 +275,13 @@ type memberView struct {
 	Kind       string `json:"kind"`
 	Namespace  string `json:"namespace,omitempty"`
 	Name       string `json:"name"`
+	// EnvironmentName is the display name an environment anchor records for
+	// its environment, when the view describes an anchor. The anchor's own
+	// name is the environment id; the display name is what a person recognizes.
+	EnvironmentName string `json:"environmentName,omitempty"`
+	// TemplateName is the environment template an anchor records, so a reader
+	// can see why a group's template policy accepts or refuses it.
+	TemplateName string `json:"templateName,omitempty"`
 	// DerivedFrom names the object a derived member was reached through. A
 	// declared member leaves it empty: "who brought this in" is a question with
 	// a human answer, and "why is this here" is the one a derived row has to
@@ -292,6 +299,29 @@ func memberViews(refs []resourcegroup.Ref, class string) []memberView {
 			Namespace:  ref.Namespace,
 			Name:       ref.Name,
 		})
+	}
+	return out
+}
+
+// memberViewsWithObjects is memberViews that fills the anchor's environment
+// name and template name from the objects the walk read. A derived member is
+// not an anchor and carries neither.
+func memberViewsWithObjects(refs []resourcegroup.Ref, class string, objects []*unstructured.Unstructured) []memberView {
+	out := memberViews(refs, class)
+	anchors := make(map[resourcegroup.Ref]*unstructured.Unstructured, len(objects))
+	for _, object := range objects {
+		if object != nil && resourcegroup.IsAnchor(object.GroupVersionKind().GroupKind()) {
+			anchors[resourcegroup.RefOf(object)] = object
+		}
+	}
+	for i := range out {
+		anchor, ok := anchors[resourcegroup.Ref{APIVersion: out[i].APIVersion, Kind: out[i].Kind, Namespace: out[i].Namespace, Name: out[i].Name}]
+		if !ok {
+			continue
+		}
+		spec, _, _ := unstructured.NestedMap(anchor.Object, "spec")
+		out[i].EnvironmentName, _ = spec["environmentName"].(string)
+		out[i].TemplateName, _ = spec["templateName"].(string)
 	}
 	return out
 }

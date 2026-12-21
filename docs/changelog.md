@@ -1,6 +1,18 @@
 # v1.9.3
 
 ## Feature
+- make `AgentEnvironment` (`app.kubecube.io/v1`, namespaced) the one group
+  member: agentenv creates one anchor per environment carrying the environment
+  id, name, template and current middleware templates, and runtime, middleware,
+  sync and exposed resources join the group through the anchor's
+  ownerReferences instead of carrying group labels of their own. Only anchors
+  are declarable or releasable; binding changes one label. `ResourceGroup`
+  gains `spec.templatePolicy` (allow/deny environment and middleware template
+  names, validated on create and update and checked when an anchor is
+  declared), `scope.allowedKinds`/`deniedKinds` is enforced as an authorization
+  kind policy in agent decisions with the anchor exempt, namespace-grain
+  members refuse anchor binding, and the agent proxy preserves an explicit
+  SSA field manager so spec and label writers remain separate.
 - add human-authorized, content-bound modification requests for sandbox AI
   sessions: `request_scale_workload`, `request_set_container_image`,
   `request_restart_workload` and `request_delete_workload` submit one typed,

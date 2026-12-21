@@ -47,6 +47,10 @@ type memberCandidateView struct {
 	Kind       string `json:"kind"`
 	Namespace  string `json:"namespace,omitempty"`
 	Name       string `json:"name"`
+	// EnvironmentName and TemplateName are the anchor's own display name and
+	// template name, for an environment anchor candidate.
+	EnvironmentName string `json:"environmentName,omitempty"`
+	TemplateName    string `json:"templateName,omitempty"`
 }
 
 // candidateDeniedKinds are namespaced kinds the picker never offers because
@@ -359,12 +363,17 @@ func memberCandidates(objects []*unstructured.Unstructured, group *appv1.Resourc
 		if declaration.Check() != "" {
 			continue
 		}
-		out = append(out, memberCandidateView{
+		view := memberCandidateView{
 			APIVersion: ref.APIVersion,
 			Kind:       ref.Kind,
 			Namespace:  ref.Namespace,
 			Name:       ref.Name,
-		})
+		}
+		if spec, _, _ := unstructured.NestedMap(object.Object, "spec"); spec != nil {
+			view.EnvironmentName, _ = spec["environmentName"].(string)
+			view.TemplateName, _ = spec["templateName"].(string)
+		}
+		out = append(out, view)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
