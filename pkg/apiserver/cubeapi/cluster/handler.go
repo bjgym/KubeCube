@@ -89,18 +89,23 @@ type clusterInfo struct {
 }
 
 type clusterMetaInfo struct {
-	ClusterName         string            `json:"clusterName"`
-	ClusterDescription  string            `json:"clusterDescription"`
-	NetworkType         string            `json:"networkType"`
-	HarborAddr          string            `json:"harborAddr"`
-	IsMemberCluster     bool              `json:"isMemberCluster"`
-	IsWritable          bool              `json:"isWritable"`
-	CreateTime          time.Time         `json:"createTime"`
-	KubeApiServer       string            `json:"kubeApiServer"`
-	Status              string            `json:"status"`
-	IngressDomainSuffix string            `json:"ingressDomainSuffix,omitempty"`
-	Labels              map[string]string `json:"labels,omitempty"`
-	Annotations         map[string]string `json:"annotations,omitempty"`
+	ClusterName         string    `json:"clusterName"`
+	ClusterDescription  string    `json:"clusterDescription"`
+	NetworkType         string    `json:"networkType"`
+	HarborAddr          string    `json:"harborAddr"`
+	IsMemberCluster     bool      `json:"isMemberCluster"`
+	IsWritable          bool      `json:"isWritable"`
+	CreateTime          time.Time `json:"createTime"`
+	KubeApiServer       string    `json:"kubeApiServer"`
+	Status              string    `json:"status"`
+	IngressDomainSuffix string    `json:"ingressDomainSuffix,omitempty"`
+	// AccessScope and ManagedNamespace carry the membership grain so a platform
+	// component reading clusters/info can refuse work the grain does not host
+	// (for example an agent environment needs a cluster-grain member).
+	AccessScope      string            `json:"accessScope,omitempty"`
+	ManagedNamespace string            `json:"managedNamespace,omitempty"`
+	Labels           map[string]string `json:"labels,omitempty"`
+	Annotations      map[string]string `json:"annotations,omitempty"`
 
 	// How this cluster came to be part of the platform, and what kind of
 	// credential the pivot holds for it. Both are read-only and derived; see

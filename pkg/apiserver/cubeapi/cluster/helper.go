@@ -277,6 +277,8 @@ func makeMetadataInfo(cluster clusterv1.Cluster) clusterMetaInfo {
 	info.KubeApiServer = cluster.Spec.KubernetesAPIEndpoint
 	info.NetworkType = cluster.Spec.NetworkType
 	info.IngressDomainSuffix = cluster.Spec.IngressDomainSuffix
+	info.AccessScope = string(cluster.Spec.AccessScope)
+	info.ManagedNamespace = cluster.Spec.ManagedNamespace
 	info.Labels = cluster.Labels
 	// A copy, not the same map: the fallback below writes into it, and writing
 	// into the Cluster object's own annotations would change what every other

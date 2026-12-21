@@ -230,3 +230,22 @@ func TestMetaCarriesTheStatusReason(t *testing.T) {
 		t.Errorf("CredentialKind = %q, want %q", meta.CredentialKind, credentialServiceAccount)
 	}
 }
+
+// A platform component reading clusters/info needs the membership grain to
+// refuse work the grain does not host (agent environments need a cluster-grain
+// member). The metadata answer must carry the fields from the Cluster spec.
+func TestClusterMetaCarriesAccessScope(t *testing.T) {
+	cluster := clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c1"},
+		Spec: clusterv1.ClusterSpec{
+			AccessScope:      clusterv1.NamespaceScope,
+			ManagedNamespace: "gym",
+		},
+	}
+
+	meta := makeMetadataInfo(cluster)
+
+	if meta.AccessScope != string(clusterv1.NamespaceScope) || meta.ManagedNamespace != "gym" {
+		t.Errorf("metadata access scope = %q / %q, want namespace / gym", meta.AccessScope, meta.ManagedNamespace)
+	}
+}
