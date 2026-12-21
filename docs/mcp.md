@@ -52,8 +52,11 @@ and the class decides how a call is allowed:
 For a resource-access call, all of these have to hold:
 
 1. The session's owner still has RBAC for the object in the member cluster.
-2. No `Deny` authorization matches the target.
-3. Some `Allow` authorization matches it, where a match means the namespace is in
+2. The group's `scope.allowedKinds`/`scope.deniedKinds` admits the object's kind.
+   The same policy bounds sandbox writes and modification requests, and an
+   environment anchor is structural and exempt.
+3. No `Deny` authorization matches the target.
+4. Some `Allow` authorization matches it, where a match means the namespace is in
    the authorization's list, the kind is in its kind list (empty means every
    namespaced kind), its labels and annotations are a subset of the object's, and
    the object is in its object list (empty means every object).

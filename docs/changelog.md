@@ -10,7 +10,8 @@
   gains `spec.templatePolicy` (allow/deny environment and middleware template
   names, validated on create and update and checked when an anchor is
   declared), `scope.allowedKinds`/`deniedKinds` is enforced as an authorization
-  kind policy in agent decisions with the anchor exempt, namespace-grain
+  kind policy in agent decisions, sandbox writes and modification requests
+  (checked again at execution) with the anchor exempt, namespace-grain
   members refuse anchor binding, and the agent proxy preserves an explicit
   SSA field manager so spec and label writers remain separate.
 - add human-authorized, content-bound modification requests for sandbox AI

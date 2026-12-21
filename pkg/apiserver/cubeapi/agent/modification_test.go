@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,8 +201,17 @@ func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, ta
 // already-configured sessions.
 func modTestPlatformWithSession(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, session *appv1.AgentSession, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
+	return modTestPlatformWithScope(t, environment, target, session, appv1.Scope{}, extraPivot, extraMember)
+}
+
+// modTestPlatformWithScope is modTestPlatformWithSession with a group scope, for
+// tests of the kind policy a modification must obey.
+func modTestPlatformWithScope(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, session *appv1.AgentSession, scope appv1.Scope, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
+	t.Helper()
+	group := groupObject()
+	group.Spec.Scope = scope
 	pivot := []client.Object{
-		groupObject(),
+		group,
 		session,
 		// The fake controller-runtime client only enables a status subresource
 		// for types it has seen in its initial object set. A hidden placeholder
@@ -668,6 +678,42 @@ func TestModificationSubmissionGuards(t *testing.T) {
 	recorder = submitModification(t, newModificationAgentRouter(pending), agentapi.ModificationActionScale, scaleBody("pending-1", 2))
 	if recorder.Code != http.StatusConflict {
 		t.Fatalf("pending session submit = %d, want 409: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// The group's kind policy bounds a modification like any other write: a denied
+// kind is refused at submission and again if the policy narrows before execution.
+func TestModificationSubmissionRefusesKindTheGroupDenies(t *testing.T) {
+	recorder, session := modTestPlatformWithScope(t, appv1.EnvironmentDev,
+		modTestDeploymentIn(modTestNamespace, "web", 2), modTestSession(),
+		appv1.Scope{DeniedKinds: []string{"apps/Deployment"}}, nil, nil)
+	withModificationRBAC(t, func(string, string, string, string) bool { return true })
+
+	router := newModificationAgentRouter(session)
+	submitted := submitModification(t, router, agentapi.ModificationActionScale, scaleBody("kind-denied", 3))
+	if submitted.Code != http.StatusForbidden {
+		t.Fatalf("submit = %d, want 403: %s", submitted.Code, submitted.Body.String())
+	}
+	if !strings.Contains(submitted.Body.String(), "kind policy") {
+		t.Errorf("refusal = %s, want the group kind policy named", submitted.Body.String())
+	}
+	if len(recorder.calls) != 0 {
+		t.Errorf("a refused submission wrote to the member: %+v", recorder.calls)
+	}
+	requests := &appv1.ModificationRequestList{}
+	cli, err := pivot()
+	if err != nil {
+		t.Fatalf("pivot: %v", err)
+	}
+	if err := cli.Direct().List(context.Background(), requests); err != nil {
+		t.Fatalf("listing modification requests: %v", err)
+	}
+	for _, request := range requests.Items {
+		// The fixture carries a status-registration placeholder; the submission's
+		// own request is the one that would have a session reference.
+		if request.Spec.SessionRef.Name != "" {
+			t.Errorf("the refused submission created the modification request %s", request.Name)
+		}
 	}
 }
 

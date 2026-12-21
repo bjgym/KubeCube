@@ -30,6 +30,7 @@ import (
 	"github.com/gin-gonic/gin"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
@@ -40,6 +41,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	mgrclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
@@ -118,6 +120,51 @@ func decodeModificationSubmission(c *gin.Context, into *modificationSubmission) 
 		return err
 	}
 	return nil
+}
+
+// groupKindRefusal answers whether the session group's kind policy excludes the
+// target type. A modification is a write, so the group's allow and deny lists
+// bound it like a resource decision; the environment anchor is structural and
+// exempt, matching the decision path.
+func groupKindRefusal(ctx context.Context, session *appv1.AgentSession, apiVersion, kind string) (bool, string, error) {
+	group, err := GroupOfSession(ctx, session)
+	if err != nil {
+		return false, "", err
+	}
+	return scopeKindRefusal(group, apiVersion, kind)
+}
+
+// requestGroupKindRefusal applies the same rule at execution, where only the
+// request's group reference is at hand: an approval that was given while a kind
+// was allowed must not execute after the group's policy took it away.
+func requestGroupKindRefusal(ctx context.Context, ref appv1.GroupRef, apiVersion, kind string) (bool, string, error) {
+	group, err := resourceGroupOf(ctx, ref.Namespace, ref.Name)
+	if err != nil {
+		return false, "", err
+	}
+	if group == nil {
+		return false, "", nil
+	}
+	return scopeKindRefusal(group, apiVersion, kind)
+}
+
+func scopeKindRefusal(group *appv1.ResourceGroup, apiVersion, kind string) (bool, string, error) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return false, "", err
+	}
+	gvk := gv.WithKind(kind)
+	if resourcegroup.IsAnchor(gvk.GroupKind()) {
+		return false, "", nil
+	}
+	if !permission.KindPolicyOf(group.Spec.Scope).Refuses(gvk) {
+		return false, "", nil
+	}
+	name := gvk.Kind
+	if gvk.Group != "" {
+		name = gvk.Group + "/" + name
+	}
+	return true, name, nil
 }
 
 func validateModificationSubmission(tool appv1.ToolName, sub *modificationSubmission) (appv1.ModificationOperation, error) {
@@ -353,6 +400,13 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
 		return
 	}
+	if refused, kind, err := groupKindRefusal(ctx, &session, target.APIVersion, target.Kind); err != nil {
+		fail(c, http.StatusInternalServerError, "reading the session group's kind policy: %s", err.Error())
+		return
+	} else if refused {
+		fail(c, http.StatusForbidden, "the group's kind policy does not allow %s", kind)
+		return
+	}
 	autoMatch, err := resolveDefaultApproval(ctx, &session, tool, &target, object, resolution)
 	if err != nil {
 		chain := audit.ChainFrom(c)
@@ -574,6 +628,11 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 	}
 	if err := sameModificationBoundary(groupScope, targetScope); err != nil {
 		return nil, modFail(http.StatusForbidden, "%s", err.Error())
+	}
+	if refused, kind, err := groupKindRefusal(ctx, session, target.APIVersion, target.Kind); err != nil {
+		return nil, modFail(http.StatusInternalServerError, "reading the session group's kind policy: %s", err.Error())
+	} else if refused {
+		return nil, modFail(http.StatusForbidden, "the group's kind policy does not allow %s", kind)
 	}
 	policies, err := loadModificationPolicies(ctx)
 	if err != nil {

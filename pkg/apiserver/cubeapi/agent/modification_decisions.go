@@ -528,6 +528,13 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 			return result
 		}
 	}
+	if refused, kind, err := requestGroupKindRefusal(ctx, request.Spec.GroupRef, target.APIVersion, target.Kind); err != nil {
+		result.Message = "TARGET_CHANGED: reading the group's kind policy before execution failed: " + err.Error()
+		return result
+	} else if refused {
+		result.Message = "TARGET_CHANGED: the group's kind policy no longer allows " + kind
+		return result
+	}
 	allowed, err := targetRBAC(ctx, target.Cluster, executor, request.Spec.Operation.Tool, target.Kind, target.Namespace)
 	if err != nil {
 		result.Message = "live executor RBAC could not be checked: " + err.Error()

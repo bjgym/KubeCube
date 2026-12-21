@@ -202,7 +202,7 @@ func TestSandboxWriteNeedsSandboxMode(t *testing.T) {
 // apply records the change set, applies it and leaves it in phase Applied.
 func TestApplyRecordsAndAppliesAChangeSet(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject())
 	withSandboxClients(t, member, member)
 	withSandboxWriter(t, &fakeSandboxWriter{})
@@ -265,7 +265,7 @@ func TestApplyRecordsAndAppliesAChangeSet(t *testing.T) {
 // results: the failure is inspectable rather than invisible (N8).
 func TestFailedApplyLeavesAFailedChangeSet(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject())
 	withSandboxClients(t, member, member)
 	withSandboxWriter(t, &failingWriter{failOn: "smoke-b"})
@@ -296,7 +296,7 @@ func TestFailedApplyLeavesAFailedChangeSet(t *testing.T) {
 // The lock is what makes one session's writes serial (N17).
 func TestApplyWhileLockedIsConflict(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Name:      constants.SandboxLockName,
 		Namespace: testSandboxNamespace,
@@ -326,7 +326,7 @@ func TestApplyWhileLockedIsConflict(t *testing.T) {
 // A manifest set that targets production is refused by the platform.
 func TestApplyOutsideTheSandboxIsForbidden(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject())
 	withSandboxClients(t, member, member)
 	withSandboxWriter(t, &fakeSandboxWriter{})
@@ -344,7 +344,7 @@ func TestApplyOutsideTheSandboxIsForbidden(t *testing.T) {
 // one that exists.
 func TestApplyIntoAReplacedSandboxIsConflict(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 
 	namespace := sandboxNamespaceObject()
 	namespace.UID = types.UID("another-uid")
@@ -364,7 +364,7 @@ func TestApplyIntoAReplacedSandboxIsConflict(t *testing.T) {
 // validate stores the evidence on the change set it checked (D14).
 func TestValidateStoresEvidenceOnTheChangeSet(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 
 	manifests := configManifest(testSandboxNamespace, "smoke", "v1")
 	objects, err := parseManifests([]string{manifests})
@@ -436,7 +436,7 @@ func TestValidateStoresEvidenceOnTheChangeSet(t *testing.T) {
 func TestSmokeTestAnswersWithAReceipt(t *testing.T) {
 	t.Setenv("MCP_SANDBOX_ALLOWED_REGISTRIES", "docker.io")
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject())
 	withSandboxClients(t, member, member)
 
@@ -485,7 +485,7 @@ func TestSmokeTestRefusesDisallowedImages(t *testing.T) {
 		t.Run("allowlist="+allowlist, func(t *testing.T) {
 			t.Setenv("MCP_SANDBOX_ALLOWED_REGISTRIES", allowlist)
 			session := sandboxSession()
-			startPlatform(t, []client.Object{session}, nil)
+			startPlatform(t, []client.Object{groupObject(), session}, nil)
 			member := sandboxMemberClient(t, sandboxNamespaceObject())
 			withSandboxClients(t, member, member)
 
@@ -505,7 +505,7 @@ func TestSmokeTestRefusesDisallowedImages(t *testing.T) {
 // destroy deletes the namespace and ends the session.
 func TestDestroySandboxEndsTheSession(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	namespace := sandboxNamespaceObject()
 	member := sandboxMemberClient(t, namespace)
 	withSandboxClients(t, member, member)
@@ -562,7 +562,7 @@ func (w *failingWriter) Apply(_ context.Context, objects []unstructured.Unstruct
 // set that apply recorded, so a proposal can find it by digest (D14).
 func TestValidateBindsManifestsToTheRecordedChangeSet(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject())
 	withSandboxClients(t, member, member)
 	withSandboxWriter(t, &fakeSandboxWriter{})
@@ -604,7 +604,7 @@ func TestValidateBindsManifestsToTheRecordedChangeSet(t *testing.T) {
 // A rollback replays a recorded set and records the replay as a new change set.
 func TestRollbackReplaysARecordedChangeSet(t *testing.T) {
 	session := sandboxSession()
-	startPlatform(t, []client.Object{session}, nil)
+	startPlatform(t, []client.Object{groupObject(), session}, nil)
 	member := sandboxMemberClient(t, sandboxNamespaceObject())
 	withSandboxClients(t, member, member)
 	withSandboxWriter(t, &fakeSandboxWriter{})
@@ -638,6 +638,29 @@ func TestRollbackReplaysARecordedChangeSet(t *testing.T) {
 	}
 	if answer.Phase != changeSetPhaseApplied {
 		t.Errorf("phase = %q, want %q", answer.Phase, changeSetPhaseApplied)
+	}
+}
+
+// The group's kind policy bounds sandbox writes too: a denylisted kind is
+// refused before anything is recorded.
+func TestSandboxWriteObeysGroupKindPolicy(t *testing.T) {
+	session := sandboxSession()
+	group := groupObject()
+	group.Spec.Scope.AllowedKinds = []string{"apps/Deployment"}
+	startPlatform(t, []client.Object{group, session}, nil)
+	member := sandboxMemberClient(t, sandboxNamespaceObject())
+	withSandboxClients(t, member, member)
+	withSandboxWriter(t, &fakeSandboxWriter{})
+
+	router := newSandboxRouter(session)
+	recorder := perform(router, http.MethodPost, agentapi.ChangeSets(), "", bodyOf(t, map[string]interface{}{
+		"manifests": []string{configManifest(testSandboxNamespace, "smoke", "v1")},
+	}))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("apply = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "kind") {
+		t.Errorf("refusal = %s, want the group kind policy named", recorder.Body.String())
 	}
 }
 

@@ -46,6 +46,7 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/sandbox"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -138,6 +139,9 @@ type sandboxTarget struct {
 	platform  client.Client
 	namespace string
 	uid       string
+	// kinds is the session group's authorization kind policy, applied to the
+	// manifests a sandbox write installs as well as to resource tools.
+	kinds permission.KindPolicy
 }
 
 // sandboxTargetOf establishes the sandbox one write tool runs in.
@@ -209,12 +213,19 @@ func sandboxTargetOf(c *gin.Context, tool appv1.ToolName) (*sandboxTarget, bool)
 		return nil, false
 	}
 
+	group, err := GroupOfSession(c.Request.Context(), &session)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "reading the session's group: %s", err.Error())
+		return nil, false
+	}
+
 	return &sandboxTarget{
 		session:   session,
 		client:    subject,
 		platform:  platform,
 		namespace: namespace,
 		uid:       session.Status.SandboxNamespaceUID,
+		kinds:     permission.KindPolicyOf(group.Spec.Scope),
 	}, true
 }
 
@@ -306,10 +317,10 @@ func validateSandboxChange(c *gin.Context) {
 		}
 	}
 
-	writer := sandboxWriterFor(target.client, sandboxPolicy(target.namespace))
+	writer := sandboxWriterFor(target.client, sandboxPolicy(target.namespace, target.kinds))
 
 	policyResult := appv1.EvidencePassed
-	if violations := sandboxPolicy(target.namespace).Check(objects); len(violations) > 0 {
+	if violations := sandboxPolicy(target.namespace, target.kinds).Check(objects); len(violations) > 0 {
 		policyResult = appv1.EvidenceFailed
 		answer["violations"] = violationStrings(violations)
 	}
@@ -378,7 +389,7 @@ func applySandboxChangeSet(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the manifests could not be read: %s", err.Error())
 		return
 	}
-	if !policyAllows(c, target.namespace, objects) {
+	if !policyAllows(c, target, objects) {
 		return
 	}
 
@@ -417,7 +428,7 @@ func rollbackSandboxChangeSet(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "reading the change set: %s", err.Error())
 		return
 	}
-	if !policyAllows(c, target.namespace, record.objects) {
+	if !policyAllows(c, target, record.objects) {
 		return
 	}
 
@@ -445,7 +456,7 @@ func applyRecorded(c *gin.Context, target *sandboxTarget, objects []unstructured
 		return nil, false
 	}
 
-	writer := sandboxWriterFor(target.client, sandboxPolicy(target.namespace))
+	writer := sandboxWriterFor(target.client, sandboxPolicy(target.namespace, target.kinds))
 	results := make([]objectResult, 0, len(objects))
 	phase := changeSetPhaseApplied
 	var firstErr error
@@ -499,8 +510,8 @@ func applyRecorded(c *gin.Context, target *sandboxTarget, objects []unstructured
 // cluster-scoped kind or runs a privileged container is refused before anything
 // is recorded: a refusal that changes nothing is cheaper to reason about than a
 // change set that exists because something was refused.
-func policyAllows(c *gin.Context, namespace string, objects []unstructured.Unstructured) bool {
-	violations := sandboxPolicy(namespace).Check(objects)
+func policyAllows(c *gin.Context, target *sandboxTarget, objects []unstructured.Unstructured) bool {
+	violations := sandboxPolicy(target.namespace, target.kinds).Check(objects)
 	if len(violations) == 0 {
 		return true
 	}
@@ -823,8 +834,13 @@ func parseManifests(manifests []string) ([]unstructured.Unstructured, error) {
 // registries come from the deployment's environment; an empty allowlist is the
 // closed answer, and the check below enforces it (a library policy with no
 // allowlist would allow every image).
-func sandboxPolicy(namespace string) sandbox.Policy {
-	return sandbox.Policy{Namespace: namespace, AllowedRegistries: allowedRegistries()}
+func sandboxPolicy(namespace string, kinds permission.KindPolicy) sandbox.Policy {
+	return sandbox.Policy{
+		Namespace:         namespace,
+		AllowedRegistries: allowedRegistries(),
+		AllowedKinds:      kinds.Allowed,
+		DeniedKinds:       kinds.Denied,
+	}
 }
 
 // allowedRegistries reads the registry allowlist the deployment was configured
