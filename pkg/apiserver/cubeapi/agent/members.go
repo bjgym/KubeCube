@@ -42,7 +42,7 @@ type memberRequest struct {
 	Name       string `json:"name"`
 }
 
-// declareMember labels one existing object as a member of a group.
+// declareMember labels one existing environment anchor as a member of a group.
 //
 // The label is written on the member cluster. On a cluster-grain member it is
 // written as the logged-in user, so the member's RBAC decides; on a

@@ -43,9 +43,9 @@ and the class decides how a call is allowed:
 | Session capability (1) | `agent_environment` | The session's allowlist; the environment endpoint verifies this session's token and the same tool. The environment's composite record is not a group member (its anchor joins a group only when a person binds it) and it is not a production resource. |
 | Resource access (7) | `get_resource`, `list_resources`, `get_events`, `get_logs`, `render_member`, `validate_change`, `list_chart_versions` | The group's live membership and the session's authorizations, AND-ed over namespace, kind, labels, annotations and objects. `list_resources` filters each object through the same decision a single read uses. This is the only class a `PermissionRequest` approval may widen. |
 | Operation (3) | `resource_apply`, `resource_delete`, `pod_exec` | An `allow` authorization naming that operation on the target and the `direct` execution mode. The tools exist only in a sandbox session; a readonly session has no write path, and a grain workspace rejects them. Apply returns object identity rather than a manifest, and exec never returns the Pod manifest. |
-| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, and the write lands in the session's own sandbox namespace. |
+| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, the write lands in the session's own sandbox namespace, and the group's kind policy bounds the manifest kinds. |
 | Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
-| Modification request (4) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload` | A request-only tool: a sandbox session whose allowlist carries it asks for one typed operation on one target; the call records a `ModificationRequest` and normally writes nothing. Normally the session owner consents and target authorities approve; a request matching the session's embedded policy default approval for that group member and tool instead executes once immediately as the owner. The decision uses the session mode, allowlist and applicable policies, not an object authorization; a `PermissionRequest` cannot ask for one. |
+| Modification request (4) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload` | A request-only tool: a sandbox session whose allowlist carries it asks for one typed operation on one target; the call records a `ModificationRequest` and normally writes nothing. Normally the session owner consents and target authorities approve; a request matching the session's embedded policy default approval for that group member and tool instead executes once immediately as the owner. The decision uses the session mode, allowlist, applicable policies and the group's kind policy, not an object authorization; a `PermissionRequest` cannot ask for one. |
 
 ## How a decision is made
 
@@ -163,7 +163,9 @@ never execution input: execution rebuilds the write from the typed operation and
 pinned target. The agent receives the receipt only, never the snapshot or target
 content.
 
-After pinning the target, the platform checks the requesting session's embedded
+After pinning the target, the group's kind policy must admit the target kind; a
+kind it excludes is refused at submission and checked again when an approved
+request executes. The platform then checks the requesting session's embedded
 `spec.modificationApproval.defaultApprovedMembers`. That policy is this session's
 own field, its grant must name this tool and target identity, and the target's
 UID must equal the stored UID. The target must still be a member of the
