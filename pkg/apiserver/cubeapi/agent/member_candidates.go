@@ -53,11 +53,11 @@ type memberCandidateView struct {
 	TemplateName    string `json:"templateName,omitempty"`
 }
 
-// candidateDeniedKinds are namespaced kinds the picker never offers because
-// they are platform records or namespace plumbing rather than objects a group
-// is formed around. This is a discovery filter, not a declaration rule: the
-// declaration path still accepts any namespaced kind outside the group's own
-// denylist, and manual entry remains the way to name an unusual object.
+// candidateDeniedKinds are namespaced kinds the permission-option picker
+// never offers because they are platform records or namespace plumbing rather
+// than objects an environment or an authorization is formed around. Member
+// candidates now read only AgentEnvironment anchors, so this list serves the
+// permission editor.
 var candidateDeniedKinds = map[schema.GroupKind]bool{
 	{Group: "app.kubecube.io", Kind: "ResourceGroup"}:         true,
 	{Group: "app.kubecube.io", Kind: "AgentSession"}:          true,
@@ -75,12 +75,12 @@ var candidateDeniedKinds = map[schema.GroupKind]bool{
 	{Group: "discovery.k8s.io", Kind: "EndpointSlice"}:        true,
 }
 
-// defaultCandidateKinds are the kinds the picker offers when the group has no
-// allowedKinds list of its own. They are the workload, configuration, routing
-// and policy objects a group is usually formed around; custom resources are
-// offered when a group allows them, and any other namespaced kind stays
-// reachable through manual entry. Listing only these kinds also keeps the
-// picker fast on a cluster that serves hundreds of CRDs.
+// defaultCandidateKinds are the object kinds the permission-option picker
+// lists for a group with no allowedKinds of its own. They are the workload,
+// configuration, routing and policy objects a group is usually formed around;
+// custom resources are offered when a group allows them, and any other
+// namespaced kind stays reachable through manual entry. Listing only these
+// kinds also keeps the picker fast on a cluster that serves hundreds of CRDs.
 var defaultCandidateKinds = []schema.GroupKind{
 	{Group: "apps", Kind: "Deployment"},
 	{Group: "apps", Kind: "StatefulSet"},
@@ -115,10 +115,10 @@ var fixedCandidateResources = []candidateResource{
 // could declare next.
 //
 // The member list answers a stored fact; this answers the question that comes
-// just before a declaration. Both read the same namespace walk and apply the
-// same membership rules, so the picker cannot offer an object the declaration
-// path would refuse, and manual entry remains the fallback for a kind the
-// caller may not list.
+// just before a declaration. It reads the group's AgentEnvironment anchors and
+// applies the same declaration rules, so the picker cannot offer an anchor the
+// declaration path would refuse. Manual entry remains the fallback when a
+// caller may not list anchors.
 //
 // The gate is the declaration verb rather than the group's read verb: a caller
 // who may read a group sees its members, while a caller who may declare into it
@@ -270,7 +270,7 @@ type candidateResource struct {
 // candidateResourcesFor selects the listable resource types for one group from
 // what the member cluster serves. A group with allowedKinds is honoured as
 // written (still without Secrets, Events and the candidate denylist); otherwise
-// the picker reads defaultCandidateKinds.
+// the permission-option picker reads defaultCandidateKinds.
 func candidateResourcesFor(resourceLists []*metav1.APIResourceList, group *appv1.ResourceGroup) []candidateResource {
 	wanted := map[schema.GroupKind]bool{}
 	if len(group.Spec.Scope.AllowedKinds) > 0 {
@@ -319,15 +319,12 @@ func candidateResourcesFor(resourceLists []*metav1.APIResourceList, group *appv1
 // memberCandidates filters one namespace walk down to the objects a person can
 // declare into one group.
 //
-// An object already in the group is represented by the member list; a Secret or
-// Event is never a member; an object with an ownerReference is a child of
-// another object and joins through its owner, while a standalone object has no
-// owner and stays selectable; and everything the resource-group declaration
-// rules refuse - cluster-scoped objects, materialized copies, another group's
-// member, a kind outside this group's allow/deny lists - is left out, as are
-// the platform records and namespace plumbing in candidateDeniedKinds. The
-// result is sorted by kind and name so the API answer is stable and a picker
-// can group it without depending on discovery order.
+// Only an environment anchor can be declared: the read already selected
+// AgentEnvironment objects and this applies the declaration rules (cluster
+// scope, already in the group, another group's member, template policy). The
+// object-kind filters remain for the permission-option picker. The result is
+// sorted by kind and name so the API answer is stable and a picker can group it
+// without depending on discovery order.
 func memberCandidates(objects []*unstructured.Unstructured, group *appv1.ResourceGroup, namespace string) []memberCandidateView {
 	inventory := resourcegroup.TakeInventory(objects, string(group.UID))
 	members := make(map[resourcegroup.Ref]bool, len(inventory.Members()))

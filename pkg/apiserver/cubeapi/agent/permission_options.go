@@ -241,12 +241,13 @@ func readPermissionOptions(
 
 // permissionOptionResources selects what the kind and object pickers offer.
 //
-// Kinds are the group's usual types plus every namespaced kind the cluster
-// discovery can resolve, without Secrets, Events, platform records or the
-// group's own denylist. Objects come from the group's usual types (or its
-// allowedKinds when it has one) plus the kinds the form already selected, so
-// choosing a CRD kind makes its objects pickable without listing every CRD on
-// every dialog open.
+// Kinds are the group's usual types plus every namespaced kind discovery can
+// resolve, without Secrets, Events, platform records, the group's denylist or
+// kinds outside its allowedKinds. The group's scope is an authorization kind
+// policy, so a manual grant can name only a kind a session could actually
+// reach. Objects come from the group's usual types (or its allowedKinds when
+// it has one) plus the kinds the form already selected, so choosing a CRD kind
+// makes its objects pickable without listing every CRD on every dialog open.
 func permissionOptionResources(
 	lists []*metav1.APIResourceList,
 	group *appv1.ResourceGroup,
@@ -254,6 +255,7 @@ func permissionOptionResources(
 ) ([]candidateResource, []candidateResource) {
 	all := append([]candidateResource{}, defaultCandidateResources(group)...)
 	all = append(all, permissionOptionDiscoveredResources(lists, group)...)
+	all = permissionOptionAllowedResources(group, all)
 	all = uniqueCandidateResources(all)
 	sortCandidateResources(all)
 
@@ -263,17 +265,7 @@ func permissionOptionResources(
 			// Without discovery only the built-in resources can be resolved.
 			// Keep the allowed built-in kinds so the picker still works, while
 			// a custom allowed kind stays reachable through manual entry.
-			allowed := map[schema.GroupKind]bool{}
-			for _, gk := range scopeKinds(group.Spec.Scope.AllowedKinds) {
-				allowed[gk] = true
-			}
-			objectResources = objectResources[:0]
-			for _, resource := range defaultCandidateResources(group) {
-				gk := schema.GroupKind{Group: resource.gvr.Group, Kind: resource.kind}
-				if allowed[gk] {
-					objectResources = append(objectResources, resource)
-				}
-			}
+			objectResources = permissionOptionAllowedResources(group, objectResources)
 		} else {
 			objectResources = candidateResourcesFor(lists, group)
 		}
@@ -295,10 +287,37 @@ func permissionOptionResources(
 }
 
 // permissionOptionDiscoveredResources turns preferred namespaced discovery
-// into candidate resource types. It intentionally does not restrict kinds to
-// the group's allowedKinds: those limit what can be a member, while a manual
-// authorization has its own target. Secrets, Events and the platform/plumbing
-// denylist are still not offered.
+// into candidate resource types. The group's allowedKinds is applied by the
+// caller (permissionOptionAllowedResources); Secrets, Events and the
+// platform/plumbing denylist are never offered.
+// permissionOptionAllowedResources keeps only kinds the group's authorization
+// kind policy allows: a kind on deniedKinds is refused, and a non-empty
+// allowedKinds limits reach to the kinds it names.
+func permissionOptionAllowedResources(group *appv1.ResourceGroup, resources []candidateResource) []candidateResource {
+	allowed := map[schema.GroupKind]bool{}
+	if len(group.Spec.Scope.AllowedKinds) > 0 {
+		for _, gk := range scopeKinds(group.Spec.Scope.AllowedKinds) {
+			allowed[gk] = true
+		}
+	}
+	denied := map[schema.GroupKind]bool{}
+	for _, gk := range scopeKinds(group.Spec.Scope.DeniedKinds) {
+		denied[gk] = true
+	}
+	out := make([]candidateResource, 0, len(resources))
+	for _, resource := range resources {
+		gk := schema.GroupKind{Group: resource.gvr.Group, Kind: resource.kind}
+		if denied[gk] {
+			continue
+		}
+		if len(allowed) > 0 && !allowed[gk] {
+			continue
+		}
+		out = append(out, resource)
+	}
+	return out
+}
+
 func permissionOptionDiscoveredResources(
 	lists []*metav1.APIResourceList,
 	group *appv1.ResourceGroup,
