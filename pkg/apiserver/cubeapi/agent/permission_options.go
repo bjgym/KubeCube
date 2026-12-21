@@ -283,13 +283,12 @@ func permissionOptionResources(
 			}
 		}
 	}
+	// A form may pre-select a kind this group's policy refuses; the kind
+	// policy still wins over the grant being edited.
+	objectResources = permissionOptionAllowedResources(group, objectResources)
 	return all, uniqueCandidateResources(objectResources)
 }
 
-// permissionOptionDiscoveredResources turns preferred namespaced discovery
-// into candidate resource types. The group's allowedKinds is applied by the
-// caller (permissionOptionAllowedResources); Secrets, Events and the
-// platform/plumbing denylist are never offered.
 // permissionOptionAllowedResources keeps only kinds the group's authorization
 // kind policy allows: a kind on deniedKinds is refused, and a non-empty
 // allowedKinds limits reach to the kinds it names.
@@ -318,6 +317,10 @@ func permissionOptionAllowedResources(group *appv1.ResourceGroup, resources []ca
 	return out
 }
 
+// permissionOptionDiscoveredResources turns preferred namespaced discovery
+// into candidate resource types. The group's allowedKinds is applied by the
+// caller (permissionOptionAllowedResources); Secrets, Events and the
+// platform/plumbing denylist are never offered.
 func permissionOptionDiscoveredResources(
 	lists []*metav1.APIResourceList,
 	group *appv1.ResourceGroup,
