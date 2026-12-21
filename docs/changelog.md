@@ -14,6 +14,20 @@
   (checked again at execution) with the anchor exempt, namespace-grain
   members refuse anchor binding, and the agent proxy preserves an explicit
   SSA field manager so spec and label writers remain separate.
+- let agentenv enforce a group's `spec.templatePolicy` on dynamic middleware
+  attachment (against the anchor's complete resulting template set) and on the
+  middleware catalog (filtering by the bound group's policy and returning an
+  empty catalog when its environment template is denied): a bound anchor whose
+  group no longer exists in its namespace has no policy, while an unreadable
+  group refuses attach and catalog instead of bypassing the policy; add the
+  explicit platform-administrator route
+  `POST /api/v1/agentenv/v1/admin/legacy-anchors/migrate` that adopts
+  pre-anchor environments one at a time, adding anchor ownerReferences,
+  restoring membership only when surviving old labels, the cached group UID,
+  the live group and its template policy agree, leaving old labels inert,
+  skipping failed, deleted and app-baseline environments and namespace-grain
+  clusters, reporting per-environment outcomes, and recording completion so a
+  rerun does not undo a later unbind.
 - add human-authorized, content-bound modification requests for sandbox AI
   sessions: `request_scale_workload`, `request_set_container_image`,
   `request_restart_workload` and `request_delete_workload` submit one typed,

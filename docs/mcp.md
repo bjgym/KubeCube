@@ -540,6 +540,18 @@ environment; no platform service credential is given to the caller.
 `GET /api/v1/cube/agent/session` answers the authenticated session's scope for
 this check and never echoes the token or its id.
 
+The group's `spec.templatePolicy` bounds which template names an anchor may
+declare, and agentenv enforces the same policy beyond declaration: a dynamic
+middleware attachment is checked against the anchor's complete resulting
+template set, and the middleware catalog filters by the bound group's policy
+(becoming empty when the group refuses the anchor's environment template). A
+bound anchor whose group no longer exists in its namespace has no live policy;
+an unreadable group refuses attachment and catalog rather than bypassing it.
+The agentenv service identity therefore needs `list resourcegroups` access in
+the environment namespace; adopting pre-anchor environments through its
+`POST /api/v1/agentenv/v1/admin/legacy-anchors/migrate` call additionally
+needs get and patch access to the recorded environment resources.
+
 A session recorded before `agent_environment` was added to its allowlist does
 not carry the tool. Open a new session, or patch the tool into `spec.tools` and
 rotate the token: the MCP process authorizes from the tool list copied into the
