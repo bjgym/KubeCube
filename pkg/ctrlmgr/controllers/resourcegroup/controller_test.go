@@ -380,11 +380,11 @@ func TestReconcileWritesAReadyConditionWithTheReason(t *testing.T) {
 	if condition.Reason != "NoMembers" {
 		t.Errorf("reason = %q, want NoMembers", condition.Reason)
 	}
-	if !strings.Contains(condition.Message, "declared") {
+	if !strings.Contains(condition.Message, "bind an environment anchor") {
 		t.Errorf("message = %q, want it to name the action that makes the group ready", condition.Message)
 	}
 
-	// Declaring a member flips it, and the message stops carrying the advice.
+	// Binding an environment anchor flips it, and the message stops carrying the advice.
 	lister.objects = []*unstructured.Unstructured{anchor("env-1", "env-uid", "node-mysql")}
 	mustReconcile(t, r)
 

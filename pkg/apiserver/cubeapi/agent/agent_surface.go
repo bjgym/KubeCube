@@ -431,13 +431,15 @@ func describeGroup(c *gin.Context) {
 	}
 
 	succeed(c, gin.H{
-		"group":       group.Name,
-		"displayName": group.Spec.DisplayName,
-		"description": group.Spec.Description,
-		"cluster":     group.Spec.Cluster,
-		"phase":       group.Status.Phase,
-		"environment": group.Status.Environment,
-		"members":     group.Status.Members,
+		"group":          group.Name,
+		"displayName":    group.Spec.DisplayName,
+		"description":    group.Spec.Description,
+		"cluster":        group.Spec.Cluster,
+		"scope":          group.Spec.Scope,
+		"templatePolicy": group.Spec.TemplatePolicy,
+		"phase":          group.Status.Phase,
+		"environment":    group.Status.Environment,
+		"members":        group.Status.Members,
 		// The conditions are the reading, the phase is the summary: a
 		// `Pending` phase word reads like the Kubernetes kind, one that moves
 		// on its own, while a group's pending state ends only when a person

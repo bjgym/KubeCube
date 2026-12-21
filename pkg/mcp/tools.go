@@ -123,7 +123,7 @@ func Catalogue() []Tool {
 			Name:        "describe_group",
 			Class:       ClassSession,
 			Tier:        TierRead,
-			Description: "Describe the group: its phase, its members, the environment it sits in and what a session may do with it. Read the conditions, not the phase word: a Pending phase does not move on its own — the ready condition's reason and message say what state the group is in and what makes it usable (NoMembers means someone has to declare a member; InventoryDegraded means the inventory is untrustworthy).",
+			Description: "Describe the group: its phase, its members, the environment it sits in, the scope and template policy that bound it and what a session may do with it. Read the conditions, not the phase word: a Pending phase does not move on its own — the ready condition's reason and message say what state the group is in and what makes it usable (NoMembers means someone has to bind an environment anchor; InventoryDegraded means the inventory is untrustworthy).",
 			InputSchema: schema(nil, nil),
 		},
 		{

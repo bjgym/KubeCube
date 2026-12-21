@@ -109,16 +109,6 @@ type Group struct {
 	// label selector.
 	Namespace string
 
-	// AllowedKinds, when set, is the only set of kinds the group's
-	// environment resources may have. It is an AI authorization policy; the
-	// anchor declared into the group is the structural node and is not
-	// filtered by it.
-	AllowedKinds []schema.GroupKind
-
-	// DeniedKinds narrows the kinds the group's environment resources may
-	// have, whatever AllowedKinds says.
-	DeniedKinds []schema.GroupKind
-
 	// TemplatePolicy is the group's environment and middleware template
 	// policy, checked against the anchor's recorded template names.
 	TemplatePolicy appv1.TemplatePolicy
