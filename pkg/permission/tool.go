@@ -115,7 +115,8 @@ var classOf = map[appv1.ToolName]Class{
 	appv1.ToolRequestDeleteWorkload:    ClassSubmit,
 
 	// The group's isolated agent environment. A session capability: the
-	// environment is never a group member, and its tools run in a separate
+	// environment's composite record is not a group member (its anchor joins a
+	// group only when a person binds it), and its tools run in a separate
 	// runtime rather than against production resources.
 	appv1.ToolAgentEnvironment: ClassSession,
 }

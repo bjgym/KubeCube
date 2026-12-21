@@ -91,7 +91,8 @@
   carry the tool; `GET /agent/environment` answers the environment MCP
   endpoint, and `GET /agent/session` exposes the authenticated session's scope
   (never its token or token id) for the optional environment component's gate.
-  The environment remains outside group membership and scope.
+  The environment's composite record is not a group member; an anchor is created
+  beside it and joins a group only when bound.
 - extend the AI session lifetime surface: the platform ceiling is now 24 hours,
   and the preset AI access API accepts `ttlSeconds: -1` for an effectively
   unlimited lifetime when the group sets no `maxSessionTTL`. The session still

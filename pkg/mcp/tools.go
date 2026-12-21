@@ -382,7 +382,7 @@ func Catalogue() []Tool {
 			Name:        "agent_environment",
 			Class:       ClassSession,
 			Tier:        TierRead,
-			Description: "Describe the isolated AI agent environment attached to this resource group and how to connect to its MCP endpoint with this session's token. The environment is never a group member and its tools run only inside the isolated runtime; using it also needs this tool in the session's allowlist.",
+			Description: "Describe the isolated AI agent environment attached to this resource group and how to connect to its MCP endpoint with this session's token. The environment's composite record is not a group member; an anchor is created beside it and joins a group only when a person binds it. Its tools run only inside the isolated runtime; using it also needs this tool in the session's allowlist.",
 			InputSchema: schema(nil, nil),
 		},
 	}
