@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Copyright 2021 The KubeCube Authors.
-# Licensed under the Apache License, Version 2.0. See the LICENSE file.
+# Licensed under the MITC License. See the LICENSE file.
 
 # Add the app group's CRDs to the chart's bundled CRD file.
 #
