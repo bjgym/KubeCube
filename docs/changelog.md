@@ -15,6 +15,33 @@
   catalogue, routes, permission table, grain session tools and the
   `/agent/environment` endpoint. The CRD enum keeps the historical value for
   stored objects until the next manifest regeneration.
+- make `AgentEnvironment` (`app.kubecube.io/v1`, namespaced) the one group
+  member: agentenv creates one anchor per environment carrying the environment
+  id, name, template and current middleware templates, and runtime, middleware,
+  sync and exposed resources join the group through the anchor's
+  ownerReferences instead of carrying group labels of their own. Only anchors
+  are declarable or releasable; binding changes one label. `ResourceGroup`
+  gains `spec.templatePolicy` (allow/deny environment and middleware template
+  names, validated on create and update and checked when an anchor is
+  declared), `scope.allowedKinds`/`deniedKinds` is enforced as an authorization
+  kind policy in agent decisions, sandbox writes and modification requests
+  (checked again at execution) with the anchor exempt, namespace-grain
+  members refuse anchor binding, and the agent proxy preserves an explicit
+  SSA field manager so spec and label writers remain separate.
+- let agentenv enforce a group's `spec.templatePolicy` on dynamic middleware
+  attachment (against the anchor's complete resulting template set) and on the
+  middleware catalog (filtering by the bound group's policy and returning an
+  empty catalog when its environment template is denied): a bound anchor whose
+  group no longer exists in its namespace has no policy, while an unreadable
+  group refuses attach and catalog instead of bypassing the policy; add the
+  explicit platform-administrator route
+  `POST /api/v1/agentenv/v1/admin/legacy-anchors/migrate` that adopts
+  pre-anchor environments one at a time, adding anchor ownerReferences,
+  restoring membership only when surviving old labels, the cached group UID,
+  the live group and its template policy agree, leaving old labels inert,
+  skipping failed, deleted and app-baseline environments and namespace-grain
+  clusters, reporting per-environment outcomes, and recording completion so a
+  rerun does not undo a later unbind.
 - add human-authorized, content-bound modification requests for sandbox AI
   sessions: `request_scale_workload`, `request_set_container_image`,
   `request_restart_workload` and `request_delete_workload` submit one typed,
@@ -93,7 +120,8 @@
   carry the tool; `GET /agent/environment` answers the environment MCP
   endpoint, and `GET /agent/session` exposes the authenticated session's scope
   (never its token or token id) for the optional environment component's gate.
-  The environment remains outside group membership and scope.
+  The environment's composite record is not a group member; an anchor is created
+  beside it and joins a group only when bound.
 - extend the AI session lifetime surface: the platform ceiling is now 24 hours,
   and the preset AI access API accepts `ttlSeconds: -1` for an effectively
   unlimited lifetime when the group sets no `maxSessionTTL`. The session still
@@ -199,6 +227,7 @@
 - the install bundle's archives are written with `--no-xattrs`; GNU tar no longer
   prints an "Ignoring unknown extended header keyword" warning for every file
   when the bundle is extracted on Linux
+- resolve the sibling chart from the local cube script and preserve full warden image references
 - keep terminal `AgentSession` phases final across in-flight reconciliations and
   retry human revocations on conflict: a stale controller status write from a
   pre-revoke `Ready` snapshot can no longer overwrite `Revoked` (or swap

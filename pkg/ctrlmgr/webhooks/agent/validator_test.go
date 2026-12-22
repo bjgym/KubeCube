@@ -67,6 +67,29 @@ func TestValidateResourceGroup(t *testing.T) {
 	if err := ValidateResourceGroupUpdate(valid, moved); err == nil {
 		t.Error("a group's cluster was allowed to move, which would leave its members behind")
 	}
+
+	// A template policy is checked on create and on update alike.
+	cases := []struct {
+		name   string
+		policy appv1.TemplatePolicy
+	}{
+		{name: "duplicate allowed environment template", policy: appv1.TemplatePolicy{AllowedEnvironmentTemplates: []string{"node-mysql", "node-mysql"}}},
+		{name: "empty denied middleware name", policy: appv1.TemplatePolicy{DeniedMiddlewareTemplates: []string{""}}},
+		{name: "environment template both allowed and denied", policy: appv1.TemplatePolicy{AllowedEnvironmentTemplates: []string{"node-mysql"}, DeniedEnvironmentTemplates: []string{"node-mysql"}}},
+		{name: "duplicate denied middleware", policy: appv1.TemplatePolicy{DeniedMiddlewareTemplates: []string{"redis", "redis"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &appv1.ResourceGroup{Spec: appv1.ResourceGroupSpec{Cluster: "member-a", TemplatePolicy: tc.policy}}
+			if err := ValidateResourceGroup(context.Background(), nil, group, ""); err == nil {
+				t.Error("ValidateResourceGroup accepted an ambiguous template policy")
+			}
+			updated := group.DeepCopy()
+			if err := ValidateResourceGroupUpdate(valid, updated); err == nil {
+				t.Error("ValidateResourceGroupUpdate accepted an ambiguous template policy")
+			}
+		})
+	}
 }
 
 func TestValidateAgentSession(t *testing.T) {

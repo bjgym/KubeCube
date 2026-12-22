@@ -49,6 +49,10 @@ type Policy struct {
 	// container image may come from. Empty means every registry is allowed.
 	AllowedRegistries []string
 
+	// AllowedKinds, when set, is the only set of kinds a sandbox accepts. Empty
+	// means every kind outside the other rules.
+	AllowedKinds []schema.GroupKind
+
 	// DeniedKinds adds to the built-in denylist. A group may narrow what its
 	// sandboxes accept; it cannot widen it.
 	DeniedKinds []schema.GroupKind
@@ -99,6 +103,18 @@ func (p Policy) checkOne(obj *unstructured.Unstructured) []Violation {
 	for _, denied := range p.DeniedKinds {
 		if denied == gvk.GroupKind() {
 			return report("is refused by this group's denylist")
+		}
+	}
+	if len(p.AllowedKinds) > 0 {
+		allowed := false
+		for _, kind := range p.AllowedKinds {
+			if kind == gvk.GroupKind() {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return report("is not one of the kinds this group allows")
 		}
 	}
 

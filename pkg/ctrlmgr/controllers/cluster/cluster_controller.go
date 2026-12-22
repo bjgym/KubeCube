@@ -282,9 +282,41 @@ func SetupWithManager(mgr ctrl.Manager, opts *options.Options) error {
 		},
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&clusterv1.Cluster{}).
 		WatchesRawSource(&source.Channel{Source: r.Affected}, &handler.EnqueueRequestForObject{}).
 		WithEventFilter(predicateFunc).
-		Complete(r)
+		Complete(r); err != nil {
+		return err
+	}
+
+	// A member that was already onboarded before the environment anchor CRD
+	// existed will not receive a Cluster create event after the platform is
+	// upgraded. Ensure the one member-hosted app CRD directly once caches are
+	// populated; this does not re-run the rest of cluster onboarding.
+	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if !mgr.GetCache().WaitForCacheSync(ctx) {
+			return nil
+		}
+		clusters := &clusterv1.ClusterList{}
+		if err := mgr.GetClient().List(ctx, clusters); err != nil {
+			log.Error("listing clusters to distribute the environment anchor CRD: %v", err)
+			return nil
+		}
+		for i := range clusters.Items {
+			cluster := &clusters.Items[i]
+			if !cluster.Spec.IsMemberCluster || cluster.Spec.AccessScope == clusterv1.NamespaceScope {
+				continue
+			}
+			cli, err := tryConnectCluster(*cluster)
+			if err != nil {
+				log.Warn("connect to cluster %s to distribute %s: %v", cluster.Name, agentEnvironmentCRDName, err)
+				continue
+			}
+			if err := deployAgentEnvironmentCRD(ctx, cli, cluster.Name); err != nil {
+				log.Warn("distribute %s to cluster %s: %v", agentEnvironmentCRDName, cluster.Name, err)
+			}
+		}
+		return nil
+	}))
 }

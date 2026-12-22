@@ -1141,16 +1141,25 @@ func TestExecuteModificationRequestRechecksDefaultApprovalMembership(t *testing.
 		return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
 	})
 
-	// Remove the member's group label after the submission would have resolved
-	// it; the update also moves its resourceVersion.
+	// Remove the anchor's group label after the submission would have resolved
+	// it; the member workload is still owned by the anchor but no longer in the
+	// group. The update also moves the deployment's resourceVersion.
 	direct := clients.Interface().Kubernetes(testCluster).Direct()
+	anchor := &appv1.AgentEnvironment{}
+	if err := direct.Get(context.Background(), types.NamespacedName{Namespace: modTestNamespace, Name: modTestAnchorName}, anchor); err != nil {
+		t.Fatalf("reading environment anchor: %v", err)
+	}
+	anchor.Labels = nil
+	if err := direct.Update(context.Background(), anchor); err != nil {
+		t.Fatalf("removing the anchor's group label: %v", err)
+	}
 	deployment := &appsv1.Deployment{}
 	if err := direct.Get(context.Background(), types.NamespacedName{Namespace: modTestNamespace, Name: "web"}, deployment); err != nil {
 		t.Fatalf("reading member deployment: %v", err)
 	}
-	deployment.Labels = nil
+	deployment.Labels = map[string]string{"touch": "rv"}
 	if err := direct.Update(context.Background(), deployment); err != nil {
-		t.Fatalf("removing the member's group label: %v", err)
+		t.Fatalf("touching member deployment: %v", err)
 	}
 	current := &appsv1.Deployment{}
 	if err := direct.Get(context.Background(), types.NamespacedName{Namespace: modTestNamespace, Name: "web"}, current); err != nil {

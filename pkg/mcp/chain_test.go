@@ -80,17 +80,23 @@ func TestTheAgentScopeChain(t *testing.T) {
 		t.Error("Authorize(get_logs) = nil, want a refusal")
 	}
 
-	// The platform's membership, from the objects it observed.
-	deployment := chainObject("apps/v1", "Deployment", chainGroupNS, "web", map[string]string{resourcegroup.Label: chainGroupUID})
-	replicaset := chainObject("apps/v1", "ReplicaSet", chainGroupNS, "web-6d4f", nil)
-	pod := chainObject("v1", "Pod", chainGroupNS, "web-6d4f-x2k", nil)
-	secret := chainObject("v1", "Secret", chainGroupNS, "credentials", map[string]string{resourcegroup.Label: chainGroupUID})
+	// The platform's membership, from the objects it observed. The environment
+	// anchor is the declared member; its runtime, the resources that runtime
+	// owns, and the Secret follow through ownerReferences.
+	anchor := chainObject("app.kubecube.io/v1", "AgentEnvironment", chainGroupNS, "env-1",
+		map[string]string{resourcegroup.Label: chainGroupUID})
+	deployment := chainObject("apps/v1", "Deployment", chainGroupNS, "runtime", nil)
+	replicaset := chainObject("apps/v1", "ReplicaSet", chainGroupNS, "runtime-6d4f", nil)
+	pod := chainObject("v1", "Pod", chainGroupNS, "runtime-6d4f-x2k", nil)
+	secret := chainObject("v1", "Secret", chainGroupNS, "credentials", nil)
 	unrelated := chainObject("v1", "ConfigMap", chainGroupNS, "someone-elses", nil)
-	own(replicaset, "apps/v1", "Deployment", "web")
-	own(pod, "apps/v1", "ReplicaSet", "web-6d4f")
+	own(deployment, "app.kubecube.io/v1", "AgentEnvironment", "env-1")
+	own(replicaset, "apps/v1", "Deployment", "runtime")
+	own(pod, "apps/v1", "ReplicaSet", "runtime-6d4f")
+	own(secret, "app.kubecube.io/v1", "AgentEnvironment", "env-1")
 
 	inventory := resourcegroup.TakeInventory(
-		[]*unstructured.Unstructured{deployment, replicaset, pod, secret, unrelated},
+		[]*unstructured.Unstructured{anchor, deployment, replicaset, pod, secret, unrelated},
 		chainGroupUID,
 	)
 
@@ -103,8 +109,8 @@ func TestTheAgentScopeChain(t *testing.T) {
 		Members:          inventory.Members(),
 	}
 
-	member := resourcegroup.Ref{APIVersion: "apps/v1", Kind: "Deployment", Namespace: chainGroupNS, Name: "web"}
-	derived := resourcegroup.Ref{APIVersion: "v1", Kind: "Pod", Namespace: chainGroupNS, Name: "web-6d4f-x2k"}
+	member := resourcegroup.Ref{APIVersion: "apps/v1", Kind: "Deployment", Namespace: chainGroupNS, Name: "runtime"}
+	derived := resourcegroup.Ref{APIVersion: "v1", Kind: "Pod", Namespace: chainGroupNS, Name: "runtime-6d4f-x2k"}
 	credentials := resourcegroup.Ref{APIVersion: "v1", Kind: "Secret", Namespace: chainGroupNS, Name: "credentials"}
 	elsewhere := resourcegroup.Ref{APIVersion: "v1", Kind: "ConfigMap", Namespace: chainGroupNS, Name: "someone-elses"}
 	draft := resourcegroup.Ref{APIVersion: "v1", Kind: "ConfigMap", Namespace: chainSandboxNS, Name: "draft"}
@@ -147,7 +153,7 @@ func TestTheAgentScopeChain(t *testing.T) {
 		Operation:   admissionv1.Connect,
 		SubResource: "exec",
 		Namespace:   chainGroupNS,
-		Name:        "web-6d4f-x2k",
+		Name:        "runtime-6d4f-x2k",
 		Kind:        metav1.GroupVersionKind{Version: "v1", Kind: "Pod"},
 	}}
 	request, err := resourcegroup.RequestOf(execIntoMember)

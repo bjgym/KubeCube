@@ -68,7 +68,7 @@ const (
 // one, and a session that is not ready are all answered the same way, because
 // the caller has no way to act on the difference and an answer that named it
 // would tell an attacker which half of the credential was wrong.
-func AgentAuth(objects permission.GroupObjectsFunc) gin.HandlerFunc {
+func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token, err := mcp.BearerToken(c.Request)
 		if err != nil {
@@ -115,7 +115,7 @@ func AgentAuth(objects permission.GroupObjectsFunc) gin.HandlerFunc {
 		// source is what keeps a person, a session and a decision from being
 		// told three different things about one group; the label-only default
 		// listed what the group held while refusing to read half of it.
-		resolver, err := (permission.Loader{Objects: objects}).Resolve(c.Request.Context(), session)
+		resolver, err := (permission.Loader{Objects: objects, Group: groups}).Resolve(c.Request.Context(), session)
 		if err != nil {
 			// The authorizations could not be read. Refusing is the only safe
 			// answer: an empty set would look like "nothing was granted", which

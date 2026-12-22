@@ -393,8 +393,8 @@ func TestAnEmptyEvidenceResultIsNotAPass(t *testing.T) {
 // the API server refuses before any code can explain why.
 func TestToolNamesCoverTheCatalogue(t *testing.T) {
 	names := ToolNames()
-	if len(names) != 28 {
-		t.Fatalf("len(ToolNames()) = %d, want the 28 tools the design names", len(names))
+	if len(names) != 27 {
+		t.Fatalf("len(ToolNames()) = %d, want the 27 tools the design names", len(names))
 	}
 
 	seen := make(map[ToolName]bool, len(names))
@@ -406,7 +406,7 @@ func TestToolNamesCoverTheCatalogue(t *testing.T) {
 	}
 
 	// The modification request tools belong to the submission group, directly
-	// after propose_change and before the agent environment.
+	// after propose_change.
 	start := -1
 	for i, name := range names {
 		if name == ToolProposeChange {

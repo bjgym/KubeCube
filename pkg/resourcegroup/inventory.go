@@ -58,7 +58,10 @@ func TakeInventory(objs []*unstructured.Unstructured, groupUID string) Inventory
 		if obj == nil {
 			continue
 		}
-		if uid, ok := GroupOf(obj); ok && uid == groupUID {
+		// Only the environment anchor is a declaration. A label left on an
+		// environment resource by the old model is not a second manual member;
+		// the resource joins through its anchor's ownerReference.
+		if uid, ok := GroupOf(obj); ok && uid == groupUID && IsAnchor(obj.GroupVersionKind().GroupKind()) {
 			inventory.Declared = append(inventory.Declared, RefOf(obj))
 		}
 	}

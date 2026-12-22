@@ -126,7 +126,7 @@ func TestCandidateResourcesForUsesUsefulKindsAndHonoursGroupScope(t *testing.T) 
 // materialized copies are not candidates.
 func TestMemberCandidatesOfferOnlyDeclarableObjects(t *testing.T) {
 	group := groupObject()
-	group.Spec.Scope.DeniedKinds = []string{"Service"}
+	group.Spec.TemplatePolicy.AllowedEnvironmentTemplates = []string{"node-mysql"}
 	startPlatform(t, []client.Object{group}, nil)
 
 	var asked *authorizer.AttributesRecord
@@ -135,28 +135,26 @@ func TestMemberCandidatesOfferOnlyDeclarableObjects(t *testing.T) {
 		return nil
 	})
 	withCandidateObjects(t, []*unstructured.Unstructured{
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "web",
-			map[string]string{resourcegroup.Label: testGroupUID}),
-		ownedBy("apps/v1", "ReplicaSet", testNamespace, "web-6d8f", "apps/v1", "Deployment", "web"),
-		ownedBy("v1", "Pod", testNamespace, "web-6d8f-x2k", "apps/v1", "ReplicaSet", "web-6d8f"),
-		// A child of an object outside the group is still a child; the picker
-		// offers its owner, not every replica, and manual entry remains the way
-		// to name a child directly.
+		// already a member of this group
+		anchorObject(testNamespace, "env-member", "node-mysql", map[string]string{resourcegroup.Label: testGroupUID}),
+		// an anchor with an allowed template, and another one
+		anchorObject(testNamespace, "env-a", "node-mysql", nil),
+		anchorObject(testNamespace, "env-b", "node-mysql", nil),
+		// an anchor whose template this group does not allow
+		anchorObject(testNamespace, "env-other-template", "other", nil),
+		// an anchor that names no template, while the group's policy needs one
+		anchorObject(testNamespace, "env-no-template", "", nil),
+		// an anchor already in another group
+		anchorObject(testNamespace, "env-taken", "node-mysql", map[string]string{resourcegroup.Label: "another-group-uid"}),
+		// a materialized copy is never a declaration
+		anchorObject(testNamespace, "env-copy", "node-mysql", map[string]string{constants.MaterializedFromLabel: "demo-space1"}),
+		// ordinary environment resources can no longer be declared by hand
+		unstructuredObject("apps/v1", "Deployment", testNamespace, "web", nil),
 		ownedBy("v1", "Pod", testNamespace, "other-pod-x2k", "apps/v1", "ReplicaSet", "other-rs"),
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "api", nil),
 		unstructuredObject("v1", "ConfigMap", testNamespace, "settings", nil),
 		unstructuredObject("v1", "Service", testNamespace, "web-svc", nil),
-		unstructuredObject("v1", "Pod", testNamespace, "standalone-pod", nil),
 		unstructuredObject("v1", "Secret", testNamespace, "registry", nil),
-		unstructuredObject("v1", "Event", testNamespace, "web-event", nil),
 		unstructuredObject("app.kubecube.io/v1", "AgentSession", testNamespace, "sess-1", nil),
-		unstructuredObject("rbac.authorization.k8s.io/v1", "RoleBinding", testNamespace, "team-binding", nil),
-		unstructuredObject("v1", "ServiceAccount", testNamespace, "default", nil),
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "taken",
-			map[string]string{resourcegroup.Label: "another-group-uid"}),
-		unstructuredObject("v1", "ConfigMap", testNamespace, "copy",
-			map[string]string{constants.MaterializedFromLabel: "demo-space1"}),
-		unstructuredObject("v1", "PersistentVolumeClaim", testNamespace, "data", nil),
 	})
 
 	recorder := perform(newManualRouter(), http.MethodGet,
@@ -184,7 +182,7 @@ func TestMemberCandidatesOfferOnlyDeclarableObjects(t *testing.T) {
 		t.Errorf("answer identity = group %q namespace %q cluster %q uid %q", answer.Group, answer.Namespace, answer.Cluster, answer.GroupUID)
 	}
 
-	want := []string{"ConfigMap/settings", "Deployment/api", "Pod/standalone-pod"}
+	want := []string{"AgentEnvironment/env-a", "AgentEnvironment/env-b"}
 	if answer.Count != len(want) || len(answer.Candidates) != len(want) {
 		t.Fatalf("candidates = %d/%d, want %d: %+v", answer.Count, len(answer.Candidates), len(want), answer.Candidates)
 	}
@@ -232,8 +230,7 @@ func TestMemberCandidatesAnswerAnEmptyList(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	withAuthorize(t, allowAll)
 	withCandidateObjects(t, []*unstructured.Unstructured{
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "web",
-			map[string]string{resourcegroup.Label: testGroupUID}),
+		anchorObject(testNamespace, "env-1", "node-mysql", map[string]string{resourcegroup.Label: testGroupUID}),
 	})
 
 	recorder := perform(newManualRouter(), http.MethodGet,
@@ -247,50 +244,20 @@ func TestMemberCandidatesAnswerAnEmptyList(t *testing.T) {
 	}
 }
 
-// A namespace-grain group reads candidates through the stored credential in its
-// member namespace, answers the logical namespace, and keeps the same
-// platform-administrator boundary as every other grain operation.
-func TestGrainMemberCandidatesAddressLogicalNamespace(t *testing.T) {
+// A namespace-grain group cannot host an environment anchor, so its candidate
+// list is refused with the reason rather than emptied by a missing CRD.
+func TestGrainMemberCandidatesAreRefused(t *testing.T) {
 	storage := agentgrain.StorageNamespaceFor(grainUID, grainNS)
 	startGrainPlatform(t, []client.Object{grainGroup(storage)}, nil)
-	withCandidateObjects(t, []*unstructured.Unstructured{
-		unstructuredObject("apps/v1", "Deployment", grainNS, "web",
-			map[string]string{resourcegroup.Label: grainGroupUID}),
-		unstructuredObject("apps/v1", "Deployment", grainNS, "api", nil),
-		unstructuredObject("v1", "ConfigMap", grainNS, "settings", nil),
-		unstructuredObject("v1", "Secret", grainNS, "registry", nil),
-	})
 	router := newManualRouter()
 	path := "/api/v1/cube/resourcegroups/gym/shop-web/members/candidates?cluster=sit-98"
 
 	recorder := perform(router, http.MethodGet, path, grainUser, nil)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("GET grain candidates = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("GET grain candidates = %d, want 400: %s", recorder.Code, recorder.Body.String())
 	}
-	var answer struct {
-		Namespace  string `json:"namespace"`
-		GroupUID   string `json:"groupUID"`
-		Count      int    `json:"count"`
-		Candidates []struct {
-			Kind      string `json:"kind"`
-			Namespace string `json:"namespace"`
-			Name      string `json:"name"`
-		} `json:"candidates"`
-	}
-	decodeInto(t, recorder, &answer)
-	if answer.Namespace != grainNS || answer.GroupUID != grainGroupUID {
-		t.Errorf("grain candidate identity = namespace %q uid %q", answer.Namespace, answer.GroupUID)
-	}
-	if answer.Count != 2 || len(answer.Candidates) != 2 {
-		t.Fatalf("grain candidates = %+v, want ConfigMap/settings and Deployment/api", answer.Candidates)
-	}
-	for _, candidate := range answer.Candidates {
-		if candidate.Namespace != grainNS {
-			t.Errorf("grain candidate %s/%s namespace = %q, want %q", candidate.Kind, candidate.Name, candidate.Namespace, grainNS)
-		}
-	}
-	if strings.Contains(recorder.Body.String(), storage) {
-		t.Errorf("the candidate answer exposed the storage namespace: %s", recorder.Body.String())
+	if !strings.Contains(recorder.Body.String(), "namespace-grain") {
+		t.Errorf("candidate refusal does not name the namespace-grain reason: %s", recorder.Body.String())
 	}
 
 	other := perform(router, http.MethodGet, path, grainOtherUser, nil)

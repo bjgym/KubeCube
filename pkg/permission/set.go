@@ -22,6 +22,7 @@ import (
 	"time"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
 // Membership answers whether one object is a member of a group.
@@ -131,6 +132,10 @@ type Set struct {
 	// baseline: a baseline whose membership cannot be read is not a baseline
 	// that allows everything.
 	Members Membership
+
+	// Kinds is the group's resource-type policy. It bounds every operation in
+	// the session, including an explicit grant.
+	Kinds KindPolicy
 }
 
 // Decide answers whether one resource tool may act on one target.
@@ -163,6 +168,13 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOperation, target Target) Decision {
 	if target.Secret {
 		return Decision{Reason: "a Secret's content is never readable by an agent, in a sandbox or out of one"}
+	}
+	if !resourcegroup.IsAnchor(target.GVK.GroupKind()) && s.Kinds.Refuses(target.GVK) {
+		kind := target.GVK.Kind
+		if target.GVK.Group != "" {
+			kind = target.GVK.Group + "/" + kind
+		}
+		return Decision{Reason: fmt.Sprintf("the group's kind policy does not allow %s", kind)}
 	}
 
 	now := time.Now()

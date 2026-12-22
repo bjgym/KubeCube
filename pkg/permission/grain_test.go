@@ -120,11 +120,14 @@ func TestLoaderGrainBaselineUsesMemberNamespaceFromCallback(t *testing.T) {
 	storage := grainFallbackStorage()
 	session := grainLoaderSession(storage)
 
+	anchorOwner := metav1.OwnerReference{
+		APIVersion: "app.kubecube.io/v1", Kind: "AgentEnvironment", Name: "env-1", UID: "uid-env",
+	}
 	objects := []*unstructured.Unstructured{
-		grainObject("apps/v1", "Deployment", grainFallbackNS, "web", "uid-web",
+		grainObject("app.kubecube.io/v1", "AgentEnvironment", grainFallbackNS, "env-1", "uid-env",
 			map[string]string{resourcegroup.Label: grainFallbackGroupUID}),
-		grainObject("apps/v1", "Deployment", grainFallbackNS, "api", "uid-api",
-			map[string]string{resourcegroup.Label: grainFallbackGroupUID}),
+		grainObject("apps/v1", "Deployment", grainFallbackNS, "web", "uid-web", nil, anchorOwner),
+		grainObject("apps/v1", "Deployment", grainFallbackNS, "api", "uid-api", nil, anchorOwner),
 		grainObject("apps/v1", "ReplicaSet", grainFallbackNS, "web-rs", "uid-rs", nil,
 			metav1.OwnerReference{
 				APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "uid-web", Controller: boolPtr(true),

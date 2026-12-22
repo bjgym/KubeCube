@@ -243,12 +243,12 @@ func TestPermissionOptionResourcesIncludeCRDsAndSelectedKinds(t *testing.T) {
 	}
 
 	group := &appv1.ResourceGroup{}
-	group.Spec.Scope.AllowedKinds = []string{"apps/Deployment"}
+	group.Spec.Scope.AllowedKinds = []string{"apps/Deployment", "example.com/Widget"}
 	selected := []schema.GroupVersionKind{{Group: "example.com", Version: "v1", Kind: "Widget"}}
 	all, objects := permissionOptionResources(lists, group, selected)
 
 	allKeys := candidateKindKeys(all)
-	for _, want := range []string{"apps/v1/Deployment", "v1/ConfigMap", "example.com/v1/Widget"} {
+	for _, want := range []string{"apps/v1/Deployment", "example.com/v1/Widget"} {
 		if !allKeys[want] {
 			t.Errorf("kind list is missing %q: %v", want, allKeys)
 		}
@@ -258,17 +258,23 @@ func TestPermissionOptionResourcesIncludeCRDsAndSelectedKinds(t *testing.T) {
 			t.Errorf("kind list offers %q: %v", unwanted, allKeys)
 		}
 	}
-	// Kinds are not limited to allowedKinds; that list only limits membership.
-	if !allKeys["apps/v1/ReplicaSet"] {
-		t.Errorf("kind list discarded a discoverable kind: %v", allKeys)
+	// allowedKinds is an authorization policy: the kind list offers only the
+	// kind it allows, even when discovery resolves another.
+	if allKeys["apps/v1/ReplicaSet"] {
+		t.Errorf("kind list offered a kind outside allowedKinds: %v", allKeys)
+	}
+	if allKeys["v1/ConfigMap"] {
+		t.Errorf("kind list offered a discovered kind outside allowedKinds: %v", allKeys)
 	}
 
 	objectKeys := candidateKindKeys(objects)
 	if !objectKeys["apps/v1/Deployment"] || !objectKeys["example.com/v1/Widget"] {
 		t.Errorf("object list = %v, want the allowed Deployment and selected Widget", objectKeys)
 	}
-	if objectKeys["v1/ConfigMap"] {
-		t.Errorf("object list widened past allowedKinds: %v", objectKeys)
+	for _, unwanted := range []string{"v1/ConfigMap", "apps/v1/ReplicaSet"} {
+		if objectKeys[unwanted] {
+			t.Errorf("object list widened past allowedKinds with %q: %v", unwanted, objectKeys)
+		}
 	}
 	seen := map[schema.GroupVersionResource]bool{}
 	for _, resource := range objects {
@@ -282,8 +288,8 @@ func TestPermissionOptionResourcesIncludeCRDsAndSelectedKinds(t *testing.T) {
 	// kinds remain available and an allowed built-in kind still lists objects;
 	// only a custom allowed kind has to fall back to manual entry.
 	fallbackAll, fallbackObjects := permissionOptionResources(nil, group, nil)
-	if !candidateKindKeys(fallbackAll)["apps/v1/Deployment"] {
-		t.Errorf("fallback kinds = %v, want the built-in kinds", candidateKindKeys(fallbackAll))
+	if !candidateKindKeys(fallbackAll)["apps/v1/Deployment"] || candidateKindKeys(fallbackAll)["v1/ConfigMap"] {
+		t.Errorf("fallback kinds = %v, want only the allowed built-in kind", candidateKindKeys(fallbackAll))
 	}
 	if !candidateKindKeys(fallbackObjects)["apps/v1/Deployment"] || candidateKindKeys(fallbackObjects)["v1/ConfigMap"] {
 		t.Errorf("fallback object kinds = %v, want only the allowed built-in kind", candidateKindKeys(fallbackObjects))

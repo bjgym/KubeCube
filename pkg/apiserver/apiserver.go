@@ -199,7 +199,7 @@ func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler, pla
 	// baseline's full membership is read from — the same enumeration the
 	// surface's own list answers — and it is wired here because this is the one
 	// function that sees both packages without importing one from the other.
-	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(cubeagent.GroupObjects), agentmw.Audit(auditHandler), recovery.Recovery())
+	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(cubeagent.GroupObjects, cubeagent.GroupOfSession), agentmw.Audit(auditHandler), recovery.Recovery())
 	cubeagent.AddAgentApisTo(agentGroup)
 	platformmcp.AddMCPTo(root, platformMCP)
 

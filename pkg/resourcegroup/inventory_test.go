@@ -29,28 +29,53 @@ func labelled(apiVersion, kind, namespace, name, uid string) *unstructured.Unstr
 	return obj(apiVersion, kind, namespace, name, map[string]string{Label: uid})
 }
 
-func TestTakeInventory(t *testing.T) {
-	deployment := labelled("apps/v1", "Deployment", groupNS, "web", groupUID)
-	replicaset := obj("apps/v1", "ReplicaSet", groupNS, "web-6d4f", nil)
-	pod := obj("v1", "Pod", groupNS, "web-6d4f-x2k", nil)
-	setOwner(replicaset, "apps/v1", "Deployment", "web")
-	setOwner(pod, "apps/v1", "ReplicaSet", "web-6d4f")
+// anchor is an environment anchor: the one kind a person may declare. It
+// carries the environment template and middleware names the group policy
+// checks, so a declaration can be evaluated.
+func anchor(name, uid, template string, middleware ...string) *unstructured.Unstructured {
+	o := labelled("app.kubecube.io/v1", "AgentEnvironment", groupNS, name, uid)
+	spec := map[string]interface{}{
+		"environmentId": name,
+		"templateName":  template,
+	}
+	if len(middleware) > 0 {
+		values := make([]interface{}, 0, len(middleware))
+		for _, value := range middleware {
+			values = append(values, value)
+		}
+		spec["middlewareTemplates"] = values
+	}
+	_ = unstructured.SetNestedMap(o.Object, spec, "spec")
+	return o
+}
 
+func TestTakeInventory(t *testing.T) {
+	env := anchor("env-1234", groupUID, "node-mysql")
+	deployment := obj("apps/v1", "Deployment", groupNS, "runtime", nil)
+	replicaset := obj("apps/v1", "ReplicaSet", groupNS, "runtime-6d4f", nil)
+	pod := obj("v1", "Pod", groupNS, "runtime-6d4f-x2k", nil)
+	setOwner(deployment, "app.kubecube.io/v1", "AgentEnvironment", env.GetName())
+	setOwner(replicaset, "apps/v1", "Deployment", "runtime")
+	setOwner(pod, "apps/v1", "ReplicaSet", "runtime-6d4f")
+
+	// A Deployment labelled under the old model is not a declaration any more,
+	// and neither is an ordinary ConfigMap labelled for the group.
+	staleDeployment := labelled("apps/v1", "Deployment", groupNS, "legacy", groupUID)
 	unrelated := obj("v1", "ConfigMap", groupNS, "someone-elses", nil)
 	otherGroup := labelled("v1", "ConfigMap", groupNS, "theirs", "another-group-uid")
 
 	inventory := TakeInventory(
-		[]*unstructured.Unstructured{deployment, replicaset, pod, unrelated, otherGroup},
+		[]*unstructured.Unstructured{env, deployment, replicaset, pod, staleDeployment, unrelated, otherGroup},
 		groupUID,
 	)
 
-	if len(inventory.Declared) != 1 || inventory.Declared[0] != RefOf(deployment) {
-		t.Errorf("declared = %v, want only the labelled Deployment", inventory.Declared)
+	if len(inventory.Declared) != 1 || inventory.Declared[0] != RefOf(env) {
+		t.Errorf("declared = %v, want only the environment anchor", inventory.Declared)
 	}
-	if len(inventory.Derived) != 2 {
-		t.Fatalf("derived = %v, want the ReplicaSet and the Pod", inventory.Derived)
+	if len(inventory.Derived) != 3 {
+		t.Fatalf("derived = %v, want the Deployment, ReplicaSet and Pod", inventory.Derived)
 	}
-	if inventory.Derived[1] != RefOf(pod) {
+	if inventory.Derived[2] != RefOf(pod) {
 		t.Errorf("derived = %v, want the walk to reach the Pod", inventory.Derived)
 	}
 	if len(inventory.Conflicts) != 0 {
@@ -58,17 +83,17 @@ func TestTakeInventory(t *testing.T) {
 	}
 
 	members := inventory.Members()
-	if len(members) != 3 {
+	if len(members) != 4 {
 		t.Errorf("members = %v, want declared and derived together", members)
 	}
 }
 
 func TestTakeInventoryReportsAConflict(t *testing.T) {
-	deployment := labelled("apps/v1", "Deployment", groupNS, "web", groupUID)
-	replicaset := labelled("apps/v1", "ReplicaSet", groupNS, "web-6d4f", "another-group-uid")
-	setOwner(replicaset, "apps/v1", "Deployment", "web")
+	env := anchor("env-1234", groupUID, "node-mysql")
+	nested := labelled("app.kubecube.io/v1", "AgentEnvironment", groupNS, "env-other", "another-group-uid")
+	setOwner(nested, "app.kubecube.io/v1", "AgentEnvironment", env.GetName())
 
-	inventory := TakeInventory([]*unstructured.Unstructured{deployment, replicaset}, groupUID)
+	inventory := TakeInventory([]*unstructured.Unstructured{env, nested}, groupUID)
 
 	if len(inventory.Derived) != 0 {
 		t.Errorf("derived = %v, want another group's member left out", inventory.Derived)
@@ -79,11 +104,11 @@ func TestTakeInventoryReportsAConflict(t *testing.T) {
 }
 
 func TestTakeInventoryNeverCrossesANamespace(t *testing.T) {
-	deployment := labelled("apps/v1", "Deployment", groupNS, "web", groupUID)
+	env := anchor("env-1234", groupUID, "node-mysql")
 	elsewhere := obj("v1", "Pod", "another-space", "web-6d4f-x2k", nil)
-	setOwner(elsewhere, "apps/v1", "Deployment", "web")
+	setOwner(elsewhere, "app.kubecube.io/v1", "AgentEnvironment", env.GetName())
 
-	inventory := TakeInventory([]*unstructured.Unstructured{deployment, elsewhere}, groupUID)
+	inventory := TakeInventory([]*unstructured.Unstructured{env, elsewhere}, groupUID)
 
 	if len(inventory.Derived) != 0 {
 		t.Errorf("derived = %v, want an object in another namespace left out", inventory.Derived)

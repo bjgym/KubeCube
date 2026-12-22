@@ -56,13 +56,23 @@ const (
 )
 
 func deployResources(ctx context.Context, cli client.Client, memberCluster, pivotCluster *clusterv1.Cluster) error {
+	isMemberCluster := memberCluster.Spec.IsMemberCluster
+
+	// The environment anchor is the one agent app type a member cluster needs.
+	// A member may already run its own warden (dating) or have registered in
+	// register mode, in which case the rest of the install below is skipped,
+	// but a cluster created before this CRD existed still has to receive it.
+	if isMemberCluster {
+		if err := deployAgentEnvironmentCRD(ctx, cli, memberCluster.Name); err != nil {
+			return err
+		}
+	}
+
 	// if target cluster is dating with KubeCube
 	// or warden use register mode, return directly
 	if isDatingCluster(ctx, cli, memberCluster.Name) || env.WardenRegisterModeEnable() == "true" {
 		return nil
 	}
-
-	isMemberCluster := memberCluster.Spec.IsMemberCluster
 
 	// create resource below when cluster is member
 	if isMemberCluster {
@@ -585,7 +595,38 @@ func makeNamespace() *corev1.Namespace {
 	}
 }
 
-// makeCRDs install crds which labels contains "kubecube.io/crds=true"
+const agentEnvironmentCRDName = "agentenvironments.app.kubecube.io"
+
+// deployAgentEnvironmentCRD copies the environment anchor CRD from the pivot
+// to a member, so a member does not depend on having received the chart
+// upgrade's CRD pass. It is create-only like the other remote resources: an
+// existing CRD is left to the chart's own upgrade path.
+func deployAgentEnvironmentCRD(ctx context.Context, cli client.Client, cluster string) error {
+	crd := makeAgentEnvironmentCRD()
+	if crd == nil {
+		return fmt.Errorf("the pivot cluster has no %s CRD, so a member cannot be prepared for environments", agentEnvironmentCRDName)
+	}
+	return createResource(ctx, crd, cli, cluster, "crd")
+}
+
+func makeAgentEnvironmentCRD() *apiextensionsv1.CustomResourceDefinition {
+	pClient := clients.Interface().Kubernetes(constants.LocalCluster).Cache()
+	crd := apiextensionsv1.CustomResourceDefinition{}
+	if err := pClient.Get(context.Background(), types.NamespacedName{Name: agentEnvironmentCRDName}, &crd); err != nil {
+		log.Error(err.Error())
+		return nil
+	}
+	return &apiextensionsv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   crd.Name,
+			Labels: crd.Labels,
+		},
+		Spec: crd.Spec,
+	}
+}
+
+// makeCRDs install crds which labels contains "kubecube.io/crds=true", plus the
+// environment anchor CRD the member clusters host themselves.
 func makeCRDs() (crds []*apiextensionsv1.CustomResourceDefinition) {
 	pClient := clients.Interface().Kubernetes(constants.LocalCluster).Cache()
 	crdList := apiextensionsv1.CustomResourceDefinitionList{}
@@ -601,6 +642,9 @@ func makeCRDs() (crds []*apiextensionsv1.CustomResourceDefinition) {
 	}
 
 	for _, crd := range crdList.Items {
+		if crd.Name == agentEnvironmentCRDName {
+			continue
+		}
 		crds = append(crds, &apiextensionsv1.CustomResourceDefinition{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   crd.Name,
@@ -609,6 +653,9 @@ func makeCRDs() (crds []*apiextensionsv1.CustomResourceDefinition) {
 			Spec:   crd.Spec,
 			Status: crd.Status,
 		})
+	}
+	if anchor := makeAgentEnvironmentCRD(); anchor != nil {
+		crds = append(crds, anchor)
 	}
 
 	return

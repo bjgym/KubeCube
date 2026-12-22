@@ -1,0 +1,98 @@
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.4.1
+  creationTimestamp: null
+  name: agentenvironments.app.kubecube.io
+spec:
+  group: app.kubecube.io
+  names:
+    categories:
+    - kubecube
+    kind: AgentEnvironment
+    listKind: AgentEnvironmentList
+    plural: agentenvironments
+    singular: agentenvironment
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.environmentId
+      name: Environment
+      type: string
+    - jsonPath: .spec.templateName
+      name: Template
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: AgentEnvironment is the node of an environment in the resource-group
+          graph. It is created and deleted by agentenv, named after the environment
+          id, and lives beside the environment's own resources so an ownerReference
+          can reach them. A person binds it to one group with the ordinary membership
+          label; an unbound anchor is invisible to AI.
+        properties:
+          apiVersion:
+            description: 'APIVersion defines the versioned schema of this representation
+              of an object. Servers should convert recognized schemas to the latest
+              internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources'
+            type: string
+          kind:
+            description: 'Kind is a string value representing the REST resource this
+              object represents. Servers may infer this from the endpoint the client
+              submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds'
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AgentEnvironmentSpec is the identity an environment anchor
+              carries. The anchor is the one namespaced object a person declares into
+              a resource group; the runtime, services, secrets, network policy and
+              dedicated middleware of the environment are reached through its ownerReference
+              instead.
+            properties:
+              environmentId:
+                description: EnvironmentID is the id of the agentenv record this anchor
+                  represents.
+                type: string
+              environmentName:
+                description: EnvironmentName is the name the environment was created
+                  with. It is shown beside the id, which is what the anchor is named
+                  after.
+                type: string
+              middlewareTemplates:
+                description: 'MiddlewareTemplates are the middleware template names
+                  currently used by the environment, including dedicated middleware
+                  and Kit imports: a Kit is imported as a middleware template and
+                  has no separate object. A resource group''s template policy checks
+                  them with the environment template when the anchor is declared,
+                  so the anchor carries the current set rather than asking KubeCube
+                  to read agentenv''s database.'
+                items:
+                  type: string
+                type: array
+              templateName:
+                description: TemplateName is the environment template the record was
+                  created from. A resource group's template policy is checked against
+                  it when the anchor is declared, so the anchor states it rather than
+                  leaving the platform to read another service's database for a membership
+                  question.
+                type: string
+            required:
+            - environmentId
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: []
+  storedVersions: []

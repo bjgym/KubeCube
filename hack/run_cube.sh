@@ -14,7 +14,7 @@
 #See the License for the specific language governing permissions and
 #limitations under the License.
 
-REPO_ROOT=$(git rev-parse --show-toplevel)
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
 cd "${REPO_ROOT}"
 
 mkdir -p logs
@@ -66,6 +66,10 @@ image() {
   if [ -z "${value}" ]; then
     echo "run_cube: global.images.$1 is not set in ${VALUES}" >&2
     return 1
+  fi
+  if [[ "${value}" == */* ]]; then
+    printf '%s' "${value}"
+    return 0
   fi
   printf '%s/%s/%s' "${hub_registry}" "${hub_project}" "${value}"
 }

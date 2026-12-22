@@ -171,6 +171,7 @@ func memberMapper() meta.RESTMapper {
 	mapper.Add(schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Event"}, meta.RESTScopeNamespace)
 	mapper.Add(schema.GroupVersionKind{Group: "app.kubecube.io", Version: "v1", Kind: "ResourceGroup"}, meta.RESTScopeNamespace)
 	mapper.Add(schema.GroupVersionKind{Group: "app.kubecube.io", Version: "v1", Kind: "AgentSession"}, meta.RESTScopeNamespace)
+	mapper.Add(schema.GroupVersionKind{Group: "app.kubecube.io", Version: "v1", Kind: "AgentEnvironment"}, meta.RESTScopeNamespace)
 	return mapper
 }
 
@@ -429,6 +430,18 @@ func unstructuredObject(apiVersion, kind, namespace, name string, labels map[str
 	}}
 }
 
+// anchorObject builds one environment anchor. It is the only object a group
+// can declare; the template name is what a group template policy compares.
+func anchorObject(namespace, name, templateName string, labels map[string]string) *unstructured.Unstructured {
+	object := unstructuredObject("app.kubecube.io/v1", "AgentEnvironment", namespace, name, labels)
+	if templateName != "" {
+		if err := unstructured.SetNestedField(object.Object, templateName, "spec", "templateName"); err != nil {
+			panic(err)
+		}
+	}
+	return object
+}
+
 // ownedBy builds an object reached through its owner's chain: it carries no
 // group label of its own, which is exactly why the membership walk needs it.
 func ownedBy(apiVersion, kind, namespace, name, ownerAPIVersion, ownerKind, ownerName string) *unstructured.Unstructured {
@@ -685,18 +698,18 @@ func TestDeclareMemberWritesTheGroupLabel(t *testing.T) {
 	withAuthorize(t, allowAll)
 	withMemberMapper(t, memberMapper())
 	member := newFakeDynamic(
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "shop-web"}),
+		anchorObject(testNamespace, "env-1", "node-mysql", map[string]string{"app": "shop-web"}),
 	)
 	withMemberReads(t, member)
 
 	recorder := perform(newManualRouter(), http.MethodPost,
 		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/members", testUser,
-		[]byte(`{"apiVersion":"apps/v1","kind":"Deployment","name":"web"}`))
+		[]byte(`{"apiVersion":"app.kubecube.io/v1","kind":"AgentEnvironment","name":"env-1"}`))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("POST member = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}
 
-	stored := member.object(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, testNamespace, "web")
+	stored := member.object(schema.GroupVersionResource{Group: "app.kubecube.io", Version: "v1", Resource: "agentenvironments"}, testNamespace, "env-1")
 	if stored == nil {
 		t.Fatal("the member was not updated")
 	}
@@ -721,8 +734,8 @@ func TestListMembersAnswersTheDeclaredAndTheDerived(t *testing.T) {
 	withAuthorize(t, allowAll)
 	withMemberMapper(t, memberMapper())
 	withMemberObjects(t, []*unstructured.Unstructured{
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "web",
-			map[string]string{resourcegroup.Label: testGroupUID}),
+		anchorObject(testNamespace, "env-1", "node-mysql", map[string]string{resourcegroup.Label: testGroupUID}),
+		ownedBy("apps/v1", "Deployment", testNamespace, "web", "app.kubecube.io/v1", "AgentEnvironment", "env-1"),
 		ownedBy("apps/v1", "ReplicaSet", testNamespace, "web-6d4f", "apps/v1", "Deployment", "web"),
 		ownedBy("v1", "Pod", testNamespace, "web-6d4f-x2k", "apps/v1", "ReplicaSet", "web-6d4f"),
 		// a member of nothing: it must not appear
@@ -757,11 +770,11 @@ func TestListMembersAnswersTheDeclaredAndTheDerived(t *testing.T) {
 	if answer.Group != testGroupName || answer.GroupUID != testGroupUID {
 		t.Errorf("group = %q/%q, want %q/%q", answer.Group, answer.GroupUID, testGroupName, testGroupUID)
 	}
-	if len(answer.Declared) != 1 || answer.Declared[0].Name != "web" || answer.Declared[0].Kind != "Deployment" {
-		t.Errorf("declared = %+v, want the one Deployment web", answer.Declared)
+	if len(answer.Declared) != 1 || answer.Declared[0].Name != "env-1" || answer.Declared[0].Kind != "AgentEnvironment" {
+		t.Errorf("declared = %+v, want the one environment anchor env-1", answer.Declared)
 	}
-	if len(answer.Derived) != 2 {
-		t.Errorf("derived = %d entries, want the ReplicaSet and the Pod: %+v", len(answer.Derived), answer.Derived)
+	if len(answer.Derived) != 3 {
+		t.Errorf("derived = %d entries, want the Deployment, ReplicaSet and Pod: %+v", len(answer.Derived), answer.Derived)
 	}
 	for _, derived := range answer.Derived {
 		if derived.Name == "unrelated" {

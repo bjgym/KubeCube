@@ -203,6 +203,23 @@ func TestPolicyDenylistCanOnlyNarrow(t *testing.T) {
 	}
 }
 
+func TestPolicyAllowedKindsOnlyAllowsListedKinds(t *testing.T) {
+	p := Policy{
+		Namespace:    sandboxNS,
+		AllowedKinds: []schema.GroupKind{{Group: "", Kind: "ConfigMap"}},
+	}
+
+	allowed := *obj("v1", "ConfigMap", sandboxNS, "settings")
+	if v := p.Check([]unstructured.Unstructured{allowed}); len(v) != 0 {
+		t.Errorf("violations = %v, want an allowed kind to pass", v)
+	}
+	other := *obj("apps/v1", "Deployment", sandboxNS, "web")
+	v := p.Check([]unstructured.Unstructured{other})
+	if len(v) != 1 || !strings.Contains(v[0].Reason, "allows") {
+		t.Errorf("violations = %v, want an allowed-kinds refusal", v)
+	}
+}
+
 func TestPolicyReportsEveryViolation(t *testing.T) {
 	p := Policy{Namespace: sandboxNS}
 	v := p.Check([]unstructured.Unstructured{

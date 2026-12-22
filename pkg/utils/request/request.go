@@ -26,6 +26,11 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
+// AddFieldManager names the user the proxy acts for as the server-side apply
+// field manager. A caller that already named its own manager keeps it: engine
+// components such as agentenv separate the fields one writer owns from fields
+// another writer owns, and rewriting both to one manager would let a spec
+// reapply remove a membership label written under the other name.
 func AddFieldManager(req *http.Request, username string) error {
 	for _, r := range username {
 		if !unicode.IsPrint(r) {
@@ -37,6 +42,22 @@ func AddFieldManager(req *http.Request, username string) error {
 
 	if len(username) > 128 {
 		return fmt.Errorf("username should not be longer than 128")
+	}
+
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return err
+	}
+	if existing := query.Get(constants.FieldManager); existing != "" {
+		for _, r := range existing {
+			if !unicode.IsPrint(r) {
+				return fmt.Errorf("fieldManager not printable")
+			}
+		}
+		if len(existing) > 128 {
+			return fmt.Errorf("fieldManager should not be longer than 128")
+		}
+		return nil
 	}
 
 	return AddQuery(req, constants.FieldManager, username)

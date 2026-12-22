@@ -56,6 +56,19 @@ func unstructuredOf(apiVersion, kind, name, uid string, labels map[string]string
 	return object
 }
 
+// environmentAnchor is the one object a group can declare. It is the node the
+// environment resources hang from, so the loader fixtures reach the Deployment
+// through this anchor rather than by labelling the Deployment itself.
+func environmentAnchor(labels map[string]string) *unstructured.Unstructured {
+	return unstructuredOf("app.kubecube.io/v1", "AgentEnvironment", "env-1", "uid-env", labels)
+}
+
+func anchorOwner() metav1.OwnerReference {
+	return metav1.OwnerReference{
+		APIVersion: "app.kubecube.io/v1", Kind: "AgentEnvironment", Name: "env-1", UID: "uid-env",
+	}
+}
+
 // A baseline judged against the full membership reaches what the closure
 // reached, not only what carries the label: a Pod is in the group because its
 // ReplicaSet is in it because its Deployment was declared, and a decision that
@@ -64,7 +77,8 @@ func unstructuredOf(apiVersion, kind, name, uid string, labels map[string]string
 func TestLoaderFullMembershipReachesDerivedObjects(t *testing.T) {
 	ctx := context.Background()
 	objects := []*unstructured.Unstructured{
-		unstructuredOf("apps/v1", "Deployment", "web", "uid-deploy", map[string]string{"kubecube.io/resource-group": "group-uid"}),
+		environmentAnchor(map[string]string{"kubecube.io/resource-group": "group-uid"}),
+		unstructuredOf("apps/v1", "Deployment", "web", "uid-deploy", nil, anchorOwner()),
 		unstructuredOf("apps/v1", "ReplicaSet", "web-rs", "uid-rs", nil, metav1.OwnerReference{
 			APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "uid-deploy", Controller: boolPtr(true),
 		}),
@@ -122,7 +136,8 @@ func TestLoaderFullMembershipDropsWithTheLabel(t *testing.T) {
 	ctx := context.Background()
 	// The same walk as before, minus the declaration: the label is gone.
 	objects := []*unstructured.Unstructured{
-		unstructuredOf("apps/v1", "Deployment", "web", "uid-deploy", nil),
+		environmentAnchor(nil),
+		unstructuredOf("apps/v1", "Deployment", "web", "uid-deploy", nil, anchorOwner()),
 		unstructuredOf("apps/v1", "ReplicaSet", "web-rs", "uid-rs", nil, metav1.OwnerReference{
 			APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "uid-deploy", Controller: boolPtr(true),
 		}),

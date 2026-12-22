@@ -31,21 +31,82 @@ const (
 	GroupPhaseDegraded GroupPhase = "Degraded"
 )
 
-// Scope narrows which kinds may be declared as members of this group.
+// Scope narrows which kinds an agent session may reach in this group's
+// namespace. It is an authorization policy, not a membership filter: the
+// environment anchor is the only declarable member and stays readable as the
+// environment's identity; every other object is checked against these lists
+// when a session asks for it, including through an explicit permission grant
+// and through the MCP tools.
 //
 // A kind is written as "kind" for the core group and "group/kind" otherwise,
 // the way kubectl spells one, because the group of apiVersion: v1 is the empty
-// group rather than "v1".
+// group rather than "v1". Denial wins over allowance, and an empty allow list
+// allows every kind outside the deny list.
 type Scope struct {
-	// AllowedKinds, when set, is the only set of kinds a member may be. Empty
-	// means every namespaced kind outside DeniedKinds.
+	// AllowedKinds, when set, is the only set of kinds an agent session may
+	// reach. Empty means every kind outside DeniedKinds.
 	// +optional
 	AllowedKinds []string `json:"allowedKinds,omitempty"`
 
-	// DeniedKinds adds to the built-in denylist, which already holds PVC, PV,
-	// Namespace, CRDs and every cluster-scoped kind. It can only add.
+	// DeniedKinds is refused even when the allow list is empty.
 	// +optional
 	DeniedKinds []string `json:"deniedKinds,omitempty"`
+}
+
+// TemplatePolicy narrows the environment and middleware templates a group may
+// use. Template definitions stay owned by agentenv; the group only states which
+// of them it accepts. A name is the template's name, which is what the
+// environment anchor records for its own environment template and its current
+// middleware templates (a Kit is imported as a middleware template and has no
+// separate object). An empty allow list means every template outside the deny
+// list; a name in both lists is refused.
+type TemplatePolicy struct {
+	// AllowedEnvironmentTemplates, when set, is the only set of environment
+	// templates this group accepts.
+	// +optional
+	AllowedEnvironmentTemplates []string `json:"allowedEnvironmentTemplates,omitempty"`
+
+	// DeniedEnvironmentTemplates is refused even when the allow list is empty.
+	// +optional
+	DeniedEnvironmentTemplates []string `json:"deniedEnvironmentTemplates,omitempty"`
+
+	// AllowedMiddlewareTemplates, when set, is the only set of middleware
+	// templates (including imported Kits) this group accepts.
+	// +optional
+	AllowedMiddlewareTemplates []string `json:"allowedMiddlewareTemplates,omitempty"`
+
+	// DeniedMiddlewareTemplates is refused even when the allow list is empty.
+	// +optional
+	DeniedMiddlewareTemplates []string `json:"deniedMiddlewareTemplates,omitempty"`
+}
+
+// AllowsEnvironmentTemplate reports whether the group accepts an environment
+// template by name.
+func (p TemplatePolicy) AllowsEnvironmentTemplate(name string) bool {
+	return templateAllowed(name, p.AllowedEnvironmentTemplates, p.DeniedEnvironmentTemplates)
+}
+
+// AllowsMiddlewareTemplate reports whether the group accepts a middleware
+// template (or an imported Kit, which is a middleware template) by name.
+func (p TemplatePolicy) AllowsMiddlewareTemplate(name string) bool {
+	return templateAllowed(name, p.AllowedMiddlewareTemplates, p.DeniedMiddlewareTemplates)
+}
+
+func templateAllowed(name string, allowed, denied []string) bool {
+	for _, value := range denied {
+		if value == name {
+			return false
+		}
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, value := range allowed {
+		if value == name {
+			return true
+		}
+	}
+	return false
 }
 
 // AgentPolicy is what a group allows an agent session to be.
@@ -100,6 +161,9 @@ type ResourceGroupSpec struct {
 
 	// +optional
 	Scope Scope `json:"scope,omitempty"`
+
+	// +optional
+	TemplatePolicy TemplatePolicy `json:"templatePolicy,omitempty"`
 
 	// +optional
 	Agent AgentPolicy `json:"agent,omitempty"`
