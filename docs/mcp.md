@@ -38,7 +38,6 @@ and the class decides how a call is allowed:
 | Class | Tools | How it is decided |
 |---|---|---|
 | Session control (8) | `list_group_resources`, `list_permissions`, `describe_group`, `request_permission`, `get_request`, `list_requests`, `await_request`, `cancel_request` | The session's own state. No object grant is consulted, which is why a session can ask for scope it does not hold. |
-| Session capability (1) | `agent_environment` | The session's allowlist; the environment endpoint verifies this session's token and the same tool. The environment is never a group member and never a production resource. |
 | Resource access (7) | `get_resource`, `list_resources`, `get_events`, `get_logs`, `render_member`, `validate_change`, `list_chart_versions` | The group's live membership and the session's authorizations, AND-ed over namespace, kind, labels, annotations and objects. `list_resources` filters each object through the same decision a single read uses. This is the only class a `PermissionRequest` approval may widen. |
 | Operation (3) | `resource_apply`, `resource_delete`, `pod_exec` | An `allow` authorization naming that operation on the target and the `direct` execution mode. The tools exist only in a sandbox session; a readonly session has no write path, and a grain workspace rejects them. Apply returns object identity rather than a manifest, and exec never returns the Pod manifest. |
 | Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, and the write lands in the session's own sandbox namespace. |
@@ -501,34 +500,23 @@ same shape, and
 sub-resource) follows the same rule: reading a request includes previewing it,
 because the size of what it asks for is how it gets routed.
 
-## Agent environment
+## KubeCube platform MCP
 
-A session may use its resource group's isolated agent environment as a
-capability beside its group scope. The tool is `agent_environment`
-(`ClassSession`, readonly tier): a session needs it in its allowlist, and the
-built-in default tool sets, both AI presets and namespace-grain sessions carry
-it. `GET /api/v1/cube/agent/environment` answers where the environment MCP
-endpoint is and that the caller connects with the same session token; it never
-returns a token or credential of its own. The default endpoint is
-`/api/v1/agentenv/mcp/group`, or `AGENTENV_GROUP_MCP_URL` when a deployment
-serves the console at another public origin.
+KubeCube itself is operated through a separate platform MCP endpoint,
+`POST /mcp/platform`, served by `cube` independently of the optional resource
+MCP. It is not a resource-group session surface and does not expose managed
+cluster resources, execution or Secrets. A user’s console session calls
+`POST /api/v1/cube/assistant/platform-mcp-token` with its own credential to
+mint a short-lived token bound to its username, conversation and turn; every
+tool call checks that user’s live platform RBAC through the same human API
+authorization rules. Assistant tokens may request structured UI actions
+(`navigate` to a registered console route); `cube` sends them to agentenv with
+an HMAC signature and never accepts a caller-supplied URL. External clients use
+the same token service with `client_kind=external`, receive no UI tools and do
+not run through a console conversation.
 
-The environment is never a group member: it does not appear in group membership,
-scope, baseline or audit as a governed object, and its tools run only inside the
-isolated runtime, not against production. The environment MCP endpoint
-(`kubecube-agentenv`'s `/mcp/group`) verifies the bearer session token against
-`GET /api/v1/cube/agent/session`, requires the session to be current and Ready
-and to carry the `agent_environment` tool, and maps the session's group UID to
-the group's one environment record. A revoked, expired or unready session stops
-working on the next call; a session of another group cannot reach this
-environment; no platform service credential is given to the caller.
-`GET /api/v1/cube/agent/session` answers the authenticated session's scope for
-this check and never echoes the token or its id.
-
-A session recorded before `agent_environment` was added to its allowlist does
-not carry the tool. Open a new session, or patch the tool into `spec.tools` and
-rotate the token: the MCP process authorizes from the tool list copied into the
-token at issuance, so patching the object alone leaves the old token refused.
+The former `agent_environment` session capability and
+`GET /api/v1/cube/agent/environment` endpoint are retired.
 
 ## Asynchronous results
 
@@ -583,55 +571,10 @@ A member-side admission webhook refuses an agent write outside the session's own
 sandbox. It is `failurePolicy: Ignore` with a three-second timeout, so an
 unreachable warden cannot stop a cluster.
 
-## AI working environments
-
-A resource group can open a preset-bounded session for an AI work environment
-without a person writing a session spec. The human API serves this under
-`/api/v1/cube/resourcegroups/:namespace/:name/ai-presets` and
-`/api/v1/cube/resourcegroups/:namespace/:name/ai-sessions` (create, get, token,
-renew and revoke on the session path), authorized by the
-`resourcegroups.ai` item on `resourcegroups/ai`. The item is granted to the
-built-in project, tenant and platform administrator roles; it does not grant
-`agentsessions.manage`.
-
-Two presets exist. In a cluster-grain workspace, `analyze` opens a readonly
-session whose tools are session control, the resource-access tools other than
-`validate_change`, and `agent_environment`; `sandbox` opens a sandbox session
-whose tools are every catalogue tool except the direct-operation class
-(`resource_apply`, `resource_delete`, `pod_exec`). Neither preset lets the
-session write production itself; the `sandbox` preset carries the four
-modification request tools, which record a request for the normal human
-approval path or, when the session's embedded policy pre-approves that declared
-member and tool, execute once as the owner. That create body also accepts
-top-level `modificationApproval` (the same embedded policy value an ordinary
-session carries under `spec.modificationApproval`), and the policy is validated
-against the group and the caller's live RBAC. A
-namespace-grain workspace has only `analyze`, carrying the grain's own readonly
-tool set, because it has no sandbox, and refuses a non-empty embedded policy.
-
-The create answer carries the session and its group bounds, never a token. The
-token is signed only by the token endpoint once the session is `Ready`, and the
-renew endpoint extends the expiry, rotates the token id and signs a new token.
-Each token answer rotates the session's token id; the console does not call
-these endpoints itself and never displays a token — the onboarding service
-writes it into the environment Secret. The session carries a
-`kubecube.io/ai-preset` annotation and `kubecube.io/ai-access` label; the latter
-is an association marker and not the group membership label.
-
-`ttlSeconds` is bounded by the group's `maxSessionTTL` and the platform's
-24-hour ceiling. Passing `-1` asks for no practical limit: the session and its
-token still carry an expiry so the verifier and the lifecycle controller can
-reason about them, but it is recorded a century away and only an explicit stop,
-revoke or group deletion ends it. A group that sets `maxSessionTTL` keeps its
-cap, so `-1` is refused for it.
-
-The environment side is `kubecube-agentenv`'s `ai-environments` API. It keeps
-one persisted record per group UID, calls these endpoints with the operator's
-credential, and creates the environment with the platform service identity in a
-dedicated namespace; the session token is written only into the environment
-Secret and is injected as the `kubecube` MCP server beside the environment's own
-`agentenv` gateway. Environment objects never enter the group's membership,
-scope or baseline.
+The legacy AI working-environment companion (`ai-presets`, `ai-sessions` and
+agentenv `ai-environments`) is retired in favour of the KubeCube Assistant
+running on user-owned runtime instances. Resource groups, their sessions and
+the resource MCP are unchanged.
 
 ## What is deliberately absent
 

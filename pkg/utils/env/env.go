@@ -245,13 +245,6 @@ func MCPPermissionMax(name string, fallback int) int {
 	return value
 }
 
-// AgentEnvironmentMCPURL is the public base URL of the optional agent
-// environment's group-scoped MCP endpoint. Empty answers the relative path so
-// a caller on the same origin as the console can still connect.
-func AgentEnvironmentMCPURL() string {
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("AGENTENV_GROUP_MCP_URL")), "/")
-}
-
 // ImageRegistry, ImageProject and ImageTag describe where a member cluster
 // pulls the platform images from during online onboarding. The pivot can serve
 // them through its built-in registry; empty leaves the installer's own defaults

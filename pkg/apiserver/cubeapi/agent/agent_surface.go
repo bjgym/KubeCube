@@ -38,7 +38,6 @@ import (
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
-	"github.com/kubecube-io/kubecube/pkg/utils/env"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/response"
 )
@@ -62,7 +61,6 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	group.GET(relative(agentapi.GroupDescription()), describeGroup)
 	group.GET(relative(agentapi.Permissions()), listPermissions)
 	group.GET(relative(agentapi.SessionInfo()), describeSession)
-	group.GET(relative(agentapi.AgentEnvironment()), agentEnvironment)
 
 	group.GET("/resources/:namespace/:kind/:name", getResource)
 	group.GET("/resources/:namespace/:kind/:name/events", getEvents)
@@ -209,33 +207,6 @@ func describeSession(c *gin.Context) {
 			"phase":          session.Status.Phase,
 			"expiresAt":      session.Status.ExpiresAt,
 		},
-	})
-}
-
-// agentEnvironment tells an agent how to reach its resource group's isolated
-// agent environment. Permission rides on the session: a session without the
-// agent_environment tool is refused here, and the environment endpoint verifies
-// the same tool again with this session's token. The environment is never a
-// group member and its tools run only inside the isolated runtime.
-func agentEnvironment(c *gin.Context) {
-	session, ok := requireAgentSession(c)
-	if !ok {
-		return
-	}
-	if !sessionHasTool(session, appv1.ToolAgentEnvironment) {
-		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolAgentEnvironment)
-		return
-	}
-	endpoint := env.AgentEnvironmentMCPURL()
-	if endpoint == "" {
-		endpoint = "/api/v1/agentenv/mcp/group"
-	}
-	succeed(c, gin.H{
-		"tool":           string(appv1.ToolAgentEnvironment),
-		"groupUID":       session.Spec.GroupRef.UID,
-		"mcpEndpoint":    endpoint,
-		"authentication": "the resource group session's bearer token",
-		"scope":          "only this group's isolated agent environment; never production resources",
 	})
 }
 

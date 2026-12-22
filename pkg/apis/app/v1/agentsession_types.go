@@ -106,13 +106,6 @@ const (
 	ToolRequestSetContainerImage ToolName = "request_set_container_image"
 	ToolRequestRestartWorkload   ToolName = "request_restart_workload"
 	ToolRequestDeleteWorkload    ToolName = "request_delete_workload"
-
-	// Agent environment: operates only inside the group's isolated agent
-	// runtime. It is a capability of the session, not an authorization over a
-	// group member: the environment is never a member, and the call can never
-	// write a production workload.
-
-	ToolAgentEnvironment ToolName = "agent_environment"
 )
 
 // ToolNames is the catalogue in the order the enum lists it. Code that counts
@@ -128,7 +121,6 @@ func ToolNames() []ToolName {
 		ToolSandboxApply, ToolSandboxRollback, ToolRunSmokeTest, ToolDestroySandbox,
 		ToolProposeChange,
 		ToolRequestScaleWorkload, ToolRequestSetContainerImage, ToolRequestRestartWorkload, ToolRequestDeleteWorkload,
-		ToolAgentEnvironment,
 	}
 }
 

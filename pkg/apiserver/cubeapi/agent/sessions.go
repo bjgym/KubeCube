@@ -261,23 +261,6 @@ func (h *Handler) createSession(c *gin.Context) {
 			ModificationApproval: prepared,
 		},
 	}
-	if rebuildFrom != nil {
-		// Rebuilding an AI-workbench session keeps the markers that let the AI
-		// surface and its TTL apply to the replacement; ordinary sessions carry
-		// none.
-		if rebuildFrom.Labels[aiAccessLabel] == "true" {
-			session.Labels = map[string]string{aiAccessLabel: "true"}
-		}
-		if preset := rebuildFrom.Annotations[aiPresetAnnotation]; preset != "" {
-			session.Annotations = map[string]string{aiPresetAnnotation: preset}
-		}
-		if ttl, ok := rebuildFrom.Annotations[aiTTLAnnotation]; ok && ttl != "" {
-			if session.Annotations == nil {
-				session.Annotations = map[string]string{}
-			}
-			session.Annotations[aiTTLAnnotation] = ttl
-		}
-	}
 	if grain {
 		agentgrain.ApplyAddress(session, addr)
 	} else {

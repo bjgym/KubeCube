@@ -103,7 +103,6 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"request_set_container_image", ClassSubmit, TierSubmit},
 		{"request_restart_workload", ClassSubmit, TierSubmit},
 		{"request_delete_workload", ClassSubmit, TierSubmit},
-		{"agent_environment", ClassSession, TierRead},
 	}
 
 	tools := Catalogue()
@@ -145,7 +144,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 }
 
 // The class counts are the design's own arithmetic:
-// S 9 + R 7 + O 3 + W 4 + T 5 = 28. They are asserted separately because a
+// S 8 + R 7 + O 3 + W 4 + T 5 = 27. They are asserted separately because a
 // wrong class can still leave the total right, and a class misfiled under the
 // wrong rule is exactly the bug the table exists to prevent.
 func TestCatalogueClassCounts(t *testing.T) {
@@ -154,7 +153,7 @@ func TestCatalogueClassCounts(t *testing.T) {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 9, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 5}
+	want := map[Class]int{ClassSession: 8, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 5}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -165,8 +164,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 28 {
-		t.Errorf("the catalogue has %d tools, want 28", total)
+	if total != 27 {
+		t.Errorf("the catalogue has %d tools, want 27", total)
 	}
 }
 
@@ -217,7 +216,6 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "request_delete_workload",
 			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"},
 			optional: []string{"requestedTimeout"}},
-		{tool: "agent_environment"},
 	}
 
 	if len(tests) != len(Catalogue()) {

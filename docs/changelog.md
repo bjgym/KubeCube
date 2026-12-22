@@ -1,6 +1,20 @@
 # v1.9.3
 
 ## Feature
+- add the user-level KubeCube platform MCP at `POST /mcp/platform`, served
+  directly by `cube` and independent of the optional resource MCP: short-lived
+  signed tokens carry `aud=mcp`, `kind=platform-assistant`, the user subject,
+  a concrete tool allowlist and the conversation/turn binding for assistant
+  clients (external clients have no UI tools). Tokens are minted only through
+  `POST /api/v1/cube/assistant/platform-mcp-token`; every tool call authorizes
+  against the user's live platform RBAC, and assistant-mode UI actions are
+  delivered as signed internal events to agentenv rather than as URLs.
+- retire the legacy AI working-environment companion surface: remove the
+  `/resourcegroups/:namespace/:name/ai-presets` and `ai-sessions` routes, the
+  timeout lifecycle markers and the `agent_environment` tool from the MCP
+  catalogue, routes, permission table, grain session tools and the
+  `/agent/environment` endpoint. The CRD enum keeps the historical value for
+  stored objects until the next manifest regeneration.
 - add human-authorized, content-bound modification requests for sandbox AI
   sessions: `request_scale_workload`, `request_set_container_image`,
   `request_restart_workload` and `request_delete_workload` submit one typed,

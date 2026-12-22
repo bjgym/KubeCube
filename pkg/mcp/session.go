@@ -84,6 +84,17 @@ type Session struct {
 
 	// Revoked ends a session before its expiry.
 	Revoked bool
+
+	// Platform marks a user-level platform MCP session rather than a
+	// resource-group AgentSession.
+	Platform bool
+
+	// ClientKind, ConversationID and TurnID exist only on a platform session.
+	// ClientKind selects the platform tool catalogue; the conversation and turn
+	// bind UI actions to one console assistant run.
+	ClientKind     string
+	ConversationID string
+	TurnID         string
 }
 
 // Refusal is why a session may not call a tool. It is a value rather than a

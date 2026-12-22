@@ -108,7 +108,6 @@ func TestToolOf(t *testing.T) {
 		{"GET", agentapi.Group(), appv1.ToolListGroupResources},
 		{"GET", agentapi.GroupDescription(), appv1.ToolDescribeGroup},
 		{"GET", agentapi.Permissions(), appv1.ToolListPermissions},
-		{"GET", agentapi.AgentEnvironment(), appv1.ToolAgentEnvironment},
 		{"GET", object, appv1.ToolGetResource},
 		{"GET", agentapi.Resources(), appv1.ToolListResources},
 		{"POST", object, appv1.ToolResourceApply},

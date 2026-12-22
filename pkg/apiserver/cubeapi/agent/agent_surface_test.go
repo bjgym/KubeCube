@@ -457,44 +457,6 @@ func TestAgentSurfaceSessionInfoCarriesScopeWithoutCredentials(t *testing.T) {
 	}
 }
 
-// Using the isolated agent environment is a session capability: a session that
-// was not granted agent_environment is refused, and a granted session is told
-// where the environment endpoint is.
-func TestAgentSurfaceAgentEnvironmentRequiresTheTool(t *testing.T) {
-	session := readySession()
-	router := newSurfaceRouter(session, stubResolver{})
-
-	recorder := perform(router, http.MethodGet, agentapi.Prefix+"/environment", "", nil)
-	if recorder.Code != http.StatusForbidden {
-		t.Fatalf("GET environment without the tool = %d, want 403: %s", recorder.Code, recorder.Body.String())
-	}
-
-	session.Spec.Tools = append(session.Spec.Tools, appv1.ToolAgentEnvironment)
-	recorder = perform(router, http.MethodGet, agentapi.Prefix+"/environment", "", nil)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("GET environment with the tool = %d, want 200: %s", recorder.Code, recorder.Body.String())
-	}
-	var answer struct {
-		Tool        string `json:"tool"`
-		GroupUID    string `json:"groupUID"`
-		MCPEndpoint string `json:"mcpEndpoint"`
-	}
-	decodeInto(t, recorder, &answer)
-	if answer.Tool != string(appv1.ToolAgentEnvironment) || answer.GroupUID != testGroupUID {
-		t.Errorf("environment answer = %+v", answer)
-	}
-	if answer.MCPEndpoint != "/api/v1/agentenv/mcp/group" {
-		t.Errorf("default env endpoint = %q, want the relative console path", answer.MCPEndpoint)
-	}
-
-	t.Setenv("AGENTENV_GROUP_MCP_URL", "https://console.example/api/v1/agentenv/mcp/group/")
-	recorder = perform(router, http.MethodGet, agentapi.Prefix+"/environment", "", nil)
-	decodeInto(t, recorder, &answer)
-	if answer.MCPEndpoint != "https://console.example/api/v1/agentenv/mcp/group" {
-		t.Errorf("configured env endpoint = %q", answer.MCPEndpoint)
-	}
-}
-
 // routeMatches reports whether one registered route and method serve a path.
 func routeMatches(routes gin.RoutesInfo, method, path string) bool {
 	// A tool's path may carry a query, which a route never does.
