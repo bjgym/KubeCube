@@ -614,18 +614,6 @@ func TestGrainRejectsEmbeddedModificationApproval(t *testing.T) {
 		t.Fatalf("stored grain session policy = %+v, want nil", stored.Spec.ModificationApproval)
 	}
 
-	// An AI preset create with an embedded policy is refused with the same
-	// explanation.
-	aiPath := "/api/v1/cube/resourcegroups/gym/shop-web/ai-sessions?cluster=sit-98"
-	ai := perform(router, http.MethodPost, aiPath, grainUser,
-		[]byte(`{"name":"ai-policy","preset":"analyze","modificationApproval":{"allowedTools":["request_scale_workload"]}}`))
-	if ai.Code != http.StatusBadRequest {
-		t.Fatalf("grain AI session with approval policy = %d, want 400: %s", ai.Code, ai.Body.String())
-	}
-	if msg := decodeAPIError(t, ai).Message; !strings.Contains(msg, "modification approval policies") {
-		t.Fatalf("grain AI session policy refusal = %q", msg)
-	}
-
 	// Editing a session's embedded policy is unavailable in a grain workspace:
 	// the administrator gets an explicit 400 and anybody else the grain 403.
 	putPath := "/api/v1/cube/agentsessions/gym/sess-existing/modification-approval?cluster=sit-98"

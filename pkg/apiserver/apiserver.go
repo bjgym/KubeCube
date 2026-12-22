@@ -32,6 +32,7 @@ import (
 	cubeinstall "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/install"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/k8s"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/key"
+	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/platformmcp"
 	resourcemanage "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/handle"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/scout"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/user"
@@ -68,7 +69,8 @@ func registerCubeAPI(cfg *Config) http.Handler {
 
 	// register apis do not need middlewares
 	auditHandler := auditmw.NewHandler(cfg.Gi18nManagers)
-	apisOutsideMiddlewares(router, &auditHandler)
+	platformMCP := platformmcp.NewHandler()
+	apisOutsideMiddlewares(router, &auditHandler, platformMCP)
 
 	// The onboarding bootstrap routes fetch the files one command needs: the
 	// script, the manifests, the chart and the registration credential. They are
@@ -84,6 +86,7 @@ func registerCubeAPI(cfg *Config) http.Handler {
 	// requests. They are registered here, after the middlewares, because they are
 	// the console's calls and carry a person's token.
 	cubeagent.NewHandler().AddApisTo(router)
+	platformMCP.AddApisTo(router)
 
 	// clusters apis handler
 	cluster.NewHandler().AddApisTo(router)
@@ -188,7 +191,7 @@ func withSimpleServer(s *APIServer) *APIServer {
 	return s
 }
 
-func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler) {
+func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler, platformMCP *platformmcp.Handler) {
 	// The agent surface answers with its own credential: a session token rather
 	// than a person's, verified against the agent signing key. It is registered
 	// before the middlewares because the console's auth would otherwise read that
@@ -198,6 +201,7 @@ func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler) {
 	// function that sees both packages without importing one from the other.
 	agentGroup := root.Group(agentapi.Prefix, precheck.PreCheck(), agentmw.AgentAuth(cubeagent.GroupObjects), agentmw.Audit(auditHandler), recovery.Recovery())
 	cubeagent.AddAgentApisTo(agentGroup)
+	platformmcp.AddMCPTo(root, platformMCP)
 
 	scout.AddApisTo(root)
 

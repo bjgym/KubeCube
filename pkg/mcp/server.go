@@ -60,6 +60,11 @@ type Server struct {
 	// Handler serves the tools.
 	Handler Handler
 
+	// Tools and LookupTool let one server expose a session-dependent catalogue.
+	// A nil pair uses the resource MCP's fixed Catalogue and Lookup.
+	Tools      func(Session) []Tool
+	LookupTool func(Session, string) (Tool, bool)
+
 	// Limiter bounds how hard one session may drive the platform. A nil one
 	// applies no limit, which is what a unit test wants and a deployment must
 	// not leave unset.
@@ -146,7 +151,7 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
-		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised()}})}
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised(session)}})}
 
 	case "tools/call":
 		return s.call(ctx, session, req)
@@ -173,7 +178,13 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 		}})}
 	}
 
-	tool, ok := Lookup(params.Name)
+	var tool Tool
+	var ok bool
+	if s.LookupTool != nil {
+		tool, ok = s.LookupTool(session, params.Name)
+	} else {
+		tool, ok = Lookup(params.Name)
+	}
 	if !ok {
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
 			Code:    codeInvalidParams,
@@ -272,8 +283,11 @@ func errorResult(err error) map[string]interface{} {
 	return toolResult(string(encoded), true)
 }
 
-func (s *Server) advertised() []map[string]interface{} {
+func (s *Server) advertised(session Session) []map[string]interface{} {
 	tools := Catalogue()
+	if s.Tools != nil {
+		tools = s.Tools(session)
+	}
 
 	out := make([]map[string]interface{}, 0, len(tools))
 	for _, tool := range tools {

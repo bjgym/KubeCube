@@ -113,11 +113,6 @@ var classOf = map[appv1.ToolName]Class{
 	appv1.ToolRequestSetContainerImage: ClassSubmit,
 	appv1.ToolRequestRestartWorkload:   ClassSubmit,
 	appv1.ToolRequestDeleteWorkload:    ClassSubmit,
-
-	// The group's isolated agent environment. A session capability: the
-	// environment is never a group member, and its tools run in a separate
-	// runtime rather than against production resources.
-	appv1.ToolAgentEnvironment: ClassSession,
 }
 
 // ClassOf answers which rule decides one tool. A name the table does not carry

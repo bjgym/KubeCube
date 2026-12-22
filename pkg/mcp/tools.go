@@ -378,13 +378,6 @@ func Catalogue() []Tool {
 			Description: "Create a single atomic modification request to delete one allowlisted workload, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
 			InputSchema: modificationRequestSchema(nil),
 		},
-		{
-			Name:        "agent_environment",
-			Class:       ClassSession,
-			Tier:        TierRead,
-			Description: "Describe the isolated AI agent environment attached to this resource group and how to connect to its MCP endpoint with this session's token. The environment is never a group member and its tools run only inside the isolated runtime; using it also needs this tool in the session's allowlist.",
-			InputSchema: schema(nil, nil),
-		},
 	}
 }
 

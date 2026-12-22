@@ -60,11 +60,6 @@ func GroupDescription() string { return Group() + "/description" }
 // session is still current and may use its environment.
 func SessionInfo() string { return Prefix + "/session" }
 
-// AgentEnvironment is the group's isolated agent runtime. The session is the
-// whole gate: the platform builds the target from the session rather than from
-// a caller-supplied frame or environment id.
-func AgentEnvironment() string { return Prefix + "/environment" }
-
 // RenderMember is where a live member is turned into an applicable manifest.
 func RenderMember() string { return Group() + "/render" }
 
