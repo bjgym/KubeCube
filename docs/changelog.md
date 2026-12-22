@@ -1,18 +1,32 @@
 # v1.9.3
 
 ## Feature
-- make `AgentEnvironment` (`app.kubecube.io/v1`, namespaced) the one group
-  member: agentenv creates one anchor per environment carrying the environment
-  id, name, template and current middleware templates, and runtime, middleware,
-  sync and exposed resources join the group through the anchor's
-  ownerReferences instead of carrying group labels of their own. Only anchors
-  are declarable or releasable; binding changes one label. `ResourceGroup`
+- let resource groups declare ordinary namespaced Kubernetes and custom
+  resources as members alongside environment anchors: any existing namespaced
+  object outside the platform denylist can be declared, released and listed
+  again, with its ownerReference closure joining the group; environment anchors
+  remain declarable and their `spec.templatePolicy` validation applies only to
+  anchors. Candidate answers walk the namespace and offer top-level anchors,
+  Kubernetes and custom resources while excluding owned children, Secrets,
+  Events, platform records and taken members; namespace-grain workspaces can
+  declare ordinary resources but still refuse environment anchors. The group's
+  `scope.allowedKinds`/`deniedKinds` remains an authorization policy over what
+  a session may reach, not a declaration filter.
+- make `AgentEnvironment` (`app.kubecube.io/v1`, namespaced) the environment's
+  structural group anchor: agentenv creates one anchor per environment carrying
+  the environment id, name, template and current middleware templates, and
+  runtime, middleware, sync and exposed resources join the group through the
+  anchor's ownerReferences instead of carrying group labels of their own.
+  Environment anchors remain declarable and releasable alongside ordinary
+  namespaced Kubernetes and custom resources; binding or releasing an anchor
+  changes one label. `ResourceGroup`
   gains `spec.templatePolicy` (allow/deny environment and middleware template
   names, validated on create and update and checked when an anchor is
   declared), `scope.allowedKinds`/`deniedKinds` is enforced as an authorization
   kind policy in agent decisions, sandbox writes and modification requests
   (checked again at execution) with the anchor exempt, namespace-grain
-  members refuse anchor binding, and the agent proxy preserves an explicit
+  members refuse anchor binding while ordinary member declarations remain
+  available, and the agent proxy preserves an explicit
   SSA field manager so spec and label writers remain separate.
 - let agentenv enforce a group's `spec.templatePolicy` on dynamic middleware
   attachment (against the anchor's complete resulting template set) and on the

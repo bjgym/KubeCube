@@ -45,11 +45,13 @@ const (
 )
 
 // Scope narrows which kinds an agent session may reach in this group's
-// namespace. It is an authorization policy, not a membership filter: the
-// environment anchor is the only declarable member and stays readable as the
-// environment's identity; every other object is checked against these lists
-// when a session asks for it, including through an explicit permission grant
-// and through the MCP tools.
+// namespace. It is an authorization policy, not a membership filter: a group
+// can hold any top-level namespaced Kubernetes or custom resource, including an
+// environment anchor, while these lists bound what a session may reach. The
+// environment anchor is structural and stays readable as the environment's
+// identity; every other object is checked against these lists when a session
+// asks for it, including through an explicit permission grant and through the
+// MCP tools.
 //
 // A kind is written as "kind" for the core group and "group/kind" otherwise,
 // the way kubectl spells one, because the group of apiVersion: v1 is the empty

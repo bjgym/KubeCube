@@ -135,14 +135,35 @@ var denylistedKinds = []schema.GroupKind{
 	{Kind: "PersistentVolumeClaim"},
 }
 
-// AnchorKind is the only kind a person may declare into a group. Every
-// environment resource under the anchor is reached through ownerReferences and
-// is never declared by hand.
+// AnchorKind is the environment anchor a person may declare into a group to
+// carry an environment's resources through the anchor's ownerReferences. It is
+// one declarable namespaced kind, not the only one: a group also accepts any
+// other namespaced Kubernetes or custom resource outside the platform denylist.
 const AnchorKind = "AgentEnvironment"
 
-// IsAnchor reports whether a kind is the group's one declarable kind.
+// IsAnchor reports whether a kind is an environment anchor.
 func IsAnchor(gk schema.GroupKind) bool {
 	return gk.Group == appv1.GroupVersion.Group && gk.Kind == AnchorKind
+}
+
+// ownedByAnchor reports whether an object's ownerReference names an
+// environment anchor directly. Environment resources carry such a reference
+// after migration and any label left on them by the old model is inert: they
+// belong through the anchor, not as a second declaration of their own.
+func ownedByAnchor(obj *unstructured.Unstructured) bool {
+	if obj == nil {
+		return false
+	}
+	for _, owner := range obj.GetOwnerReferences() {
+		gv, err := schema.ParseGroupVersion(owner.APIVersion)
+		if err != nil {
+			continue
+		}
+		if IsAnchor(gv.WithKind(owner.Kind).GroupKind()) {
+			return true
+		}
+	}
+	return false
 }
 
 // Declaration is a candidate member.
@@ -170,10 +191,6 @@ func (d Declaration) Check() string {
 
 	gvk := d.Object.GroupVersionKind()
 
-	if !IsAnchor(gvk.GroupKind()) {
-		return fmt.Sprintf("%s is not an environment anchor, and only an environment anchor can be declared into a group", kinds.String(gvk.GroupKind()))
-	}
-
 	if kinds.IsClusterScoped(gvk.GroupKind()) {
 		return "is cluster-scoped, and a group holds namespaced objects only"
 	}
@@ -193,10 +210,32 @@ func (d Declaration) Check() string {
 		return alreadyDeclared(uid)
 	}
 
-	if reason := d.refusesTemplate(); reason != "" {
+	if reason := d.refusesKind(gvk.GroupKind()); reason != "" {
 		return reason
 	}
 
+	// Template policy describes environment and middleware templates, facts
+	// only an environment anchor records. Ordinary Kubernetes and custom
+	// resources are governed by membership and the group's scope policy, not by
+	// a lookup into an anchor spec they do not have.
+	if IsAnchor(gvk.GroupKind()) {
+		if reason := d.refusesTemplate(); reason != "" {
+			return reason
+		}
+	}
+
+	return ""
+}
+
+// refusesKind enforces the platform denylist. It is not the group's scope kind
+// policy: a kind outside the scope can still be an observed member, while the
+// scope decides what an agent session may do with it.
+func (d Declaration) refusesKind(gk schema.GroupKind) string {
+	for _, denied := range denylistedKinds {
+		if denied == gk {
+			return fmt.Sprintf("is a %s, which a group refuses as a member", gk.Kind)
+		}
+	}
 	return ""
 }
 
@@ -205,7 +244,7 @@ func alreadyDeclared(uid string) string {
 }
 
 // refusesTemplate checks the environment template and the current middleware
-// templates the anchor records against the group's policy.
+// templates an environment anchor records against the group's policy.
 func (d Declaration) refusesTemplate() string {
 	policy := d.Group.TemplatePolicy
 	if len(policy.AllowedEnvironmentTemplates) == 0 && len(policy.DeniedEnvironmentTemplates) == 0 &&

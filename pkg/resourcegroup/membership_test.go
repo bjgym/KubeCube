@@ -84,15 +84,30 @@ func TestDeclarationAllowsAnEnvironmentAnchor(t *testing.T) {
 	}
 }
 
-func TestDeclarationRefusesAnOrdinaryObject(t *testing.T) {
+func TestDeclarationAllowsOrdinaryObjects(t *testing.T) {
 	for _, o := range []*unstructured.Unstructured{
 		obj("v1", "ConfigMap", groupNS, "settings", nil),
 		obj("apps/v1", "Deployment", groupNS, "web", nil),
+		obj("example.com/v1", "Widget", groupNS, "cart", nil),
 	} {
 		d := Declaration{Group: group(), Object: o}
-		if reason := d.Check(); !strings.Contains(reason, "environment anchor") {
-			t.Errorf("%s: Check = %q, want an anchor-only refusal", o.GetKind(), reason)
+		if reason := d.Check(); reason != "" {
+			t.Errorf("%s: Check = %q, want an ordinary namespaced resource allowed", o.GetKind(), reason)
 		}
+	}
+}
+
+func TestDeclarationRefusesDenylistedKinds(t *testing.T) {
+	o := obj("v1", "PersistentVolumeClaim", groupNS, "data", nil)
+	if reason := (Declaration{Group: group(), Object: o}).Check(); !strings.Contains(reason, "PersistentVolumeClaim") {
+		t.Fatalf("Check = %q, want the denylisted kind refused", reason)
+	}
+}
+
+func TestDeclarationRefusesClusterScopedObjects(t *testing.T) {
+	o := obj("v1", "Node", "", "worker-1", nil)
+	if reason := (Declaration{Group: group(), Object: o}).Check(); !strings.Contains(reason, "cluster-scoped") {
+		t.Fatalf("Check = %q, want the cluster-scoped object refused", reason)
 	}
 }
 
@@ -201,6 +216,14 @@ func TestDeclarationHonoursTemplatePolicy(t *testing.T) {
 	noTemplate := anchor("env-4", "", "")
 	if reason := (Declaration{Group: policy, Object: noTemplate}).Check(); !strings.Contains(reason, "does not name") {
 		t.Fatalf("Check = %q, want the missing template name refused", reason)
+	}
+
+	// The template policy belongs to environment anchors. An ordinary
+	// ConfigMap has no template name to compare and is governed by membership
+	// and the group's scope policy instead.
+	ordinary := Declaration{Group: policy, Object: obj("v1", "ConfigMap", groupNS, "settings", nil)}
+	if reason := ordinary.Check(); reason != "" {
+		t.Fatalf("Check = %q, want an ordinary ConfigMap unaffected by template policy", reason)
 	}
 }
 

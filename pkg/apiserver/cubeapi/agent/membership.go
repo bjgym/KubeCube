@@ -35,52 +35,73 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
-// objectIsGroupMember reports whether one object is a member of a group under
-// the anchor model. An environment anchor is a member when it carries the
-// group's label; every other object joins through its ownerReferences, so a
-// workload is a member when an ownerReference names an anchor that is bound to
-// this group.
+// objectIsGroupMember reports whether one object is a member of a group. An
+// object a person declared carries the group's label; a derived member is
+// reached through its ownerReferences from a declared member. Both environment
+// anchors and ordinary Kubernetes/custom resources can be declared, so the
+// walk cannot stop at one anchor hop: a declared workload may itself own a
+// ReplicaSet or a custom controller may own the target workload.
 //
-// A label on an ordinary resource no longer makes it a member: the old model
-// placed the group label on every environment resource, and an environment
-// resource that still carries it (until migration) must not be treated as a
-// second declaration. The check is deliberately one hop for modification
-// targets - workloads and middleware objects are owned directly by their
-// anchor - and it never widens beyond the namespace it was asked about.
+// The walk stays inside the target's namespace, matches owner UIDs when the
+// reference carries one, and stops when it has no further owner, so a failed
+// read or a missing ancestor narrows membership rather than guessing.
 func objectIsGroupMember(ctx context.Context, cluster, groupUID string, object *unstructured.Unstructured) (bool, error) {
 	if object == nil {
 		return false, nil
-	}
-	if object.GetLabels()[resourcegroup.Label] == groupUID &&
-		resourcegroup.IsAnchor(object.GroupVersionKind().GroupKind()) {
-		return true, nil
 	}
 	cli, err := platformMemberClient(cluster)
 	if err != nil {
 		return false, err
 	}
+	return objectOrOwnerIsGroupMember(ctx, cli, groupUID, object, map[string]bool{})
+}
+
+func objectOrOwnerIsGroupMember(ctx context.Context, cli client.Client, groupUID string, object *unstructured.Unstructured, seen map[string]bool) (bool, error) {
+	if object == nil {
+		return false, nil
+	}
+	if object.GetLabels()[resourcegroup.Label] == groupUID {
+		return true, nil
+	}
 	namespace := object.GetNamespace()
 	for _, owner := range object.GetOwnerReferences() {
-		if owner.Kind != resourcegroup.AnchorKind || owner.APIVersion != appv1.GroupVersion.String() {
+		if owner.APIVersion == "" || owner.Kind == "" || owner.Name == "" {
 			continue
 		}
-		anchor := &appv1.AgentEnvironment{}
-		if err := cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: owner.Name}, anchor); err != nil {
+		key := owner.APIVersion + "/" + owner.Kind + "/" + namespace + "/" + owner.Name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		ownerGV, err := schema.ParseGroupVersion(owner.APIVersion)
+		if err != nil {
+			continue
+		}
+		ownerObject := &unstructured.Unstructured{}
+		ownerObject.SetGroupVersionKind(ownerGV.WithKind(owner.Kind))
+		if err := cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: owner.Name}, ownerObject); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
 			return false, fmt.Errorf("reading the owner %s/%s: %w", namespace, owner.Name, err)
 		}
-		if owner.UID != "" && string(anchor.UID) != string(owner.UID) {
+		if owner.UID != "" && string(ownerObject.GetUID()) != string(owner.UID) {
 			continue
 		}
-		return anchor.GetLabels()[resourcegroup.Label] == groupUID, nil
+		found, err := objectOrOwnerIsGroupMember(ctx, cli, groupUID, ownerObject, seen)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
 	}
 	return false, nil
 }

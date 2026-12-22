@@ -42,8 +42,8 @@ func labelled(apiVersion, kind, namespace, name, uid string) *unstructured.Unstr
 	return obj(apiVersion, kind, namespace, name, map[string]string{Label: uid})
 }
 
-// anchor is an environment anchor: the one kind a person may declare. It
-// carries the environment template and middleware names the group policy
+// anchor is an environment anchor: one namespaced kind a person may declare.
+// It carries the environment template and middleware names the group policy
 // checks, so a declaration can be evaluated.
 func anchor(name, uid, template string, middleware ...string) *unstructured.Unstructured {
 	o := labelled("app.kubecube.io/v1", "AgentEnvironment", groupNS, name, uid)
@@ -71,32 +71,41 @@ func TestTakeInventory(t *testing.T) {
 	setOwner(replicaset, "apps/v1", "Deployment", "runtime")
 	setOwner(pod, "apps/v1", "ReplicaSet", "runtime-6d4f")
 
-	// A Deployment labelled under the old model is not a declaration any more,
-	// and neither is an ordinary ConfigMap labelled for the group.
-	staleDeployment := labelled("apps/v1", "Deployment", groupNS, "legacy", groupUID)
+	// A labelled ordinary resource is a manual member too; environments are
+	// structural anchors, not the only kind a group can hold.
+	labelledDeployment := labelled("apps/v1", "Deployment", groupNS, "legacy", groupUID)
+	// A label left by the old model on an object owned by an environment anchor
+	// stays inert: it is the anchor's child, not a second declaration.
+	legacyEnvChild := labelled("v1", "ConfigMap", groupNS, "legacy-env-child", groupUID)
+	setOwner(legacyEnvChild, "app.kubecube.io/v1", "AgentEnvironment", env.GetName())
 	unrelated := obj("v1", "ConfigMap", groupNS, "someone-elses", nil)
 	otherGroup := labelled("v1", "ConfigMap", groupNS, "theirs", "another-group-uid")
 
 	inventory := TakeInventory(
-		[]*unstructured.Unstructured{env, deployment, replicaset, pod, staleDeployment, unrelated, otherGroup},
+		[]*unstructured.Unstructured{env, deployment, replicaset, pod, labelledDeployment, legacyEnvChild, unrelated, otherGroup},
 		groupUID,
 	)
 
-	if len(inventory.Declared) != 1 || inventory.Declared[0] != RefOf(env) {
-		t.Errorf("declared = %v, want only the environment anchor", inventory.Declared)
+	if len(inventory.Declared) != 2 || inventory.Declared[0] != RefOf(env) || inventory.Declared[1] != RefOf(labelledDeployment) {
+		t.Errorf("declared = %v, want the environment anchor and the labelled ordinary resource", inventory.Declared)
 	}
-	if len(inventory.Derived) != 3 {
-		t.Fatalf("derived = %v, want the Deployment, ReplicaSet and Pod", inventory.Derived)
+	wantDerived := map[Ref]bool{
+		RefOf(deployment): true, RefOf(replicaset): true, RefOf(pod): true, RefOf(legacyEnvChild): true,
 	}
-	if inventory.Derived[2] != RefOf(pod) {
-		t.Errorf("derived = %v, want the walk to reach the Pod", inventory.Derived)
+	if len(inventory.Derived) != len(wantDerived) {
+		t.Fatalf("derived = %v, want the Deployment, ReplicaSet, Pod and labelled environment child", inventory.Derived)
+	}
+	for _, derived := range inventory.Derived {
+		if !wantDerived[derived] {
+			t.Errorf("derived = %v, unexpected member %s", inventory.Derived, derived)
+		}
 	}
 	if len(inventory.Conflicts) != 0 {
 		t.Errorf("conflicts = %v, want none", inventory.Conflicts)
 	}
 
 	members := inventory.Members()
-	if len(members) != 4 {
+	if len(members) != 6 {
 		t.Errorf("members = %v, want declared and derived together", members)
 	}
 }

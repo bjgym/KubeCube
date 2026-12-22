@@ -443,8 +443,8 @@ func unstructuredObject(apiVersion, kind, namespace, name string, labels map[str
 	}}
 }
 
-// anchorObject builds one environment anchor. It is the only object a group
-// can declare; the template name is what a group template policy compares.
+// anchorObject builds one environment anchor. It is one object a group can
+// declare; the template name is what a group template policy compares against.
 func anchorObject(namespace, name, templateName string, labels map[string]string) *unstructured.Unstructured {
 	object := unstructuredObject("app.kubecube.io/v1", "AgentEnvironment", namespace, name, labels)
 	if templateName != "" {
@@ -703,6 +703,41 @@ func TestCreateResourceGroupRequiresTheNamespaceToBeInItsCluster(t *testing.T) {
 		[]byte(`{"metadata":{"name":"other-group"},"spec":{"cluster":"no-such-cluster"}}`))
 	if unknown.Code != http.StatusBadRequest {
 		t.Fatalf("POST group in an unknown cluster = %d, want 400: %s", unknown.Code, unknown.Body.String())
+	}
+}
+
+func TestDeclareAndReleaseAnOrdinaryResource(t *testing.T) {
+	startPlatform(t, []client.Object{groupObject()}, nil)
+	withAuthorize(t, allowAll)
+	withMemberMapper(t, memberMapper())
+	deployment := unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "shop-web"})
+	member := newFakeDynamic(deployment)
+	withMemberReads(t, member)
+	router := newManualRouter()
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+
+	declared := perform(router, http.MethodPost,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/members", testUser,
+		[]byte(`{"apiVersion":"apps/v1","kind":"Deployment","name":"web"}`))
+	if declared.Code != http.StatusOK {
+		t.Fatalf("POST ordinary member = %d, want 200: %s", declared.Code, declared.Body.String())
+	}
+	stored := member.object(gvr, testNamespace, "web")
+	if stored == nil || stored.GetLabels()[resourcegroup.Label] != testGroupUID {
+		t.Fatalf("the ordinary member was not labelled: %v", stored.GetLabels())
+	}
+
+	released := perform(router, http.MethodDelete,
+		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/members/Deployment/web?apiVersion=apps/v1", testUser, nil)
+	if released.Code != http.StatusOK {
+		t.Fatalf("DELETE ordinary member = %d, want 200: %s", released.Code, released.Body.String())
+	}
+	stored = member.object(gvr, testNamespace, "web")
+	if stored == nil {
+		t.Fatal("releasing the ordinary member deleted the object")
+	}
+	if _, present := stored.GetLabels()[resourcegroup.Label]; present {
+		t.Errorf("releasing the ordinary member left the group label: %v", stored.GetLabels())
 	}
 }
 

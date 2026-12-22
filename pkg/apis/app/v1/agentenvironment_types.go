@@ -34,9 +34,10 @@ import (
 )
 
 // AgentEnvironmentSpec is the identity an environment anchor carries. The
-// anchor is the one namespaced object a person declares into a resource group;
-// the runtime, services, secrets, network policy and dedicated middleware of
-// the environment are reached through its ownerReference instead.
+// anchor is one namespaced object a person declares into a resource group,
+// alongside ordinary Kubernetes and custom resources; the runtime, services,
+// secrets, network policy and dedicated middleware of the environment are
+// reached through its ownerReference instead.
 type AgentEnvironmentSpec struct {
 	// EnvironmentID is the id of the agentenv record this anchor represents.
 	EnvironmentID string `json:"environmentId"`

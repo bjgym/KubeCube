@@ -324,7 +324,7 @@ func setReadyCondition(group *appv1.ResourceGroup, status *appv1.ResourceGroupSt
 		message = "the inventory is not trustworthy: a member lost its label or another group's member stopped the walk; see the membership-stripped and inventory-conflict conditions"
 	case declared == 0:
 		reason = "NoMembers"
-		message = "no environment anchor is bound to this group yet, so its members reach nothing: bind an environment anchor (a label on its AgentEnvironment) and the group becomes ready"
+		message = "no member is declared into this group yet, so its members reach nothing: declare a member (label an existing namespaced Kubernetes or custom resource, or bind an environment anchor) and the group becomes ready"
 	default:
 		reason = "MembersDeclared"
 		message = fmt.Sprintf("%d declared member(s) and their owner chains are the group's reach", declared)

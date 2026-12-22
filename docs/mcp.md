@@ -11,8 +11,8 @@ Nine custom resources in the `app.kubecube.io/v1` group:
 
 | Resource | What it is |
 |---|---|
-| `ResourceGroup` | A named set of one environment's resources in one member namespace, plus the scope and template policy that bounds them. It is the unit a person manages. |
-| `AgentEnvironment` | The environment's structural anchor, one per environment, carrying its template names. It is the only object a person declares into a group; runtime resources join through its ownerReferences. |
+| `ResourceGroup` | A named set of existing resources in one member namespace (environment anchors, Kubernetes resources and custom resources), plus the scope and template policy that bounds them. It is the unit a person manages. |
+| `AgentEnvironment` | The environment's structural anchor, one per environment, carrying its template names. It is one object a person can declare into a group alongside ordinary Kubernetes and custom resources; environment runtime resources join through its ownerReferences. |
 | `AgentSession` | One AI session: an owner, a group, a mode, the tools it may use, an optional embedded modification-approval policy (`spec.modificationApproval`), and (for a sandbox session) the namespace it writes in. |
 | `AgentPermission` | An authorization: namespaces, kinds, labels, annotations, objects and tools, with an effect and an optional TTL. |
 | `PermissionRequest` | A session asking for scope it does not hold. Approval produces an `AgentPermission`. |
@@ -25,11 +25,11 @@ A group's usability is stated as a `Ready` condition, not as its phase word.
 A `Pending` phase does not move on its own: a group holds whatever people
 declare into it, so the ready condition is what a caller reads —
 
-- `Ready=True` (`MembersDeclared`): the declared environment anchors and their
-  owner-reference closures are the group's reach.
-- `Ready=False, NoMembers`: no environment anchor is labelled with the group's
-  UID yet. Reads reach nothing; the fix is a person binding an anchor, not
-  waiting.
+- `Ready=True` (`MembersDeclared`): the declared members (environment anchors
+  or ordinary Kubernetes/custom resources) and their owner-reference closures
+  are the group's reach.
+- `Ready=False, NoMembers`: no object is labelled with the group's UID yet.
+  Reads reach nothing; the fix is a person declaring a member, not waiting.
 - `Ready=False, InventoryDegraded`: the inventory is untrustworthy — a member
   lost its label or another group's member stopped the walk; the
   `MembershipStripped` and `InventoryConflicted` conditions carry the detail.
@@ -169,9 +169,9 @@ request executes. The platform then checks the requesting session's embedded
 `spec.modificationApproval.defaultApprovedMembers`. That policy is this session's
 own field, its grant must name this tool and target identity, and the target's
 UID must equal the stored UID. The target must still be a member of the
-session's group — the group-bound environment anchor itself or an object its
-ownerReferences reach — and the owner must still hold live member RBAC for the
-exact operation. When these hold and no guardrail rejects the request or disallows the
+session's group — a declared member (an environment anchor or an ordinary
+Kubernetes/custom resource) or an object its ownerReferences reach — and the
+owner must still hold live member RBAC for the exact operation. When these hold and no guardrail rejects the request or disallows the
 tool, the request starts `Executing` with its single execution claim and owner
 executor; the submission performs the write once and records `Applied`, `Failed`
 or `Unknown`. A stale UID, lost group membership or lost owner RBAC for a
@@ -203,8 +203,9 @@ granted `request_scale_workload`; a member's tools must be within the policy's
 `allowedTools` when that list is set; entries cannot repeat; and a session
 policy with `defaultAction: Reject` cannot list default-approved members. The
 backend resolves a missing member UID from the live target, checks that it is a
-group member (the environment anchor bound to the group, or an object owned by
-that anchor) and checks the owner's live member RBAC for every granted tool. The embedded policy is part of the session: create may configure it, the
+group member (a declared environment anchor or ordinary Kubernetes/custom
+resource, or an object its ownerReferences reach) and checks the owner's live
+member RBAC for every granted tool. The embedded policy is part of the session: create may configure it, the
 session policy endpoint replaces or clears it, clone copies it, a terminal
 same-name rebuild inherits it by default unless explicitly changed or cleared,
 revoke leaves it inert on the retained record, and deleting the session object
@@ -524,9 +525,10 @@ serves the console at another public origin.
 An environment is bound to a group through one namespaced `AgentEnvironment`
 anchor owned beside its resources; the runtime, services, Secrets, network
 policies, dedicated middleware and exposed endpoints join the group through the
-anchor's ownerReferences rather than a label of their own. Only the anchor can be
-bound or released, and binding changes only that anchor's
-`kubecube.io/resource-group` label. The environment's own composite record and
+anchor's ownerReferences rather than a label of their own. Binding or releasing
+an environment changes only that anchor's `kubecube.io/resource-group` label.
+Groups also declare ordinary namespaced Kubernetes and custom resources directly,
+and their owner chains join the same way. The environment's own composite record and
 its MCP endpoint are not members: the endpoint's tools run only inside the
 isolated runtime, not against production. The environment MCP endpoint
 (`kubecube-agentenv`'s `/mcp/group`) maps the session's group UID to the group's

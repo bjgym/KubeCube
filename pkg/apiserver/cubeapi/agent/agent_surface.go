@@ -166,9 +166,10 @@ func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, boo
 // listGroupResources answers the objects this session's group holds.
 //
 // The list is the group's membership as the platform computes it: the declared
-// environment anchor a person labelled, and the objects reached through its
-// owner chain. It is not an authorization: what the session may read is decided
-// per object, and this answer only says what exists.
+// members a person labelled (environment anchors or ordinary Kubernetes/custom
+// resources), and the objects reached through their owner chains. It is not an
+// authorization: what the session may read is decided per object, and this
+// answer only says what exists.
 func listGroupResources(c *gin.Context) {
 	session, ok := requireAgentSession(c)
 	if !ok {
@@ -207,7 +208,7 @@ func listGroupResources(c *gin.Context) {
 
 // filterRefsByKind enforces the group's kind policy on the agent's list answer,
 // the same policy the per-object decision enforces. The environment anchor is
-// the group's structural node and is not filtered, matching the decision path.
+// structural and is not filtered, matching the decision path.
 func filterRefsByKind(refs []resourcegroup.Ref, policy permission.KindPolicy) []resourcegroup.Ref {
 	out := make([]resourcegroup.Ref, 0, len(refs))
 	for _, ref := range refs {

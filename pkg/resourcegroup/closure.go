@@ -95,9 +95,10 @@ func NewOwnerGraph(objs []*unstructured.Unstructured) *OwnerGraph {
 		if uid := string(obj.GetUID()); uid != "" {
 			g.uids[child] = uid
 		}
-		// Only environment anchors declare a group. A label on a derived
-		// resource is not a declaration and cannot claim or conflict with one.
-		if uid, ok := GroupOf(obj); ok && IsAnchor(obj.GroupVersionKind().GroupKind()) {
+		// Every label is recorded for conflict detection. A label on an object
+		// owned by an environment anchor is inert for its own group (the anchor
+		// is the declaration) but another group's claim still conflicts.
+		if uid, ok := GroupOf(obj); ok {
 			g.declared[child] = uid
 		}
 

@@ -31,7 +31,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -43,7 +42,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -66,11 +64,10 @@ type memberCandidateView struct {
 	TemplateName    string `json:"templateName,omitempty"`
 }
 
-// candidateDeniedKinds are namespaced kinds the permission-option picker
-// never offers because they are platform records or namespace plumbing rather
-// than objects an environment or an authorization is formed around. Member
-// candidates now read only AgentEnvironment anchors, so this list serves the
-// permission editor.
+// candidateDeniedKinds are namespaced kinds neither the member picker nor the
+// permission-option picker offers because they are platform records or
+// namespace plumbing rather than objects a group or an authorization is formed
+// around.
 var candidateDeniedKinds = map[schema.GroupKind]bool{
 	{Group: "app.kubecube.io", Kind: "ResourceGroup"}:         true,
 	{Group: "app.kubecube.io", Kind: "AgentSession"}:          true,
@@ -128,10 +125,12 @@ var fixedCandidateResources = []candidateResource{
 // could declare next.
 //
 // The member list answers a stored fact; this answers the question that comes
-// just before a declaration. It reads the group's AgentEnvironment anchors and
-// applies the same declaration rules, so the picker cannot offer an anchor the
-// declaration path would refuse. Manual entry remains the fallback when a
-// caller may not list anchors.
+// just before a declaration. It reads the namespaced objects in the group's
+// namespace and applies the same declaration rules, so the picker cannot offer
+// an object the declaration path would refuse. Environment anchors and ordinary
+// Kubernetes or custom resources are all candidates; a child reached through an
+// ownerReference is not, because it joins through its owner. Manual entry
+// remains the fallback when a caller may not list a kind.
 //
 // The gate is the declaration verb rather than the group's read verb: a caller
 // who may read a group sees its members, while a caller who may declare into it
@@ -150,10 +149,6 @@ func (h *Handler) listMemberCandidates(c *gin.Context) {
 		return
 	}
 	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "resourcegroups", "members") {
-		return
-	}
-	if agentgrain.IsGrainGroup(group) {
-		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot host an environment anchor; environments and their agent environments are available only on cluster-grain members")
 		return
 	}
 
@@ -178,43 +173,14 @@ func (h *Handler) listMemberCandidates(c *gin.Context) {
 // It is a variable so a test can supply the namespace walk without a cluster.
 var candidateObjectsFor = readCandidateObjects
 
-// readCandidateObjects reads the environment anchors in the group's namespace.
-//
-// Only an anchor is a candidate for declaration: every other environment
-// resource joins through the anchor's ownerReference and cannot be brought into
-// a group on its own. Reading one kind is also fast regardless of how many
-// other resources the cluster serves.
+// readCandidateObjects reads the namespaced objects in the group's namespace
+// that the picker can consider. It uses the same discovery walk as the member
+// list: a custom resource kind is a candidate exactly when the cluster serves
+// it and the caller may list it, and no kind list has to be maintained beside
+// the cluster. Objects owned by another object are returned here and dropped by
+// memberCandidates, because they join through their owner instead.
 func readCandidateObjects(ctx context.Context, group *appv1.ResourceGroup, user string) ([]*unstructured.Unstructured, error) {
-	if group.Spec.Cluster == "" {
-		return nil, fmt.Errorf("the group names no cluster, so there is nothing to read")
-	}
-	namespace, err := agentgrain.TargetNamespaceOfGroup(group)
-	if err != nil {
-		return nil, err
-	}
-	access, err := memberAccessForRead(group.Spec.Cluster, user, "")
-	if err != nil {
-		return nil, err
-	}
-	gvr := schema.GroupVersionResource{
-		Group:    appv1.GroupVersion.Group,
-		Version:  appv1.GroupVersion.Version,
-		Resource: "agentenvironments",
-	}
-	list, err := access.dynamic.Resource(gvr).Namespace(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("listing environment anchors: %w", err)
-	}
-	objects := make([]*unstructured.Unstructured, 0, len(list.Items))
-	for i := range list.Items {
-		item := &list.Items[i]
-		item.SetGroupVersionKind(appv1.GroupVersion.WithKind(resourcegroup.AnchorKind))
-		objects = append(objects, item)
-		if len(objects) >= maxGroupObjects {
-			break
-		}
-	}
-	return objects, nil
+	return readMemberObjects(ctx, group, user)
 }
 
 // defaultCandidateResources is fixedCandidateResources minus the kinds this
@@ -332,12 +298,12 @@ func candidateResourcesFor(resourceLists []*metav1.APIResourceList, group *appv1
 // memberCandidates filters one namespace walk down to the objects a person can
 // declare into one group.
 //
-// Only an environment anchor can be declared: the read already selected
-// AgentEnvironment objects and this applies the declaration rules (cluster
-// scope, already in the group, another group's member, template policy). The
-// object-kind filters remain for the permission-option picker. The result is
-// sorted by kind and name so the API answer is stable and a picker can group it
-// without depending on discovery order.
+// It applies the same declaration rules as the declare path (namespaced, in the
+// group's namespace, not materialized, not already in this or another group,
+// platform denylist; template policy for an environment anchor), and omits
+// Secrets, Events, platform records and objects owned by another object. The
+// result is sorted by kind and name so the API answer is stable and a picker
+// can group it without depending on discovery order.
 func memberCandidates(objects []*unstructured.Unstructured, group *appv1.ResourceGroup, namespace string) []memberCandidateView {
 	inventory := resourcegroup.TakeInventory(objects, string(group.UID))
 	members := make(map[resourcegroup.Ref]bool, len(inventory.Members()))
@@ -373,15 +339,24 @@ func memberCandidates(objects []*unstructured.Unstructured, group *appv1.Resourc
 		if declaration.Check() != "" {
 			continue
 		}
+		// A child joins through its owner and is not offered on its own; the
+		// owner is the candidate a person declares. An object already carrying a
+		// label is excluded by the membership/conflict checks above, and manual
+		// entry remains the route for a kind or child the caller cannot list.
+		if len(object.GetOwnerReferences()) > 0 {
+			continue
+		}
 		view := memberCandidateView{
 			APIVersion: ref.APIVersion,
 			Kind:       ref.Kind,
 			Namespace:  ref.Namespace,
 			Name:       ref.Name,
 		}
-		if spec, _, _ := unstructured.NestedMap(object.Object, "spec"); spec != nil {
-			view.EnvironmentName, _ = spec["environmentName"].(string)
-			view.TemplateName, _ = spec["templateName"].(string)
+		if resourcegroup.IsAnchor(object.GroupVersionKind().GroupKind()) {
+			if spec, _, _ := unstructured.NestedMap(object.Object, "spec"); spec != nil {
+				view.EnvironmentName, _ = spec["environmentName"].(string)
+				view.TemplateName, _ = spec["templateName"].(string)
+			}
 		}
 		out = append(out, view)
 	}
