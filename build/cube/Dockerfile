@@ -25,8 +25,11 @@
 #OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #SOFTWARE.
 
+ARG GO_IMAGE=golang:1.20.7-alpine3.18
+ARG RUNTIME_IMAGE=alpine:3.18
+
 # Build the manager binary
-FROM golang:1.20.7-alpine3.18 as builder
+FROM ${GO_IMAGE} as builder
 
 WORKDIR /workspace
 
@@ -48,7 +51,7 @@ RUN	CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH GO111MODULE=on go build -mod=ven
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
-FROM alpine:3.18
+FROM ${RUNTIME_IMAGE}
 WORKDIR /
 COPY --from=builder /workspace/cube .
 

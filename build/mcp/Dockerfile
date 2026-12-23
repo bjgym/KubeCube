@@ -29,7 +29,10 @@
 # client and the platform's own API to cube. It is a separate binary on purpose,
 # so the surface a client reaches is not the console's process.
 
-FROM golang:1.20.7-alpine3.18 as builder
+ARG GO_IMAGE=golang:1.20.7-alpine3.18
+ARG RUNTIME_IMAGE=alpine:3.18
+
+FROM ${GO_IMAGE} as builder
 
 WORKDIR /workspace
 
@@ -49,9 +52,13 @@ RUN	CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH GO111MODULE=on go build -mod=ven
 # A CA bundle is required at runtime: the process refuses to start without a way
 # to verify the platform's certificate, so the image ships ca-certificates and
 # the chart mounts cube-tls-secret's ca.crt over it.
-RUN apk add --no-cache ca-certificates
+ARG ALPINE_MIRROR=""
+RUN if [ -n "${ALPINE_MIRROR}" ]; then \
+      sed -i "s|https\?://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR}|g" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache ca-certificates
 
-FROM alpine:3.18
+FROM ${RUNTIME_IMAGE}
 WORKDIR /
 COPY --from=builder /workspace/kubecube-mcp .
 ENTRYPOINT ["/kubecube-mcp"]
