@@ -56,6 +56,20 @@ const (
 	// lands it through the channel that already owns those resources.
 	TierSandboxWrite Tier = "sandbox-write"
 
+	// TierEnvironmentWrite runs a side effect inside a selected agent
+	// environment: a file write, a shell command, a process, a browser action,
+	// a middleware change or an environment lifecycle change.
+	//
+	// It is deliberately not TierRead. The environment family is one catalogue
+	// served by one runtime, so a write tool filed under read would be callable
+	// by a session that can only read, which is exactly the overreach the tier
+	// vocabulary exists to prevent. It is not TierSandboxWrite either: a sandbox
+	// is where a session drafts its own changes, while an environment is a
+	// selected group resource that a sandbox-less session may hold, so the gate
+	// is the session's environment capability and the group's environment
+	// policy rather than a sandbox identity.
+	TierEnvironmentWrite Tier = "environment-write"
+
 	// TierSubmit hands a validated change to a human.
 	TierSubmit Tier = "submit"
 
@@ -117,7 +131,7 @@ type Tool struct {
 // additionalProperties: false, because an argument the server silently ignores
 // is an argument the caller believed had an effect.
 func Catalogue() []Tool {
-	return []Tool{
+	tools := []Tool{
 		{
 			Name:        "list_group_resources",
 			Class:       ClassSession,
@@ -350,13 +364,24 @@ func Catalogue() []Tool {
 			Name:        "propose_change",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Hand a validated change to a human. The platform never lands it itself.",
+			Description: "Hand a validated change to a human. The platform never lands it itself. A sandbox proposal names its change set; a Helm, Session or Manual proposal carries its source, complete target set and validation evidence.",
 			InputSchema: schema(map[string]interface{}{
 				"summary":   stringProp("What the change does, for the person reviewing it."),
-				"changeSet": stringProp("The change set the evidence was gathered for, as returned by sandbox_apply."),
+				"changeSet": stringProp("The sandbox change set the evidence was gathered for, as returned by sandbox_apply. Sandbox proposals need it; non-sandbox proposals use targets and evidence instead."),
 				"idempotencyKey": stringProp(
 					"The caller's key for this submission, so a retry is answered with the same request."),
-			}, []string{"summary", "changeSet", "idempotencyKey"}),
+				"source": map[string]interface{}{
+					"type":        "string",
+					"description": "Where the change comes from: Sandbox, Helm, Session or Manual. An omitted source is inferred by the platform from changeSet and evidence.",
+					"enum":        []string{"Sandbox", "Helm", "Session", "Manual"},
+				},
+				"targets": map[string]interface{}{
+					"type":        "array",
+					"description": "The complete object set a non-sandbox change touches.",
+					"items":       changeTargetSchema(),
+				},
+				"evidence": evidenceSchema(),
+			}, []string{"summary", "idempotencyKey"}),
 		},
 		{
 			Name:        "request_scale_workload",
@@ -399,6 +424,9 @@ func Catalogue() []Tool {
 			InputSchema: schema(nil, nil),
 		},
 	}
+	tools = append(tools, HelmTools()...)
+	tools = append(tools, EnvironmentTools()...)
+	return tools
 }
 
 // Lookup finds a tool by name.
@@ -475,6 +503,132 @@ func targetProp(description string) map[string]interface{} {
 			},
 		},
 		"additionalProperties": false,
+	}
+}
+
+func changeTargetSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "object",
+		"description": "One object a change creates, updates or deletes.",
+		"properties": map[string]interface{}{
+			"cluster":    stringProp("Cluster the object lives in."),
+			"apiVersion": stringProp("API version of the object."),
+			"kind":       stringProp("Kind of the object."),
+			"namespace":  stringProp("Namespace of the object. Cluster-scoped targets are not supported by a session change."),
+			"name":       stringProp("Name of the object."),
+			"uid":        stringProp("Current object UID for an update or delete; empty for a create."),
+			"operation": map[string]interface{}{
+				"type": "string",
+				"enum": []string{"create", "update", "delete"},
+			},
+		},
+		"required":             []string{"cluster", "apiVersion", "kind", "namespace", "name"},
+		"additionalProperties": false,
+	}
+}
+
+func evidenceSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "object",
+		"description": "Validation evidence bound to the change, its source and its target set.",
+		"properties": map[string]interface{}{
+			"source": map[string]interface{}{
+				"type": "string",
+				"enum": []string{"Sandbox", "Helm", "Session", "Manual"},
+			},
+			"digest":     stringProp("Digest of the validated content."),
+			"sandboxUID": stringProp("Sandbox namespace UID the evidence was gathered in."),
+			"changeRef": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"namespace": stringProp("Namespace of the object."),
+					"name":      stringProp("Name of the object."),
+					"uid":       stringProp("UID of the object."),
+				},
+				"required":             []string{"namespace", "name", "uid"},
+				"additionalProperties": false,
+			},
+			"dryRun": map[string]interface{}{
+				"type": "string",
+				"enum": []string{"passed", "failed", "not-run"},
+			},
+			"policy": map[string]interface{}{
+				"type": "string",
+				"enum": []string{"passed", "failed", "not-run"},
+			},
+			"smokeTest": map[string]interface{}{
+				"type": "string",
+				"enum": []string{"passed", "failed", "not-run"},
+			},
+			"quota": map[string]interface{}{
+				"type":        "object",
+				"description": "Estimated quota delta and remaining capacity.",
+				"properties": map[string]interface{}{
+					"delta":     map[string]interface{}{"type": "object", "additionalProperties": true},
+					"remaining": map[string]interface{}{"type": "object", "additionalProperties": true},
+				},
+				"additionalProperties": false,
+			},
+			"checks": map[string]interface{}{
+				"type": "array",
+				"items": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"name":    stringProp("Name of the check."),
+						"result":  map[string]interface{}{"type": "string", "enum": []string{"passed", "failed", "not-run"}},
+						"source":  stringProp("Where the check ran."),
+						"digest":  stringProp("Digest of the checked content."),
+						"message": stringProp("Short human-readable result."),
+					},
+					"required":             []string{"name", "result"},
+					"additionalProperties": false,
+				},
+			},
+			"helm": helmEvidenceSchema(),
+		},
+		"additionalProperties": false,
+	}
+}
+
+func helmEvidenceSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "object",
+		"description": "Evidence for a Helm proposal: the bound release, its current and desired objects, and any hooks.",
+		"properties": map[string]interface{}{
+			"release": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"cluster":      stringProp("Cluster the release lives in."),
+					"namespace":    stringProp("Namespace the release lives in."),
+					"name":         stringProp("Release name."),
+					"uid":          stringProp("Release instance UID."),
+					"chartVersion": stringProp("Chart version currently installed."),
+					"revision":     integerProp("Release revision the binding was confirmed against."),
+					"resources": map[string]interface{}{
+						"type":  "array",
+						"items": targetObjectSchema(),
+					},
+				},
+				"required":             []string{"cluster", "namespace", "name"},
+				"additionalProperties": false,
+			},
+			"current":  changeTargetsProp("Objects the release currently owns."),
+			"desired":  changeTargetsProp("Objects the next revision would own."),
+			"added":    changeTargetsProp("Objects the next revision creates."),
+			"modified": changeTargetsProp("Objects the next revision changes."),
+			"removed":  changeTargetsProp("Objects the next revision deletes."),
+			"hooks":    changeTargetsProp("Objects Helm hooks would create or change outside the release."),
+			"digest":   stringProp("Digest of the rendered revision the evidence describes."),
+		},
+		"additionalProperties": false,
+	}
+}
+
+func changeTargetsProp(description string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":        "array",
+		"description": description,
+		"items":       changeTargetSchema(),
 	}
 }
 

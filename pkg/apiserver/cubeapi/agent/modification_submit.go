@@ -68,6 +68,7 @@ const (
 )
 
 type modificationSubmission struct {
+	Cluster          string           `json:"cluster,omitempty"`
 	Namespace        string           `json:"namespace"`
 	APIVersion       string           `json:"apiVersion"`
 	Kind             string           `json:"kind"`
@@ -82,6 +83,7 @@ type modificationSubmission struct {
 
 type modificationSubmissionDigest struct {
 	Tool             appv1.ToolName   `json:"tool"`
+	Cluster          string           `json:"cluster,omitempty"`
 	Namespace        string           `json:"namespace"`
 	APIVersion       string           `json:"apiVersion"`
 	Kind             string           `json:"kind"`
@@ -135,22 +137,13 @@ func decodeModificationSubmission(c *gin.Context, into *modificationSubmission) 
 	return nil
 }
 
-// groupKindRefusal answers whether the session group's kind policy excludes the
-// target type. A modification is a write, so the group's allow and deny lists
-// bound it like a resource decision; the environment anchor is structural and
-// exempt, matching the decision path.
-func groupKindRefusal(ctx context.Context, session *appv1.AgentSession, apiVersion, kind string) (bool, string, error) {
-	group, err := GroupOfSession(ctx, session)
-	if err != nil {
-		return false, "", err
-	}
-	return scopeKindRefusal(group, apiVersion, kind)
-}
-
 // requestGroupKindRefusal applies the same rule at execution, where only the
 // request's group reference is at hand: an approval that was given while a kind
 // was allowed must not execute after the group's policy took it away.
 func requestGroupKindRefusal(ctx context.Context, ref appv1.GroupRef, apiVersion, kind string) (bool, string, error) {
+	if ref.Name == "" {
+		return false, "", nil
+	}
 	group, err := resourceGroupOf(ctx, ref.Namespace, ref.Name)
 	if err != nil {
 		return false, "", err
@@ -233,10 +226,47 @@ func validateModificationSubmission(tool appv1.ToolName, sub *modificationSubmis
 
 func modificationArgsDigest(tool appv1.ToolName, sub *modificationSubmission) (string, error) {
 	return agentapi.ArgsDigest(modificationSubmissionDigest{
-		Tool: tool, Namespace: sub.Namespace, APIVersion: sub.APIVersion, Kind: sub.Kind, Name: sub.Name,
+		Tool: tool, Cluster: sub.Cluster, Namespace: sub.Namespace, APIVersion: sub.APIVersion, Kind: sub.Kind, Name: sub.Name,
 		Replicas: sub.Replicas, Container: sub.Container, Image: sub.Image, Reason: sub.Reason,
 		RequestedTimeout: sub.RequestedTimeout, IdempotencyKey: sub.IdempotencyKey,
 	})
+}
+
+// modificationPreDecisionRefusal reports whether a refusal source is a guard the
+// submission is checked against before the approval layer resolves any rule: the
+// target shape, the session's scope, its selection and the group's own policy.
+// Such a guard creates no modification request, so the tool-call chain keeps the
+// session identity, the pinned target and the digests it has already accumulated
+// and attaches no request record; the tool-call event's deny decision and its
+// refusal message are the audit record of that attempt.
+func modificationPreDecisionRefusal(source string) bool {
+	switch source {
+	case "input", "target", "scope", "selection", "group":
+		return true
+	default:
+		return false
+	}
+}
+
+// modificationRefusalDetails is the structured refusal record of an approval
+// rule that actually resolved against the submission (an embedded session rule,
+// a group operation ceiling, a forced level or the session's standing default
+// approval). It names the actor, the owner, the tool and the rule family that
+// refused; it carries no raw arguments and no object content.
+func modificationRefusalDetails(c *gin.Context, session *appv1.AgentSession, owner string, tool appv1.ToolName, stage, reason string) map[string]interface{} {
+	details := map[string]interface{}{
+		"event":   "deny",
+		"stage":   stage,
+		"outcome": "refused",
+		"actor":   "agent:" + session.Name,
+		"owner":   owner,
+		"tool":    string(tool),
+		"reason":  reason,
+	}
+	if chain := audit.ChainFrom(c); chain.Target != nil {
+		details["target"] = chain.Target
+	}
+	return details
 }
 
 // submitModificationRequest is the agent-facing path. It records one typed
@@ -265,7 +295,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the session is %s, and a modification is proposed from a %s session", session.Status.Phase, appv1.SessionPhaseReady)
 		return
 	}
-	if session.Spec.Mode != appv1.SessionModeSandbox {
+	if !session.WantsSandbox() {
 		fail(c, http.StatusForbidden, "modification requests require a sandbox session; a readonly session cannot submit them")
 		return
 	}
@@ -324,8 +354,16 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 
+	cluster := sub.Cluster
+	if cluster == "" {
+		cluster = session.Spec.GroupRef.Cluster
+	}
+	if cluster == "" {
+		fail(c, http.StatusBadRequest, "the submission must name the target cluster for a session outside a resource group")
+		return
+	}
 	target := appv1.ModificationTarget{
-		Cluster:    session.Spec.GroupRef.Cluster,
+		Cluster:    cluster,
 		APIVersion: sub.APIVersion,
 		Kind:       sub.Kind,
 		Namespace:  sub.Namespace,
@@ -350,21 +388,6 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
 	}
-	groupNS, err := readMemberNamespace(ctx, target.Cluster, session.Spec.GroupRef.Namespace)
-	if err != nil {
-		failTargetRead(c, err)
-		return
-	}
-	groupScope, err := scopeOfMemberNamespace(groupNS)
-	if err != nil {
-		fail(c, http.StatusForbidden, "%s", err.Error())
-		return
-	}
-	if err := sameModificationBoundary(groupScope, targetScope); err != nil {
-		fail(c, http.StatusForbidden, "%s", err.Error())
-		return
-	}
-
 	policies, err := loadModificationPolicies(ctx)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
@@ -413,31 +436,66 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
 		return
 	}
-	if refused, kind, err := groupKindRefusal(ctx, &session, target.APIVersion, target.Kind); err != nil {
-		fail(c, http.StatusInternalServerError, "reading the session group's kind policy: %s", err.Error())
-		return
-	} else if refused {
-		fail(c, http.StatusForbidden, "the group's kind policy does not allow %s", kind)
-		return
-	}
-	autoMatch, err := resolveDefaultApproval(ctx, &session, tool, &target, object, resolution)
+	approvalDecision, err := DecideSessionModification(ctx, &session, ModificationImpact{
+		Operation:  appv1.ApprovalOperation(modification.NormalizeOperation(string(tool))),
+		Tool:       tool,
+		Cluster:    target.Cluster,
+		APIVersion: target.APIVersion,
+		Kind:       target.Kind,
+		Namespace:  target.Namespace,
+		Name:       target.Name,
+		UID:        target.UID,
+		Exists:     true,
+		Object:     object,
+	})
 	if err != nil {
-		chain := audit.ChainFrom(c)
-		details := map[string]interface{}{
-			"event":   "deny",
-			"stage":   "default-approval",
-			"outcome": "refused",
-			"actor":   "agent:" + session.Name,
-			"owner":   owner,
-			"tool":    string(tool),
-			"reason":  modificationFailureReason(err),
-		}
-		if chain.Target != nil {
-			details["target"] = chain.Target
-		}
-		c = audit.SetChain(c, audit.Chain{Details: details})
+		// The decision itself could not be reached (a scope, RBAC or policy read
+		// failed). No rule refused the submission and no request exists, so the
+		// chain keeps the identity, target and digests it already has; the HTTP
+		// refusal and the tool-call event carry the failure.
 		failModificationSubmit(c, err)
 		return
+	}
+	var autoMatch *defaultApprovalMatch
+	switch approvalDecision.Action {
+	case appv1.ApprovalActionDeny:
+		if !resolution.Reject {
+			stage := "session-approval"
+			if approvalDecision.Source == "default-approval" {
+				stage = "default-approval"
+			}
+			// A scope, selection or group guard short-circuits before any rule
+			// resolves: it created no request and has no creation record, so the
+			// chain must not claim one. Only a rule or standing grant that
+			// actually resolved against this submission attaches refusal details.
+			if !modificationPreDecisionRefusal(approvalDecision.Source) {
+				c = audit.SetChain(c, audit.Chain{Details: modificationRefusalDetails(c, &session, owner, tool, stage, approvalDecision.Reason)})
+			}
+			status := approvalDecision.Status
+			if status == 0 {
+				status = http.StatusForbidden
+			}
+			fail(c, status, "%s", approvalDecision.Reason)
+			return
+		}
+	case appv1.ApprovalActionChangeRequest:
+		fail(c, http.StatusConflict, "%s; submit a change request instead", approvalDecision.Reason)
+		return
+	case appv1.ApprovalActionAuto:
+		autoMatch = approvalDecision.DefaultApproval
+		if autoMatch == nil {
+			autoMatch = &defaultApprovalMatch{
+				Policy: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+				Member: appv1.ModificationDefaultApproval{
+					Cluster:   target.Cluster,
+					Namespace: target.Namespace,
+					Kind:      target.Kind,
+					Name:      target.Name,
+					UID:       target.UID,
+					Tools:     []appv1.ToolName{tool},
+				},
+			}
+		}
 	}
 	preview, err := modification.BuildPreview(tool, operation, target, object, name)
 	if err != nil {
@@ -450,7 +508,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
-	status := initialModificationStatus(time.Now(), owner, environment, resolution, sub.RequestedTimeout)
+	status := initialModificationStatus(time.Now(), &session, owner, environment, resolution, sub.RequestedTimeout)
 
 	// The snapshot ConfigMap is created before the request because its UID is
 	// part of the immutable preview and therefore of the request digest. An
@@ -489,6 +547,9 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		cleanupModificationSnapshot(ctx, cli, snapshotRef, nil)
 		fail(c, http.StatusInternalServerError, "hashing the modification request: %s", err.Error())
 		return
+	}
+	if status.ApprovalSnapshot != nil {
+		status.ApprovalSnapshot.Digest = requestDigest
 	}
 	if autoMatch != nil {
 		applyDefaultApprovalStatus(&status, autoMatch, tool, owner, requestDigest, metav1.Now())
@@ -577,11 +638,8 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 // initialModificationStatus builds the one status the API writes immediately
 // after creating the record. The base time lets a retry that completes an
 // empty-status record keep a deadline derived from when the record was filed.
-func initialModificationStatus(base time.Time, owner string, environment appv1.Environment, resolution modification.PolicyResolution, requested *metav1.Duration) appv1.ModificationRequestStatus {
-	required := resourcegroup.ApprovalFor(environment).Approvers
-	if required < 1 {
-		required = 1
-	}
+func initialModificationStatus(base time.Time, session *appv1.AgentSession, owner string, environment appv1.Environment, resolution modification.PolicyResolution, requested *metav1.Duration) appv1.ModificationRequestStatus {
+	required := resourcegroup.ModificationApprovalFor(environment).Approvers
 	if base.IsZero() {
 		base = time.Now()
 	}
@@ -593,6 +651,7 @@ func initialModificationStatus(base time.Time, owner string, environment appv1.E
 		RequiredAuthorityApprovers: required,
 		DecisionDeadline:           &deadline,
 		Policies:                   resolution.Policies,
+		ApprovalSnapshot:           modificationApprovalSnapshot(session, environment, required, resolution, base),
 	}
 	if resolution.Reject && resolution.RejectedBy != nil {
 		status.Phase = appv1.ModificationRequestPhaseRejected
@@ -631,22 +690,6 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 	if err != nil {
 		return nil, modFail(http.StatusConflict, "the incomplete modification record's target scope cannot be read: %v", err)
 	}
-	groupNS, err := readMemberNamespace(ctx, target.Cluster, existing.Spec.GroupRef.Namespace)
-	if err != nil {
-		return nil, modFail(http.StatusConflict, "the incomplete modification record's group namespace cannot be read: %v", err)
-	}
-	groupScope, err := scopeOfMemberNamespace(groupNS)
-	if err != nil {
-		return nil, modFail(http.StatusConflict, "the incomplete modification record's group scope cannot be read: %v", err)
-	}
-	if err := sameModificationBoundary(groupScope, targetScope); err != nil {
-		return nil, modFail(http.StatusForbidden, "%s", err.Error())
-	}
-	if refused, kind, err := groupKindRefusal(ctx, session, target.APIVersion, target.Kind); err != nil {
-		return nil, modFail(http.StatusInternalServerError, "reading the session group's kind policy: %s", err.Error())
-	} else if refused {
-		return nil, modFail(http.StatusForbidden, "the group's kind policy does not allow %s", kind)
-	}
 	policies, err := loadModificationPolicies(ctx)
 	if err != nil {
 		return nil, &modificationFailure{code: http.StatusInternalServerError, message: err.Error()}
@@ -659,17 +702,54 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 		return nil, modFail(http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", typeName)
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
-	status := initialModificationStatus(existing.CreationTimestamp.Time, owner, environment, resolution, existing.Spec.RequestedTimeout)
-	if !resolution.Reject && len(resolution.DefaultApprovals) > 0 {
+	status := initialModificationStatus(existing.CreationTimestamp.Time, session, owner, environment, resolution, existing.Spec.RequestedTimeout)
+	if status.ApprovalSnapshot != nil {
+		status.ApprovalSnapshot.Digest = existing.Spec.RequestDigest
+	}
+	if !resolution.Reject {
 		targetObject, err := resolveModificationTarget(ctx, target.Cluster, &target)
 		if err != nil {
-			return nil, modFail(http.StatusConflict, "reading the default-approved target before initializing the request: %s", err.Error())
+			return nil, modFail(http.StatusConflict, "reading the target before initializing the request: %s", err.Error())
 		}
-		autoMatch, err := resolveDefaultApproval(ctx, session, typeName, &target, targetObject, resolution)
+		approvalDecision, err := DecideSessionModification(ctx, session, ModificationImpact{
+			Operation:  appv1.ApprovalOperation(modification.NormalizeOperation(string(typeName))),
+			Tool:       typeName,
+			Cluster:    target.Cluster,
+			APIVersion: target.APIVersion,
+			Kind:       target.Kind,
+			Namespace:  target.Namespace,
+			Name:       target.Name,
+			UID:        target.UID,
+			Exists:     true,
+			Object:     targetObject,
+		})
 		if err != nil {
 			return nil, err
 		}
-		if autoMatch != nil {
+		switch approvalDecision.Action {
+		case appv1.ApprovalActionDeny:
+			status := approvalDecision.Status
+			if status == 0 {
+				status = http.StatusForbidden
+			}
+			return nil, modFail(status, "%s", approvalDecision.Reason)
+		case appv1.ApprovalActionChangeRequest:
+			return nil, modFail(http.StatusConflict, "%s; submit a change request instead", approvalDecision.Reason)
+		case appv1.ApprovalActionAuto:
+			autoMatch := approvalDecision.DefaultApproval
+			if autoMatch == nil {
+				autoMatch = &defaultApprovalMatch{
+					Policy: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+					Member: appv1.ModificationDefaultApproval{
+						Cluster:   target.Cluster,
+						Namespace: target.Namespace,
+						Kind:      target.Kind,
+						Name:      target.Name,
+						UID:       target.UID,
+						Tools:     []appv1.ToolName{typeName},
+					},
+				}
+			}
 			applyDefaultApprovalStatus(&status, autoMatch, typeName, owner, existing.Spec.RequestDigest, metav1.NewTime(time.Now()))
 		}
 	}

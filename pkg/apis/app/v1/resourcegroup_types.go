@@ -66,6 +66,15 @@ type Scope struct {
 	// DeniedKinds is refused even when the allow list is empty.
 	// +optional
 	DeniedKinds []string `json:"deniedKinds,omitempty"`
+
+	// AllowedObjects, when set, is the only set of concrete objects an agent
+	// session may reach. Denial still wins.
+	// +optional
+	AllowedObjects []TargetObject `json:"allowedObjects,omitempty"`
+
+	// DeniedObjects is refused even when AllowedObjects is empty.
+	// +optional
+	DeniedObjects []TargetObject `json:"deniedObjects,omitempty"`
 }
 
 // TemplatePolicy narrows the environment and middleware templates a group may
@@ -179,6 +188,27 @@ type ResourceGroupSpec struct {
 
 	// +optional
 	TemplatePolicy TemplatePolicy `json:"templatePolicy,omitempty"`
+
+	// ReadPolicy is what sessions in this group may read by default. A session
+	// selection narrows it further; it can never widen it.
+	// +optional
+	ReadPolicy ReadPolicy `json:"readPolicy,omitempty"`
+
+	// OperationLimits are group-level ceilings on operations. A session may
+	// narrow one but cannot relax a Deny or a forced approval level.
+	// +optional
+	OperationLimits []OperationLimit `json:"operationLimits,omitempty"`
+
+	// EnvironmentPolicy limits what a session may do inside an agent
+	// environment. TemplatePolicy separately limits which templates exist.
+	// +optional
+	EnvironmentPolicy EnvironmentPolicy `json:"environmentPolicy,omitempty"`
+
+	// HelmBindings are the Helm releases explicitly associated with this
+	// group. Helm writes are checked against the resources a release owns and
+	// the resources its next revision would own.
+	// +optional
+	HelmBindings []HelmReleaseBinding `json:"helmBindings,omitempty"`
 
 	// +optional
 	Agent AgentPolicy `json:"agent,omitempty"`

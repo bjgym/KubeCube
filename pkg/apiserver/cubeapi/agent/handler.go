@@ -100,6 +100,13 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.POST("/resourcegroups/:namespace/:name/members", h.declareMember)
 	r.DELETE("/resourcegroups/:namespace/:name/members/:kind/:member", h.releaseMember)
 
+	// A Helm release is a release record over a set of objects, not a
+	// Kubernetes object, so it cannot be declared as a member. Association is
+	// its own preview-then-confirm call: the server reads the release itself,
+	// so a caller never supplies the identity it is being associated with and
+	// never sees the release's stored values.
+	r.POST("/resourcegroups/:namespace/:name/helm-bindings", h.bindHelmRelease)
+
 	// Sandbox network reach is a property of one group's sandboxes. The policy
 	// is stored as its own object because it is a CRD; this group-shaped API is
 	// how a person configures it without learning that CRD's address.
@@ -152,37 +159,21 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	permissions.POST("/agentpermissions/:namespace/:name/restore", h.restoreAgentPermission)
 	permissions.GET("/agentpermissions/:namespace/:name/resolved", h.resolveAgentPermission)
 
-	// Permission requests are what a session submits and a person decides. The
-	// decision is a ledger entry: the controller is what advances the phase, so
-	// the console cannot approve a request by accident of two writes racing.
-	requests := r.Group("", grainUnsupported("permission requests and approvals"))
-	requests.GET("/permissionrequests", h.listPermissionRequests)
-	requests.GET("/permissionrequests/:namespace/:name", h.getPermissionRequest)
-	requests.GET("/permissionrequests/:namespace/:name/resolved", h.resolvePermissionRequest)
-	requests.POST("/permissionrequests/:namespace/:name/approve", h.approvePermissionRequest)
-	requests.POST("/permissionrequests/:namespace/:name/reject", h.rejectPermissionRequest)
+	// Unified session management across the three scopes. The legacy
+	// /resourcegroups/:namespace/:name/sessions routes above stay as compatible
+	// entries into the same creation logic.
+	r.GET("/agentsessions", h.listAgentSessions)
+	r.POST("/agentsessions", h.createAgentSession)
+	r.POST("/agentsessions/preview", h.previewAgentSession)
+	r.PATCH("/agentsessions/:namespace/:name", h.patchAgentSession)
+	r.GET("/agentsessions/:namespace/:name/effective-permissions", h.effectiveSessionPermissions)
+	r.POST("/agentsessions/:namespace/:name/simulate", h.simulateSession)
 
-	// Modification requests: a separate ledger and execution path from the
-	// authorization pipeline. The final human approval performs the single
-	// member write as the executor; there is no execute/land endpoint.
-	modifications := r.Group("", grainUnsupported("modification requests and approvals"))
-	modifications.GET("/modificationrequests", h.listModificationRequests)
-	modifications.GET("/modificationrequests/:namespace/:name", h.getModificationRequest)
-	// Technical YAML/diff is read-only supporting evidence; the primary card
-	// remains the typed server-generated preview on the detail route.
-	modifications.GET("/modificationrequests/:namespace/:name/technical", h.getModificationRequestTechnical)
-	modifications.POST("/modificationrequests/:namespace/:name/consent", h.consentModificationRequest)
-	modifications.POST("/modificationrequests/:namespace/:name/approve", h.approveModificationRequest)
-	modifications.POST("/modificationrequests/:namespace/:name/reject", h.rejectModificationRequest)
-	modifications.POST("/modificationrequests/:namespace/:name/cancel", h.cancelModificationRequest)
-	modifications.GET("/modificationapprovalpolicies", h.listModificationPolicies)
-	modifications.POST("/modificationapprovalpolicies", h.createModificationPolicy)
-	modifications.PUT("/modificationapprovalpolicies/:name", h.updateModificationPolicy)
-	modifications.DELETE("/modificationapprovalpolicies/:name", h.deleteModificationPolicy)
-
-	// Change requests land through the channel that already owns those objects;
-	// that surface is served beside the sandbox writer.
-	AddChangeRequestHumanApisTo(r.Group("", grainUnsupported("change requests")), h)
+	// The authorization and approval family shares one route table. Permission
+	// requests, modification requests, change requests and their policies are
+	// registered by the approval files so an entry cannot be added on one
+	// surface and forgotten on another.
+	AddApprovalApisTo(r, h)
 }
 
 // checkAuthorize is the human API's authorization boundary.
@@ -238,7 +229,16 @@ func authorizeNow(c *gin.Context, cluster, user, verb, namespace, resource, subr
 		return requireGrainAdmin(c, cluster)
 	}
 
-	attrs := &authorizer.AttributesRecord{
+	if err := checkAuthorize(c.Request.Context(), cluster, user, sessionAuthorizerAttributes(user, verb, namespace, resource, subresource)); err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return false
+	}
+	return true
+}
+
+// sessionAuthorizerAttributes builds the RBAC question for one agent object.
+func sessionAuthorizerAttributes(user, verb, namespace, resource, subresource string) *authorizer.AttributesRecord {
+	return &authorizer.AttributesRecord{
 		User:            &userinfo.DefaultInfo{Name: user},
 		Verb:            verb,
 		Namespace:       namespace,
@@ -248,12 +248,18 @@ func authorizeNow(c *gin.Context, cluster, user, verb, namespace, resource, subr
 		Subresource:     subresource,
 		ResourceRequest: true,
 	}
+}
 
-	if err := checkAuthorize(c.Request.Context(), cluster, user, attrs); err != nil {
-		fail(c, http.StatusForbidden, "%s", err.Error())
-		return false
+// authorizeQuiet asks the same question without answering the request. It is
+// what a list uses to filter rows: one unreadable object must not turn the
+// whole page into a 403.
+func authorizeQuiet(c *gin.Context, cluster, user, verb, namespace, resource, subresource string) bool {
+	if _, isNamespaceGrain := multicluster.NamespaceGrainOf(cluster); isNamespaceGrain {
+		_, allowed := access.NamespaceGrainUserAllowed(cluster, user)
+		return allowed
 	}
-	return true
+	return checkAuthorize(c.Request.Context(), cluster, user,
+		sessionAuthorizerAttributes(user, verb, namespace, resource, subresource)) == nil
 }
 
 // getGroup reads one group and answers the request when it is not there.
@@ -308,6 +314,10 @@ func getSessionObject(ctx context.Context, c *gin.Context, cluster, namespace, n
 		return nil, agentgrain.Address{}, false
 	}
 	if addr.Grain {
+		if !sessionIsResourceGroupScoped(session) {
+			fail(c, http.StatusNotFound, "the agent session was not found in this workspace")
+			return nil, agentgrain.Address{}, false
+		}
 		target, err := agentgrain.TargetNamespaceOfSession(session)
 		if err != nil || session.Spec.GroupRef.Cluster != addr.Cluster || target != addr.MemberNamespace {
 			fail(c, http.StatusNotFound, "the agent session was not found in this workspace")
@@ -315,6 +325,16 @@ func getSessionObject(ctx context.Context, c *gin.Context, cluster, namespace, n
 		}
 	}
 	return session, addr, true
+}
+
+// sessionIsResourceGroupScoped reports whether a session's effective scope is
+// a resource group. A legacy session carries only GroupRef and reads as one.
+func sessionIsResourceGroupScoped(session *appv1.AgentSession) bool {
+	if session == nil {
+		return false
+	}
+	effective, _ := session.EffectiveScope()
+	return effective.Kind == appv1.SessionScopeKindResourceGroup
 }
 
 // GroupOfSession reads the ResourceGroup a session is scoped to. The session
@@ -352,14 +372,49 @@ func GroupOfSession(ctx context.Context, session *appv1.AgentSession) (*appv1.Re
 	return group, nil
 }
 
-// sessionCluster is the cluster a session's object names, which is the cluster
-// its RBAC lives in. An empty one is a refusal rather than a default: deciding
-// about the pivot instead would answer a question nobody asked.
+// sessionCluster is the cluster a session's RBAC lives in. A resource-group
+// session lives in its group's cluster; a tenant or project scope names a
+// control-plane object, whose authorizations live in the platform's own
+// cluster.
 func sessionCluster(session *appv1.AgentSession) (string, error) {
-	if session.Spec.GroupRef.Cluster == "" {
+	if session == nil {
+		return "", fmt.Errorf("no session was given, so its RBAC cannot be found")
+	}
+	effective, explicit := session.EffectiveScope()
+	if explicit && effective.Kind != appv1.SessionScopeKindResourceGroup {
+		return constants.LocalCluster, nil
+	}
+	cluster := effective.Ref.Cluster
+	if cluster == "" {
+		cluster = session.Spec.GroupRef.Cluster
+	}
+	if cluster == "" {
 		return "", fmt.Errorf("the session %s/%s names no cluster, so its RBAC cannot be found", session.Namespace, session.Name)
 	}
-	return session.Spec.GroupRef.Cluster, nil
+	return cluster, nil
+}
+
+// sessionAuthNamespace is the logical namespace a session's RBAC is checked
+// in. A resource-group session uses the group's namespace; a scoped control
+// plane session uses the namespace it is stored in.
+func sessionAuthNamespace(session *appv1.AgentSession) string {
+	if session == nil {
+		return ""
+	}
+	effective, explicit := session.EffectiveScope()
+	if explicit && effective.Kind != appv1.SessionScopeKindResourceGroup {
+		if session.Namespace != "" {
+			return session.Namespace
+		}
+		return effective.Ref.Namespace
+	}
+	if target, err := agentgrain.TargetNamespaceOfSession(session); err == nil && target != "" {
+		return target
+	}
+	if effective.Ref.Namespace != "" {
+		return effective.Ref.Namespace
+	}
+	return session.Spec.GroupRef.Namespace
 }
 
 // clientKey names one object the way the client does.

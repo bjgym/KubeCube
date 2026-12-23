@@ -66,6 +66,7 @@ const (
 	KindChangeRequest              Kind = "changerequest"
 	KindModificationRequest        Kind = "modificationrequest"
 	KindModificationApprovalPolicy Kind = "modificationapprovalpolicy"
+	KindChangeApprovalPolicy       Kind = "changeapprovalpolicy"
 )
 
 // Paths are the endpoints the validators are registered on. They are written
@@ -81,6 +82,7 @@ func Paths() map[Kind]string {
 		KindChangeRequest:              "/validate-app-kubecube-io-v1-changerequest",
 		KindModificationRequest:        "/validate-app-kubecube-io-v1-modificationrequest",
 		KindModificationApprovalPolicy: "/validate-app-kubecube-io-v1-modificationapprovalpolicy",
+		KindChangeApprovalPolicy:       "/validate-app-kubecube-io-v1-changeapprovalpolicy",
 	}
 }
 
@@ -152,6 +154,19 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 			return ValidateModificationApprovalPolicyUpdate(old, current)
 		})
 
+	case KindChangeApprovalPolicy:
+		return decodeAndValidate(req, v.decoder, func() *appv1.ChangeApprovalPolicy { return &appv1.ChangeApprovalPolicy{} }, func(object *appv1.ChangeApprovalPolicy) error {
+			if err := ValidateChangeApprovalPolicy(object); err != nil {
+				return err
+			}
+			return ValidateChangeApprovalPolicySingleton(ctx, v.Client, object)
+		}, func(old, current *appv1.ChangeApprovalPolicy) error {
+			if err := ValidateChangeApprovalPolicyUpdate(old, current); err != nil {
+				return err
+			}
+			return ValidateChangeApprovalPolicySingleton(ctx, v.Client, current)
+		})
+
 	default:
 		return admission.Errored(http.StatusInternalServerError, fmt.Errorf("this webhook guards the unknown kind %q", v.Kind))
 	}
@@ -214,6 +229,9 @@ func ValidateResourceGroup(ctx context.Context, client client.Client, group *app
 		return fmt.Errorf("a resource group has to say which cluster its members live in")
 	}
 	if err := validateTemplatePolicy(group.Spec.TemplatePolicy); err != nil {
+		return err
+	}
+	if err := validateResourceGroupPolicies(group); err != nil {
 		return err
 	}
 	if group.Spec.Agent.DefaultMode != "" &&
@@ -334,6 +352,9 @@ func ValidateResourceGroupUpdate(old, current *appv1.ResourceGroup) error {
 	if err := validateTemplatePolicy(current.Spec.TemplatePolicy); err != nil {
 		return err
 	}
+	if err := validateResourceGroupPolicies(current); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -342,19 +363,45 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 	if session.Spec.Owner.User == "" {
 		return fmt.Errorf("a session needs an owner: every action it takes is attributed to one")
 	}
-	if session.Spec.GroupRef.UID == "" || session.Spec.GroupRef.Namespace == "" || session.Spec.GroupRef.Cluster == "" {
-		return fmt.Errorf("a session has to name its group by UID, namespace and cluster")
+	if err := validateSessionScope(session); err != nil {
+		return err
 	}
-	if session.Spec.Mode != appv1.SessionModeReadOnly && session.Spec.Mode != appv1.SessionModeSandbox {
+	if session.Spec.Mode != "" && session.Spec.Mode != appv1.SessionModeReadOnly && session.Spec.Mode != appv1.SessionModeSandbox {
 		return fmt.Errorf("the mode %q is neither readonly nor sandbox", session.Spec.Mode)
 	}
 	if err := checkTools(session.Spec.Tools); err != nil {
 		return err
 	}
+	if err := validateSessionSelection(session.Spec.Selection); err != nil {
+		return err
+	}
+	if err := validateSessionCapabilities(session.Spec.Capabilities); err != nil {
+		return err
+	}
+	scope, _ := session.EffectiveScope()
+	if scope.Kind != appv1.SessionScopeKindResourceGroup {
+		if session.WantsSandbox() {
+			return fmt.Errorf("only a resource-group session can have a sandbox")
+		}
+		for _, capability := range session.Spec.Capabilities {
+			if capability == appv1.SessionCapabilitySandbox {
+				return fmt.Errorf("the sandbox capability requires a resource-group session")
+			}
+		}
+	}
+	if err := validateEnvironmentCapabilities(session.Spec.EnvironmentCapabilities, "session environment capabilities"); err != nil {
+		return err
+	}
+	if err := validateSessionApproval(session.Spec.Approval); err != nil {
+		return err
+	}
 	if err := modification.ValidateSessionApproval(session.Spec.ModificationApproval); err != nil {
 		return err
 	}
-	return checkSessionTTL(ctx, client, session)
+	if err := checkSessionTTL(ctx, client, session); err != nil {
+		return err
+	}
+	return checkSessionGrainReadOnly(session)
 }
 
 // ValidateAgentSessionUpdate keeps the two facts that must not move.
@@ -362,8 +409,8 @@ func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, 
 	if old.Spec.Owner.User != current.Spec.Owner.User {
 		return fmt.Errorf("a session's owner cannot change: it is the identity every action is attributed to")
 	}
-	if old.Spec.GroupRef.UID != current.Spec.GroupRef.UID {
-		return fmt.Errorf("a session is scoped to one group for its life")
+	if err := validateSessionScopeUpdate(old, current); err != nil {
+		return err
 	}
 	if old.Spec.Mode != current.Spec.Mode {
 		return fmt.Errorf("a session's mode cannot change: the token it was issued carries one")
@@ -380,24 +427,6 @@ func checkTools(tools []appv1.ToolName) error {
 		if !known[tool] {
 			return fmt.Errorf("%q is not a tool this platform offers", tool)
 		}
-	}
-	return nil
-}
-
-func checkSessionTTL(ctx context.Context, client client.Client, session *appv1.AgentSession) error {
-	if client == nil || session.Spec.Sandbox.TTL == nil {
-		return nil
-	}
-	group := &appv1.ResourceGroup{}
-	key := types.NamespacedName{Namespace: session.Namespace, Name: session.Spec.GroupRef.Name}
-	if err := client.Get(ctx, key, group); err != nil {
-		// The group is checked by the controller as well; a webhook that denied
-		// creation because a cache had not synced would refuse valid work.
-		return nil
-	}
-	max := group.Spec.Agent.MaxSessionTTL
-	if max != nil && session.Spec.Sandbox.TTL.Duration > max.Duration {
-		return fmt.Errorf("the sandbox TTL %s is longer than the group allows (%s)", session.Spec.Sandbox.TTL.Duration, max.Duration)
 	}
 	return nil
 }
@@ -513,6 +542,9 @@ func ValidateAgentPermissionUpdate(old, current *appv1.AgentPermission) error {
 
 // ValidatePermissionRequest checks a request for scope.
 func ValidatePermissionRequest(request *appv1.PermissionRequest) error {
+	if err := validateApprovalSnapshot(request.Status.ApprovalSnapshot, appv1.ApprovalSnapshotKindPermissionRequest); err != nil {
+		return err
+	}
 	if request.Spec.SessionRef.UID == "" {
 		return fmt.Errorf("a permission request has to name the session asking")
 	}
@@ -546,16 +578,64 @@ func ValidatePermissionRequestUpdate(old, current *appv1.PermissionRequest) erro
 
 // ValidateChangeRequest checks a change request.
 func ValidateChangeRequest(request *appv1.ChangeRequest) error {
-	if request.Spec.GroupRef.UID == "" || request.Spec.SessionRef.UID == "" {
-		return fmt.Errorf("a change request has to name its group and the session that proposed it, both by UID")
+	source := request.Spec.Source
+	if source == "" {
+		source = appv1.ChangeSourceSandbox
 	}
-	if request.Spec.ChangeSet.Namespace == "" || request.Spec.ChangeSet.ConfigMapRef == "" || request.Spec.ChangeSet.Digest == "" {
-		return fmt.Errorf("a change request has to name the change set it is about, in full")
+	switch source {
+	case appv1.ChangeSourceSandbox, appv1.ChangeSourceHelm, appv1.ChangeSourceSession, appv1.ChangeSourceManual:
+	default:
+		return fmt.Errorf("the change source %q is not Sandbox, Helm, Session or Manual", request.Spec.Source)
+	}
+	if request.Spec.SessionRef.UID == "" {
+		return fmt.Errorf("a change request has to name the session that proposed it by UID")
+	}
+	if request.Spec.Environment != "" {
+		switch request.Spec.Environment {
+		case appv1.EnvironmentProd, appv1.EnvironmentStaging, appv1.EnvironmentDev:
+		default:
+			return fmt.Errorf("the change request environment %q is not prod, staging or dev", request.Spec.Environment)
+		}
+	}
+	if source != appv1.ChangeSourceSandbox && request.Spec.GroupRef.UID == "" && request.Spec.Environment == "" {
+		return fmt.Errorf("a non-sandbox change request with no group has to record its environment")
+	}
+	if source == appv1.ChangeSourceSandbox {
+		if request.Spec.GroupRef.UID == "" {
+			return fmt.Errorf("a change request has to name its group and the session that proposed it, both by UID")
+		}
+		if request.Spec.ChangeSet.Namespace == "" || request.Spec.ChangeSet.ConfigMapRef == "" || request.Spec.ChangeSet.Digest == "" {
+			return fmt.Errorf("a change request has to name the change set it is about, in full")
+		}
+	} else if len(request.Spec.Targets) == 0 {
+		return fmt.Errorf("a %s change request has to name the objects it touches", source)
 	}
 	if request.Spec.Summary == "" {
 		return fmt.Errorf("a change request needs a summary: the reviewer reads it first")
 	}
+	if request.Spec.Evidence.Source != "" {
+		evidenceSource := request.Spec.Evidence.Source
+		if evidenceSource == "" {
+			evidenceSource = appv1.ChangeSourceSandbox
+		}
+		if evidenceSource != source {
+			return fmt.Errorf("the evidence came from %s and the change is from %s", evidenceSource, source)
+		}
+	}
 	if err := checkEvidence(request.Spec); err != nil {
+		return err
+	}
+	for i := range request.Spec.Evidence.Checks {
+		if request.Spec.Evidence.Checks[i].Name == "" {
+			return fmt.Errorf("evidence check %d has no name", i)
+		}
+		switch request.Spec.Evidence.Checks[i].Result {
+		case appv1.EvidencePassed, appv1.EvidenceFailed, appv1.EvidenceNotRun:
+		default:
+			return fmt.Errorf("evidence check %q has the unknown result %q", request.Spec.Evidence.Checks[i].Name, request.Spec.Evidence.Checks[i].Result)
+		}
+	}
+	if err := validateApprovalSnapshot(request.Status.ApprovalSnapshot, appv1.ApprovalSnapshotKindChangeRequest); err != nil {
 		return err
 	}
 	if err := checkApprovals(request.Status); err != nil {
@@ -569,6 +649,24 @@ func ValidateChangeRequest(request *appv1.ChangeRequest) error {
 
 // checkEvidence keeps the checks and the content they were run against together.
 func checkEvidence(spec appv1.ChangeRequestSpec) error {
+	source := spec.Source
+	if source == "" {
+		source = appv1.ChangeSourceSandbox
+	}
+	if source != appv1.ChangeSourceSandbox {
+		if spec.Evidence.Helm != nil && spec.Evidence.Helm.Release != nil {
+			release := spec.Evidence.Helm.Release
+			if release.Cluster == "" || release.Namespace == "" || release.Name == "" {
+				return fmt.Errorf("the Helm evidence has to name its cluster, namespace and release")
+			}
+		}
+		if spec.Evidence.Digest != "" && spec.Evidence.Helm != nil && spec.Evidence.Helm.Digest != "" &&
+			spec.Evidence.Digest != spec.Evidence.Helm.Digest {
+			return fmt.Errorf("the evidence digest %q does not match the Helm render digest %q",
+				spec.Evidence.Digest, spec.Evidence.Helm.Digest)
+		}
+		return nil
+	}
 	if spec.Evidence.Digest == "" && spec.Evidence.SandboxUID == "" {
 		return nil
 	}
@@ -600,8 +698,15 @@ func checkApprovals(status appv1.ChangeRequestStatus) error {
 // knows, and only an accepted change that carries enough approvals.
 func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
 	if old.Spec.ChangeSet.Digest != current.Spec.ChangeSet.Digest ||
-		old.Spec.SessionRef.UID != current.Spec.SessionRef.UID {
+		old.Spec.SessionRef.UID != current.Spec.SessionRef.UID ||
+		old.Spec.Source != current.Spec.Source {
 		return fmt.Errorf("what a change request is about cannot change; propose another one")
+	}
+	if old.Status.ApprovalSnapshot != nil && current.Status.ApprovalSnapshot != nil {
+		if old.Status.ApprovalSnapshot.RequiredApprovers != current.Status.ApprovalSnapshot.RequiredApprovers ||
+			old.Status.ApprovalSnapshot.Digest != current.Status.ApprovalSnapshot.Digest {
+			return fmt.Errorf("a change request's approval snapshot is fixed when it is taken")
+		}
 	}
 	if err := checkApprovals(current.Status); err != nil {
 		return err

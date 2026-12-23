@@ -246,6 +246,9 @@ func validateModificationPreview(request *appv1.ModificationRequest) error {
 }
 
 func validateModificationFixedStatus(status *appv1.ModificationRequestStatus) error {
+	if err := validateApprovalSnapshot(status.ApprovalSnapshot, appv1.ApprovalSnapshotKindModificationRequest); err != nil {
+		return err
+	}
 	if status.Owner == "" {
 		return fmt.Errorf("a modification request records its session owner")
 	}

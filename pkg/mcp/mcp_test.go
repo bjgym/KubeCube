@@ -117,6 +117,41 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"request_restart_workload", ClassSubmit, TierSubmit},
 		{"request_delete_workload", ClassSubmit, TierSubmit},
 		{"agent_environment", ClassSession, TierRead},
+		{"helm_list_releases", ClassResource, TierRead},
+		{"helm_get_release", ClassResource, TierRead},
+		{"helm_release_history", ClassResource, TierRead},
+		{"helm_release_values", ClassResource, TierRead},
+		{"helm_render_release", ClassResource, TierPropose},
+		{"helm_release_diff", ClassResource, TierPropose},
+		{"helm_install", ClassSubmit, TierSubmit},
+		{"helm_upgrade", ClassSubmit, TierSubmit},
+		{"helm_rollback", ClassSubmit, TierSubmit},
+		{"helm_uninstall", ClassSubmit, TierSubmit},
+		{"env_describe", ClassSession, TierRead},
+		{"env_endpoints", ClassSession, TierRead},
+		{"env_reset", ClassSession, TierEnvironmentWrite},
+		{"env_delete", ClassSession, TierEnvironmentWrite},
+		{"env_expose", ClassSession, TierEnvironmentWrite},
+		{"shell_exec", ClassSession, TierEnvironmentWrite},
+		{"process_start", ClassSession, TierEnvironmentWrite},
+		{"process_list", ClassSession, TierRead},
+		{"process_stop", ClassSession, TierEnvironmentWrite},
+		{"service_logs", ClassSession, TierRead},
+		{"file_list", ClassSession, TierRead},
+		{"file_read", ClassSession, TierRead},
+		{"file_write", ClassSession, TierEnvironmentWrite},
+		{"browser_navigate", ClassSession, TierEnvironmentWrite},
+		{"browser_click", ClassSession, TierEnvironmentWrite},
+		{"browser_type", ClassSession, TierEnvironmentWrite},
+		{"browser_snapshot", ClassSession, TierRead},
+		{"browser_screenshot", ClassSession, TierRead},
+		{"browser_console", ClassSession, TierRead},
+		{"browser_network", ClassSession, TierRead},
+		{"browser_eval", ClassSession, TierEnvironmentWrite},
+		{"middleware_status", ClassSession, TierRead},
+		{"middleware_query", ClassSession, TierEnvironmentWrite},
+		{"middleware_reset_seed", ClassSession, TierEnvironmentWrite},
+		{"middleware_mount", ClassSession, TierEnvironmentWrite},
 	}
 
 	tools := Catalogue()
@@ -124,7 +159,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		t.Fatalf("catalogue has %d tools, want %d", len(tools), len(want))
 	}
 
-	tiers := map[Tier]bool{TierRead: true, TierPropose: true, TierSandboxWrite: true, TierOperation: true, TierSubmit: true}
+	tiers := map[Tier]bool{TierRead: true, TierPropose: true, TierSandboxWrite: true, TierOperation: true, TierSubmit: true, TierEnvironmentWrite: true}
 	classes := map[Class]bool{ClassSession: true, ClassResource: true, ClassSandbox: true, ClassOperation: true, ClassSubmit: true}
 
 	for i, tool := range tools {
@@ -158,16 +193,17 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 }
 
 // The class counts are the design's own arithmetic:
-// S 9 + R 7 + O 3 + W 4 + T 5 = 28. They are asserted separately because a
-// wrong class can still leave the total right, and a class misfiled under the
-// wrong rule is exactly the bug the table exists to prevent.
+// S 34 + R 13 + O 3 + W 4 + T 9 = 63, the base catalogue plus the ten Helm
+// tools and the twenty-five environment tools. They are asserted separately
+// because a wrong class can still leave the total right, and a class misfiled
+// under the wrong rule is exactly the bug the table exists to prevent.
 func TestCatalogueClassCounts(t *testing.T) {
 	counts := map[Class]int{}
 	for _, tool := range Catalogue() {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 9, ClassResource: 7, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 5}
+	want := map[Class]int{ClassSession: 34, ClassResource: 13, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 9}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -178,8 +214,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 28 {
-		t.Errorf("the catalogue has %d tools, want 28", total)
+	if total != 63 {
+		t.Errorf("the catalogue has %d tools, want 63", total)
 	}
 }
 
@@ -217,7 +253,8 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "sandbox_rollback", required: []string{"changeSet"}},
 		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},
 		{tool: "destroy_sandbox"},
-		{tool: "propose_change", required: []string{"summary", "changeSet", "idempotencyKey"}},
+		{tool: "propose_change", required: []string{"summary", "idempotencyKey"},
+			optional: []string{"changeSet", "source", "targets", "evidence"}},
 		{tool: "request_scale_workload",
 			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey", "replicas"},
 			optional: []string{"requestedTimeout"}},
@@ -231,6 +268,42 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"},
 			optional: []string{"requestedTimeout"}},
 		{tool: "agent_environment"},
+		{tool: "helm_list_releases"},
+		{tool: "helm_get_release", required: []string{"name"}},
+		{tool: "helm_release_history", required: []string{"name"}},
+		{tool: "helm_release_values", required: []string{"name"}},
+		{tool: "helm_render_release", required: []string{"name"}, optional: []string{"values"}},
+		{tool: "helm_release_diff", required: []string{"name"}, optional: []string{"values", "revision"}},
+		{tool: "helm_install", required: []string{"name", "reason", "idempotencyKey"}, optional: []string{"values"}},
+		{tool: "helm_upgrade", required: []string{"name", "reason", "idempotencyKey"}, optional: []string{"values"}},
+		{tool: "helm_rollback", required: []string{"name", "reason", "idempotencyKey"}, optional: []string{"revision"}},
+		{tool: "helm_uninstall", required: []string{"name", "reason", "idempotencyKey"}},
+		{tool: "env_describe", optional: []string{"env_id"}},
+		{tool: "env_endpoints", optional: []string{"env_id"}},
+		{tool: "env_reset", optional: []string{"env_id", "reset_git", "reset_middlewares", "reset_browser"}},
+		{tool: "env_delete", optional: []string{"env_id"}},
+		{tool: "env_expose", required: []string{"target_type", "target"},
+			optional: []string{"env_id", "gateway_type", "node_port", "ingress_host", "ingress_class", "ingress_tls_secret"}},
+		{tool: "shell_exec", required: []string{"command"}, optional: []string{"env_id", "cwd", "timeout_seconds", "env"}},
+		{tool: "process_start", required: []string{"name", "command"}, optional: []string{"env_id", "cwd", "env"}},
+		{tool: "process_list", optional: []string{"env_id"}},
+		{tool: "process_stop", required: []string{"process_id"}, optional: []string{"env_id", "signal", "grace_seconds"}},
+		{tool: "service_logs", required: []string{"process_id"}, optional: []string{"env_id", "tail"}},
+		{tool: "file_list", optional: []string{"env_id", "path", "depth", "ignore_git"}},
+		{tool: "file_read", required: []string{"path"}, optional: []string{"env_id", "encoding"}},
+		{tool: "file_write", required: []string{"path", "content"}, optional: []string{"env_id", "encoding", "mkdir_parents"}},
+		{tool: "browser_navigate", required: []string{"url"}, optional: []string{"env_id", "wait_until", "timeout_ms"}},
+		{tool: "browser_click", optional: []string{"env_id", "selector", "x", "y"}},
+		{tool: "browser_type", required: []string{"selector", "text"}, optional: []string{"env_id", "clear", "press_enter"}},
+		{tool: "browser_snapshot", optional: []string{"env_id", "max_chars"}},
+		{tool: "browser_screenshot", optional: []string{"env_id", "full_page", "save_as"}},
+		{tool: "browser_console", optional: []string{"env_id", "limit", "clear"}},
+		{tool: "browser_network", optional: []string{"env_id", "limit", "only_errors"}},
+		{tool: "browser_eval", required: []string{"expression"}, optional: []string{"env_id"}},
+		{tool: "middleware_status", optional: []string{"env_id"}},
+		{tool: "middleware_query", required: []string{"alias", "query"}, optional: []string{"env_id"}},
+		{tool: "middleware_reset_seed", optional: []string{"env_id", "alias"}},
+		{tool: "middleware_mount", required: []string{"action"}, optional: []string{"env_id", "template", "alias", "shared_instance_id", "spec_override", "wait_ready", "wait_timeout_sec", "reset_hook"}},
 	}
 
 	if len(tests) != len(Catalogue()) {

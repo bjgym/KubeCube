@@ -45,6 +45,7 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -89,6 +90,22 @@ type Loader struct {
 	// Group reads the ResourceGroup whose membership and kind policy bound the
 	// session. A nil one skips the kind policy for callers that predate it.
 	Group GroupFunc
+
+	// Facts reads the session's three-level scope, selection and capabilities.
+	// A nil one keeps the legacy ResourceGroup meaning of GroupRef, which is
+	// what every session written before the new model has.
+	Facts FactsFunc
+
+	// Scope resolves a scoped session's live boundary: the namespaces a tenant
+	// or project owns, and the identity of the scope object. A nil one uses the
+	// platform's own client. A test supplies a fake so no cluster is needed.
+	Scope ScopeResolver
+
+	// TargetProtection reads the protection rules of the group a target belongs
+	// to. It is what lets a project session honour a resource group's explicit
+	// deny and environment protection. A nil one leaves the target unprotected,
+	// which is the old behavior for callers that have not wired it.
+	TargetProtection TargetProtectionFunc
 }
 
 // Resolve builds the resolver for one session.
@@ -99,6 +116,41 @@ type Loader struct {
 func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resolver, error) {
 	if session == nil {
 		return nil, nil
+	}
+
+	facts := scope.LegacyFacts(session.Spec.GroupRef)
+	if l.Facts != nil {
+		var err error
+		facts, err = l.Facts(ctx, session)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		facts, err = scope.FactsOf(session)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := facts.Valid(); err != nil {
+		return nil, err
+	}
+
+	// A scoped resource-group session may have moved its identity into Scope
+	// while an old GroupRef is still present. The effective session carries the
+	// scope's identity so the existing grant and membership code reads one
+	// source of truth.
+	effective := session
+	if facts.Scoped && facts.Scope.Kind == scope.KindResourceGroup {
+		copied := *session
+		copied.Spec = session.Spec
+		copied.Spec.GroupRef = appv1.GroupRef{
+			Name:      facts.Scope.Ref.Name,
+			UID:       facts.Scope.Ref.UID,
+			Cluster:   facts.Scope.Ref.Cluster,
+			Namespace: facts.Scope.Ref.Namespace,
+		}
+		effective = &copied
 	}
 
 	list := &appv1.AgentPermissionList{}
@@ -122,36 +174,101 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 
 	grants := make([]Grant, 0, len(list.Items))
 	for i := range list.Items {
-		grant, ok := grantOf(&list.Items[i], session, now)
+		// A grant written for another cluster is not a grant for a target in
+		// this session's cluster. The legacy path keeps its old behavior when
+		// the session never named a cluster.
+		if facts.Scoped && facts.Scope.Ref.Cluster != "" &&
+			list.Items[i].Spec.Cluster != "" && list.Items[i].Spec.Cluster != facts.Scope.Ref.Cluster {
+			continue
+		}
+		// A tenant or project session is not granted by a resource group's
+		// positive authorization. Its group baseline and group-scoped manual
+		// grants are group positives; only a grant naming this session (or,
+		// once the API carries it, this scope) applies. Explicit group denies
+		// still reach it through TargetProtection.
+		if facts.Scoped && facts.Scope.Kind != scope.KindResourceGroup {
+			if list.Items[i].Spec.Source == appv1.PermissionSourceBaseline {
+				continue
+			}
+			if list.Items[i].Spec.GroupRef != nil &&
+				(list.Items[i].Spec.SessionRef == nil || list.Items[i].Spec.SessionRef.UID != string(session.UID)) {
+				continue
+			}
+		}
+		grant, ok := grantOf(&list.Items[i], effective, now)
 		if !ok {
 			continue
 		}
 		grants = append(grants, grant)
 	}
 
-	members, err := l.membershipOf(ctx, session)
-	if err != nil {
-		return nil, err
+	var members Membership
+	if facts.Scope.Kind == scope.KindResourceGroup {
+		var err error
+		members, err = l.membershipOf(ctx, effective)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var kinds KindPolicy
-	if l.Group != nil {
-		group, err := l.Group(ctx, session)
+	var readPolicy appv1.ReadPolicy
+	var operationLimits []appv1.OperationLimit
+	var environmentPolicy appv1.EnvironmentPolicy
+	if l.Group != nil && facts.Scope.Kind == scope.KindResourceGroup {
+		group, err := l.Group(ctx, effective)
 		if err != nil {
 			return nil, fmt.Errorf("reading the session's group: %w", err)
 		}
 		if group != nil {
-			if uid := string(group.UID); uid != "" && session.Spec.GroupRef.UID != "" && uid != session.Spec.GroupRef.UID {
+			if uid := string(group.UID); uid != "" && effective.Spec.GroupRef.UID != "" && uid != effective.Spec.GroupRef.UID {
 				return nil, fmt.Errorf("the group named by the session has been replaced")
 			}
 			kinds = KindPolicyOf(group.Spec.Scope)
+			readPolicy = *group.Spec.ReadPolicy.DeepCopy()
+			operationLimits = append([]appv1.OperationLimit(nil), group.Spec.OperationLimits...)
+			environmentPolicy = *group.Spec.EnvironmentPolicy.DeepCopy()
+		}
+	}
+
+	protection := l.TargetProtection
+	if protection == nil && facts.Scoped {
+		protection = defaultTargetProtection
+	}
+
+	resolution := ScopeResolution{}
+	if facts.Scoped {
+		var err error
+		if l.Scope != nil {
+			resolution, err = l.Scope(ctx, session, facts.Scope)
+		} else {
+			resolution, err = defaultScopeResolution(ctx, session, facts.Scope)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if facts.Scope.Kind == scope.KindResourceGroup {
+			if resolution.GroupUID != "" && resolution.GroupUID != facts.Scope.Ref.UID {
+				return nil, fmt.Errorf("the resolved group %s is not the session's group %s", resolution.GroupUID, facts.Scope.Ref.UID)
+			}
+			resolution.GroupUID = facts.Scope.Ref.UID
 		}
 	}
 
 	return Set{
-		Grants:  grants,
-		Members: members,
-		Kinds:   kinds,
+		Grants:                  grants,
+		Members:                 members,
+		Kinds:                   kinds,
+		Scope:                   facts.Scope,
+		Scoped:                  facts.Scoped,
+		Selection:               facts.Selection,
+		Capabilities:            facts.Capabilities,
+		Namespaces:              resolution.Namespaces,
+		Protection:              protection,
+		ReadPolicy:              readPolicy,
+		OperationLimits:         operationLimits,
+		EnvironmentPolicy:       environmentPolicy,
+		EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), session.Spec.EnvironmentCapabilities...),
 	}, nil
 }
 
@@ -184,11 +301,38 @@ func (l Loader) membershipOf(ctx context.Context, session *appv1.AgentSession) (
 	}
 
 	inventory := resourcegroup.TakeInventory(objects, groupUID)
+	graph := resourcegroup.NewOwnerGraph(objects)
 	members := make(map[resourcegroup.Ref]bool, len(inventory.Declared)+len(inventory.Derived))
+	environment := make(map[resourcegroup.Ref]bool, len(inventory.Declared))
 	for _, ref := range inventory.Members() {
 		members[ref] = true
+		if environmentOwned(ref, graph) {
+			environment[ref] = true
+		}
 	}
-	return closureMembership{members: members}, nil
+	return closureMembership{members: members, environment: environment}, nil
+}
+
+// environmentOwned reports whether a member is an environment anchor or is
+// reached through one. The walk is bounded by the graph and stops at the first
+// anchor, so a malformed cycle cannot make the decision loop.
+func environmentOwned(ref resourcegroup.Ref, graph *resourcegroup.OwnerGraph) bool {
+	seen := make(map[resourcegroup.Ref]bool)
+	current := ref
+	for {
+		if seen[current] {
+			return false
+		}
+		seen[current] = true
+		if current.Kind == resourcegroup.AnchorKind {
+			return true
+		}
+		parent, ok := graph.OwnerOf(current)
+		if !ok {
+			return false
+		}
+		current = parent
+	}
 }
 
 // closureMembership is the membership the group's own rules computed: the
@@ -196,16 +340,29 @@ func (l Loader) membershipOf(ctx context.Context, session *appv1.AgentSession) (
 // The walk happened once when the set was assembled, so a decision costs a map
 // read rather than a cluster round trip.
 type closureMembership struct {
-	members map[resourcegroup.Ref]bool
+	members     map[resourcegroup.Ref]bool
+	environment map[resourcegroup.Ref]bool
 }
 
 func (m closureMembership) Contains(_ context.Context, _ string, target Target) bool {
-	return m.members[resourcegroup.Ref{
+	return m.members[refOfTarget(target)]
+}
+
+// EnvironmentOwned is the optional membership answer the decision uses to
+// protect an environment's whole lifecycle from generic writes.
+func (m closureMembership) EnvironmentOwned(_ context.Context, _ string, target Target) bool {
+	return m.environment[refOfTarget(target)]
+}
+
+// refOfTarget turns the target a decision is about into the reference the
+// membership maps are keyed by.
+func refOfTarget(target Target) resourcegroup.Ref {
+	return resourcegroup.Ref{
 		APIVersion: apiVersionOf(target.GVK),
 		Kind:       target.GVK.Kind,
 		Namespace:  target.Namespace,
 		Name:       target.Name,
-	}]
+	}
 }
 
 // GrantOf is the decision side's test for one authorization, exported so that a
@@ -238,6 +395,7 @@ func grantOf(permission *appv1.AgentPermission, session *appv1.AgentSession, now
 		Operations:  append([]appv1.PermissionOperation(nil), spec.Operations...),
 		Execution:   spec.Execution,
 		Constraints: *spec.Constraints.DeepCopy(),
+		Cluster:     spec.Cluster,
 	}
 
 	if spec.Source == appv1.PermissionSourceBaseline {

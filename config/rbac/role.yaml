@@ -75,6 +75,14 @@ rules:
 - apiGroups:
   - app.kubecube.io
   resources:
+  - changeapprovalpolicies
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - app.kubecube.io
+  resources:
   - changerequests
   verbs:
   - get

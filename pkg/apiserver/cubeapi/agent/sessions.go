@@ -41,8 +41,9 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/kubecube-io/kubecube/pkg/agentgrain"
+	agentgrain "github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
@@ -111,29 +112,69 @@ func (h *Handler) createSession(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the session names no object")
 		return
 	}
+
+	h.createSessionForGroup(c, user, group, addr, requested)
+}
+
+// createSessionForGroup is the common creation path for a resource-group
+// session. The legacy route and the unified POST /agentsessions route both
+// resolve their target first and then arrive here.
+func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv1.ResourceGroup, addr agentgrain.Address, requested *createSessionRequest) {
 	if string(group.UID) == "" {
 		fail(c, http.StatusConflict, "the group %s/%s has no UID yet, so a session cannot be bound to it", addr.MemberNamespace, group.Name)
 		return
 	}
 
 	grain := addr.Grain || agentgrain.IsGrainGroup(group)
+	requestedMode := sessionRequestMode(requested.Spec)
 	var mode appv1.SessionMode
 	var err error
 	if grain {
-		mode, err = grainSessionMode(requested.Spec.Mode, group.Spec.Agent.DefaultMode)
+		mode, err = grainSessionMode(requestedMode, group.Spec.Agent.DefaultMode)
 	} else {
-		mode, err = sessionModeOf(requested.Spec.Mode, group.Spec.Agent.DefaultMode)
+		mode, err = sessionModeOf(requestedMode, group.Spec.Agent.DefaultMode)
 	}
 	if err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
 
+	if err := validateScopedSessionFields(&requested.Spec); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	if err := validateResourceGroupScope(requested.Spec.Scope, group, addr.MemberNamespace); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+	var sessionScope *appv1.SessionScope
+	switch {
+	case requested.Spec.Scope != nil:
+		sessionScope = requested.Spec.Scope.DeepCopy()
+	case sessionNeedsExplicitScope(requested.Spec):
+		bound := canonicalResourceGroupScope(group)
+		sessionScope = &bound
+	}
+	if sessionScope != nil {
+		sessionScope.Kind = appv1.SessionScopeKindResourceGroup
+		sessionScope.Ref.Name = group.Name
+		sessionScope.Ref.UID = string(group.UID)
+		sessionScope.Ref.Cluster = group.Spec.Cluster
+		sessionScope.Ref.Namespace = group.Namespace
+	}
+	if err := validateSpecTTL(requested.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
 	tools := requested.Spec.Tools
 	if len(tools) == 0 {
-		if grain {
+		switch {
+		case grain:
 			tools = agentgrain.GrainSessionTools()
-		} else {
+		case requested.Spec.Scope != nil || sessionNeedsExplicitScope(requested.Spec):
+			tools = defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, requested.Spec.Capabilities)
+		default:
 			tools = defaultSessionTools(mode)
 		}
 	}
@@ -253,6 +294,10 @@ func (h *Handler) createSession(c *gin.Context) {
 		return
 	}
 
+	var sessionTTL *metav1.Duration
+	if requested.Spec.TTL != nil {
+		sessionTTL = &metav1.Duration{Duration: requested.Spec.TTL.Duration}
+	}
 	session := &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: addr.StorageNamespace,
@@ -263,6 +308,7 @@ func (h *Handler) createSession(c *gin.Context) {
 				User:   user,
 				Client: ownerClient,
 			},
+			Scope: sessionScope,
 			GroupRef: appv1.GroupRef{
 				Name:      group.Name,
 				UID:       string(group.UID),
@@ -270,9 +316,34 @@ func (h *Handler) createSession(c *gin.Context) {
 				Namespace: group.Namespace,
 			},
 			Mode:                 mode,
+			Selection:            normalizedSessionSelection(requested.Spec.Selection),
+			Capabilities:         append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
 			Tools:                tools,
+			Approval:             requested.Spec.Approval.DeepCopy(),
+			TTL:                  sessionTTL,
 			ModificationApproval: prepared,
 		},
+	}
+	if rebuildFrom != nil {
+		// A rebuild is the same session's successor: inherit the parts of the
+		// three-level model the new request left unstated. A request that names
+		// a new narrowing still wins; the scope identity is the same because the
+		// rebuild was accepted against the same group.
+		if session.Spec.Scope == nil && rebuildFrom.Spec.Scope != nil {
+			session.Spec.Scope = rebuildFrom.Spec.Scope.DeepCopy()
+		}
+		if session.Spec.Selection == nil && rebuildFrom.Spec.Selection != nil {
+			session.Spec.Selection = rebuildFrom.Spec.Selection.DeepCopy()
+		}
+		if len(session.Spec.Capabilities) == 0 && len(rebuildFrom.Spec.Capabilities) > 0 {
+			session.Spec.Capabilities = append([]appv1.SessionCapability(nil), rebuildFrom.Spec.Capabilities...)
+		}
+		if session.Spec.Approval == nil && rebuildFrom.Spec.Approval != nil {
+			session.Spec.Approval = rebuildFrom.Spec.Approval.DeepCopy()
+		}
+		if session.Spec.TTL == nil && rebuildFrom.Spec.TTL != nil {
+			session.Spec.TTL = &metav1.Duration{Duration: rebuildFrom.Spec.TTL.Duration}
+		}
 	}
 	if rebuildFrom != nil {
 		// Rebuilding an AI-workbench session keeps the markers that let the AI
@@ -542,7 +613,13 @@ func (h *Handler) issueToken(c *gin.Context) {
 		return
 	}
 
-	claims, err := mcp.SessionClaimsOf(session, jti, time.Now())
+	claims, err := func() (mcp.SessionClaims, error) {
+		facts, err := agentmw.SessionFacts(session)
+		if err != nil {
+			return mcp.SessionClaims{}, err
+		}
+		return mcp.SessionClaimsOfWith(session, jti, time.Now(), facts)
+	}()
 	if err != nil {
 		// The session says it is Ready but does not carry what a token has to
 		// state. That is a session that is not usable yet, which is the same

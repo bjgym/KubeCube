@@ -474,9 +474,9 @@ func TestAgentSurfaceSessionInfoCarriesScopeWithoutCredentials(t *testing.T) {
 	}
 }
 
-// Using the isolated agent environment is a session capability: a session that
+// Using an isolated agent environment is a session capability: a session that
 // was not granted agent_environment is refused, and a granted session is told
-// where the environment endpoint is.
+// to use the one unified resource MCP entry with its existing session token.
 func TestAgentSurfaceAgentEnvironmentRequiresTheTool(t *testing.T) {
 	session := readySession()
 	router := newSurfaceRouter(session, stubResolver{})
@@ -500,15 +500,11 @@ func TestAgentSurfaceAgentEnvironmentRequiresTheTool(t *testing.T) {
 	if answer.Tool != string(appv1.ToolAgentEnvironment) || answer.GroupUID != testGroupUID {
 		t.Errorf("environment answer = %+v", answer)
 	}
-	if answer.MCPEndpoint != "/api/v1/agentenv/mcp/group" {
-		t.Errorf("default env endpoint = %q, want the relative console path", answer.MCPEndpoint)
+	if answer.MCPEndpoint != "/mcp" {
+		t.Errorf("environment endpoint = %q, want the unified resource MCP path", answer.MCPEndpoint)
 	}
-
-	t.Setenv("AGENTENV_GROUP_MCP_URL", "https://console.example/api/v1/agentenv/mcp/group/")
-	recorder = perform(router, http.MethodGet, agentapi.Prefix+"/environment", "", nil)
-	decodeInto(t, recorder, &answer)
-	if answer.MCPEndpoint != "https://console.example/api/v1/agentenv/mcp/group" {
-		t.Errorf("configured env endpoint = %q", answer.MCPEndpoint)
+	if !strings.Contains(recorder.Body.String(), "no separate environment credential") {
+		t.Errorf("the environment guidance still asks for another credential: %s", recorder.Body.String())
 	}
 }
 

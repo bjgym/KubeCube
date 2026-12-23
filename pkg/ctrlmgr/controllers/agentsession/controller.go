@@ -102,6 +102,15 @@ const (
 	// and no sandbox namespace is created for it.
 	GrainUnsupportedCondition = "GrainUnsupported"
 
+	// ScopeUnsupportedCondition says a tenant- or project-scoped session asked
+	// for something only a resource-group session can have, such as a sandbox.
+	// The session stays Pending and no sandbox namespace is created for it.
+	ScopeUnsupportedCondition = "ScopeUnsupported"
+
+	// SandboxExpiredCondition records that the sandbox reached its own TTL
+	// while the session, whose TTL is independent, remains alive.
+	SandboxExpiredCondition = "SandboxExpired"
+
 	// ExpiredCondition records why a session stopped being usable.
 	ExpiredCondition = "Expired"
 
@@ -165,6 +174,9 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 	if session.Status.ExpiresAt != nil && !now.Before(session.Status.ExpiresAt.Time) {
 		return ctrl.Result{}, r.expire(ctx, session)
 	}
+	if session.Status.SandboxExpiresAt != nil && !now.Before(session.Status.SandboxExpiresAt.Time) {
+		return r.expireSandbox(ctx, session, now)
+	}
 
 	// A namespace-grain session may only be a readonly one carrying the grain
 	// tool set. This is the controller's half of the refusal: the API already
@@ -177,10 +189,11 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 	}
 
 	switch session.Spec.Mode {
-	case "", appv1.SessionModeReadOnly:
+	case "", appv1.SessionModeReadOnly, appv1.SessionModeSandbox:
+		if session.WantsSandbox() {
+			return r.ensureSandbox(ctx, session, now)
+		}
 		return r.makeReady(ctx, session, now)
-	case appv1.SessionModeSandbox:
-		return r.ensureSandbox(ctx, session, now)
 	default:
 		return ctrl.Result{}, r.holdUnknownMode(ctx, session)
 	}
@@ -193,41 +206,47 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 // written twice: once recorded it stands, so a later pass does not extend the
 // life of a session by looking at it.
 func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
-	group, reason, err := r.groupOf(ctx, session)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if group == nil {
-		status := session.Status
-		status.ObservedGeneration = session.Generation
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               GroupUnavailableCondition,
-			Status:             metav1.ConditionTrue,
-			Reason:             "GroupUnavailable",
-			Message:            reason,
-			ObservedGeneration: session.Generation,
-		})
-
-		if status.Phase == appv1.SessionPhaseReady {
-			// A Ready session whose group is gone has no scope left, and a name can
-			// be reused by a new group the session never referred to. It is retired
-			// rather than rebound: getting a session back is cheap; inheriting
-			// another group's members is not.
-			status.Phase = appv1.SessionPhaseRevoked
-			status.TokenJTI = ""
-			return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
-		}
-
-		status.Phase = appv1.SessionPhasePending
-		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
+	scope, _ := session.EffectiveScope()
+	var group *appv1.ResourceGroup
+	if scope.Kind == appv1.SessionScopeKindResourceGroup {
+		var reason string
+		var err error
+		group, reason, err = r.groupOf(ctx, session)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: groupLookupInterval}, nil
+		if group == nil {
+			status := session.Status
+			status.ObservedGeneration = session.Generation
+			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+				Type:               GroupUnavailableCondition,
+				Status:             metav1.ConditionTrue,
+				Reason:             "GroupUnavailable",
+				Message:            reason,
+				ObservedGeneration: session.Generation,
+			})
+
+			if status.Phase == appv1.SessionPhaseReady {
+				// A Ready session whose group is gone has no scope left, and a name can
+				// be reused by a new group the session never referred to. It is retired
+				// rather than rebound: getting a session back is cheap; inheriting
+				// another group's members is not.
+				status.Phase = appv1.SessionPhaseRevoked
+				status.TokenJTI = ""
+				return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+			}
+
+			status.Phase = appv1.SessionPhasePending
+			if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: groupLookupInterval}, nil
+		}
 	}
 
 	expiresAt := session.Status.ExpiresAt
 	if expiresAt == nil {
-		expiresAt = &metav1.Time{Time: now.Add(sessionTTL(group))}
+		expiresAt = &metav1.Time{Time: now.Add(sessionTTL(session, group))}
 	}
 
 	status := session.Status
@@ -238,6 +257,7 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
 	meta.RemoveStatusCondition(&status.Conditions, GrainUnsupportedCondition)
+	meta.RemoveStatusCondition(&status.Conditions, ScopeUnsupportedCondition)
 
 	if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
 		return ctrl.Result{}, err
@@ -260,7 +280,8 @@ func grainSession(session *appv1.AgentSession) bool {
 	if session.Annotations[constants.AgentMemberNamespaceAnnotation] != "" {
 		return true
 	}
-	_, grain := agentgrain.GrainManagedNamespace(session.Spec.GroupRef.Cluster)
+	ref := groupRefOfSession(session)
+	_, grain := agentgrain.GrainManagedNamespace(ref.Cluster)
 	return grain
 }
 
@@ -404,7 +425,11 @@ func (r *Reconciler) writeRevoked(ctx context.Context, key types.NamespacedName)
 // name can be deleted and recreated, and the session must not inherit the new
 // group's members (N13).
 func (r *Reconciler) groupOf(ctx context.Context, session *appv1.AgentSession) (*appv1.ResourceGroup, string, error) {
-	ref := session.Spec.GroupRef
+	scope, _ := session.EffectiveScope()
+	if scope.Kind != appv1.SessionScopeKindResourceGroup {
+		return nil, "the session's scope is not a resource group", nil
+	}
+	ref := groupRefOfSession(session)
 	if ref.Name == "" {
 		return nil, "the session names no group", nil
 	}
@@ -431,18 +456,101 @@ func (r *Reconciler) groupOf(ctx context.Context, session *appv1.AgentSession) (
 	return group, "", nil
 }
 
-// sessionTTL bounds a session's life by the group's cap and the platform
-// default, whichever is shorter.
-func sessionTTL(group *appv1.ResourceGroup) time.Duration {
+// maxSessionLifetime is the platform's hard ceiling on one session's life,
+// independent of what a group asks for.
+const maxSessionLifetime = 24 * time.Hour
+
+// sessionTTL bounds a session's life by the session's own requested TTL, the
+// platform ceiling and the group's cap. The sandbox TTL is not part of this
+// calculation: the two lifetimes are independent.
+func sessionTTL(session *appv1.AgentSession, group *appv1.ResourceGroup) time.Duration {
 	ttl := env.MCPDefaultSessionTTL()
-	if cap := group.Spec.Agent.MaxSessionTTL; cap != nil && cap.Duration > 0 && cap.Duration < ttl {
-		ttl = cap.Duration
+	if session != nil && session.Spec.TTL != nil && session.Spec.TTL.Duration > 0 {
+		ttl = session.Spec.TTL.Duration
+	}
+	if ttl > maxSessionLifetime {
+		ttl = maxSessionLifetime
+	}
+	if group != nil {
+		if cap := group.Spec.Agent.MaxSessionTTL; cap != nil && cap.Duration > 0 && cap.Duration < ttl {
+			ttl = cap.Duration
+		}
 	}
 	return ttl
 }
 
 func isTerminal(phase appv1.SessionPhase) bool {
 	return phase == appv1.SessionPhaseExpired || phase == appv1.SessionPhaseRevoked
+}
+
+// groupRefOfSession resolves the resource-group reference for both the legacy
+// groupRef and the explicit three-level scope. It is only meaningful for a
+// ResourceGroup scope; tenant and project sessions carry no group.
+func groupRefOfSession(session *appv1.AgentSession) appv1.GroupRef {
+	scope, _ := session.EffectiveScope()
+	return appv1.GroupRef{
+		Name:      scope.Ref.Name,
+		UID:       scope.Ref.UID,
+		Cluster:   scope.Ref.Cluster,
+		Namespace: scope.Ref.Namespace,
+	}
+}
+
+// holdScopeUnsupported keeps a non-group session Pending when it asks for a
+// sandbox, which only a resource-group session can have.
+func (r *Reconciler) holdScopeUnsupported(ctx context.Context, session *appv1.AgentSession, reason, message string) (ctrl.Result, error) {
+	status := session.Status
+	if status.Phase == appv1.SessionPhaseReady {
+		status.TokenJTI = ""
+	}
+	status.Phase = appv1.SessionPhasePending
+	status.ObservedGeneration = session.Generation
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               ScopeUnsupportedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: session.Generation,
+	})
+	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+}
+
+// expireSandbox destroys the sandbox at its own TTL and leaves the session
+// usable for reads until the session's independent expiry. The past
+// SandboxExpiresAt stays recorded so the next reconcile does not recreate it.
+func (r *Reconciler) expireSandbox(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
+	status := session.Status
+	if status.SandboxNamespace != "" {
+		if err := r.destroySandbox(ctx, session); err != nil {
+			return ctrl.Result{}, err
+		}
+		status.SandboxNamespace = ""
+		status.SandboxNamespaceUID = ""
+		message := "the sandbox reached its own TTL; the session remains usable for reads until its separate expiry"
+		if status.SandboxExpiresAt != nil && status.ExpiresAt != nil {
+			message = fmt.Sprintf("the sandbox reached its expiry at %s; the session remains usable for reads until %s",
+				status.SandboxExpiresAt.UTC().Format(time.RFC3339), status.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               SandboxExpiredCondition,
+			Status:             metav1.ConditionTrue,
+			Reason:             "SandboxTTLReached",
+			Message:            message,
+			ObservedGeneration: session.Generation,
+		})
+		status.ObservedGeneration = session.Generation
+		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if status.ExpiresAt != nil {
+		requeue := time.Until(status.ExpiresAt.Time)
+		if requeue < 0 {
+			requeue = 0
+		}
+		return ctrl.Result{RequeueAfter: requeue}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, status appv1.AgentSessionStatus) error {
@@ -520,7 +628,7 @@ func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
 			for i := range sessions.Items {
 				session := &sessions.Items[i]
 				matchesSession := policy.Spec.SessionRef != nil && policy.Spec.SessionRef.UID == string(session.UID)
-				matchesGroup := policy.Spec.GroupRef != nil && policy.Spec.GroupRef.UID == session.Spec.GroupRef.UID
+				matchesGroup := policy.Spec.GroupRef != nil && policy.Spec.GroupRef.UID == groupRefOfSession(session).UID
 				if matchesSession || matchesGroup {
 					out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(session)})
 				}

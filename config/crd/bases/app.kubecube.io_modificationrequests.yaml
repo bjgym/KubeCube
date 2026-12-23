@@ -129,6 +129,41 @@ spec:
                     - request_restart_workload
                     - request_delete_workload
                     - agent_environment
+                    - helm_list_releases
+                    - helm_get_release
+                    - helm_release_history
+                    - helm_release_values
+                    - helm_render_release
+                    - helm_release_diff
+                    - helm_install
+                    - helm_upgrade
+                    - helm_rollback
+                    - helm_uninstall
+                    - env_describe
+                    - env_endpoints
+                    - env_reset
+                    - env_delete
+                    - env_expose
+                    - shell_exec
+                    - process_start
+                    - process_list
+                    - process_stop
+                    - service_logs
+                    - file_list
+                    - file_read
+                    - file_write
+                    - browser_navigate
+                    - browser_click
+                    - browser_type
+                    - browser_snapshot
+                    - browser_screenshot
+                    - browser_console
+                    - browser_network
+                    - browser_eval
+                    - middleware_status
+                    - middleware_query
+                    - middleware_reset_seed
+                    - middleware_mount
                     type: string
                   version:
                     description: Version is the tool schema version the arguments
@@ -258,6 +293,126 @@ spec:
             description: ModificationRequestStatus defines the observed state of a
               ModificationRequest.
             properties:
+              approvalSnapshot:
+                description: ApprovalSnapshot is the immutable approval policy basis
+                  and resolved rules at creation. A later policy edit does not change
+                  this request's decision basis.
+                properties:
+                  capturedAt:
+                    description: CapturedAt is when the platform froze this snapshot.
+                    format: date-time
+                    type: string
+                  defaultAction:
+                    description: DefaultAction is the policy default that applied
+                      when no rule matched.
+                    enum:
+                    - Auto
+                    - Manual
+                    - ChangeRequest
+                    - Change
+                    - Deny
+                    - Forbidden
+                    type: string
+                  digest:
+                    description: Digest binds the snapshot to the request content
+                      it was taken against.
+                    type: string
+                  environment:
+                    description: Environment is the deployment level the count was
+                      resolved for.
+                    enum:
+                    - prod
+                    - staging
+                    - dev
+                    type: string
+                  kind:
+                    description: Kind is ChangeRequest, ModificationRequest or PermissionRequest.
+                    enum:
+                    - ChangeRequest
+                    - ModificationRequest
+                    - PermissionRequest
+                    type: string
+                  policyGeneration:
+                    description: PolicyGeneration is the policy's generation at snapshot
+                      time.
+                    format: int64
+                    type: integer
+                  policyRef:
+                    description: PolicyRef names the policy object used. For a change
+                      request it is the singleton ChangeApprovalPolicy; for the other
+                      flows it is the session whose embedded policy applied, or a
+                      guardrail object.
+                    properties:
+                      name:
+                        description: Name of the object.
+                        type: string
+                      namespace:
+                        description: Namespace the object lives in.
+                        type: string
+                      uid:
+                        description: UID of the object.
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - uid
+                    type: object
+                  requiredApprovers:
+                    description: RequiredApprovers is the fixed number of distinct
+                      human approvers.
+                    type: integer
+                  rules:
+                    description: Rules are the resolved rules that applied to this
+                      request.
+                    items:
+                      description: ApprovalRuleSnapshot is one approval rule as it
+                        applied to one request. The snapshot records the rule rather
+                        than a pointer to the policy, so editing the policy later
+                        cannot change what a reviewer sees about an old request.
+                      properties:
+                        action:
+                          description: Action is the action the rule resolved to.
+                          enum:
+                          - Auto
+                          - Manual
+                          - ChangeRequest
+                          - Change
+                          - Deny
+                          - Forbidden
+                          type: string
+                        kind:
+                          description: Kind is the resource kind the rule covers,
+                            when it is a kind rule.
+                          type: string
+                        operations:
+                          description: Operations narrows the rule. Empty means every
+                            operation.
+                          items:
+                            description: 'ApprovalOperation is one action an approval
+                              rule covers. It is a string rather than a closed enum
+                              because the tool catalogue grows: a rule that names
+                              an operation is only acted on when the tool registry
+                              also knows it, and a rule naming nothing is rejected
+                              at admission.'
+                            type: string
+                          type: array
+                        resourceUID:
+                          description: ResourceUID is the concrete object the rule
+                            covers, when it is a resource rule.
+                          type: string
+                        source:
+                          description: Source names where the rule came from, for
+                            example "session", "group", "platform" or an administrator
+                            guardrail.
+                          type: string
+                      required:
+                      - action
+                      type: object
+                    type: array
+                required:
+                - capturedAt
+                - kind
+                type: object
               approvals:
                 description: Approvals is the authority approval ledger. The owner
                   is recorded once when their consent independently passes the live
@@ -458,6 +613,41 @@ spec:
                     - request_restart_workload
                     - request_delete_workload
                     - agent_environment
+                    - helm_list_releases
+                    - helm_get_release
+                    - helm_release_history
+                    - helm_release_values
+                    - helm_render_release
+                    - helm_release_diff
+                    - helm_install
+                    - helm_upgrade
+                    - helm_rollback
+                    - helm_uninstall
+                    - env_describe
+                    - env_endpoints
+                    - env_reset
+                    - env_delete
+                    - env_expose
+                    - shell_exec
+                    - process_start
+                    - process_list
+                    - process_stop
+                    - service_logs
+                    - file_list
+                    - file_read
+                    - file_write
+                    - browser_navigate
+                    - browser_click
+                    - browser_type
+                    - browser_snapshot
+                    - browser_screenshot
+                    - browser_console
+                    - browser_network
+                    - browser_eval
+                    - middleware_status
+                    - middleware_query
+                    - middleware_reset_seed
+                    - middleware_mount
                     type: string
                 required:
                 - at

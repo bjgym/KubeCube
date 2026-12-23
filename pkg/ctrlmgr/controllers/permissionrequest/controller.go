@@ -52,11 +52,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
+	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 const (
@@ -86,6 +89,12 @@ const (
 	// environment is not recorded yet. It says the bar is not decided rather
 	// than saying it is zero.
 	unobservedGroupMessage = "资源组的环境尚未被观测到，审批人数无法确定；组控制器记录后会重新评估"
+
+	// unobservedScopeRequeue is how long a tenant or project request waits for
+	// its scope's namespace set to be observable. The scope object's labels are
+	// already readable when it exists, so this is the wait for its namespaces
+	// and is short.
+	unobservedScopeRequeue = 10 * time.Second
 )
 
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=permissionrequests,verbs=get;list;watch;update;patch
@@ -102,7 +111,28 @@ type Reconciler struct {
 	// Now is the clock the request's TTL is compared against. A nil one means
 	// time.Now.
 	Now func() time.Time
+
+	// ScopeFacts reads the live boundary and environment of a tenant or project
+	// scope. A nil one reads the platform's own objects, which is what
+	// production runs with; a test supplies a fixture so the decision's shape
+	// needs no cluster.
+	ScopeFacts ScopeFactsFunc
 }
+
+// ScopeFacts is what a tenant or project session's scope resolves to: the
+// namespaces the scope owns, and where it sits.
+//
+// Both halves are needed together. The namespaces are the boundary a temporary
+// read grant must not leave, and the environment is the bar a reviewer is asked
+// for; reading them apart would let a record be decided at one and checked
+// against the other.
+type ScopeFacts struct {
+	Namespaces  []string
+	Environment appv1.Environment
+}
+
+// ScopeFactsFunc reads the facts of one tenant or project scope.
+type ScopeFactsFunc func(ctx context.Context, session *appv1.AgentSession) (ScopeFacts, error)
 
 // Reconcile advances one request as far as the rules allow.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -133,31 +163,32 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		})
 	}
 
-	group := r.groupOf(ctx, session)
-	environment, observed := groupEnvironment(group)
-
-	// The bar is what a reviewer is asked for. A group whose environment has not
-	// been observed yet is not a production group: the bar derived from it would
-	// be a guess, and a dev request held at production's two reviewers is one
-	// nobody will ever approve, because dev asks for nobody and so no approval
-	// will ever come to move it. The record waits rather than deciding on a
-	// guess, and the wait is bounded because the group controller writes that
-	// field on its own resync.
-	if !observed {
-		// Pending with an explicit reason rather than an empty bar: a reviewer
-		// reading zero approvers would take it for "nobody has to approve this",
-		// which is the opposite of what an unobserved group means.
-		if err := r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
-			status.Requester = session.Spec.Owner.User
-			status.Phase = appv1.PermissionRequestPhasePending
-			status.Message = unobservedGroupMessage
-		}); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: unobservedGroupRequeue}, nil
+	// The bar is what a reviewer is asked for, and it is read from the scope the
+	// session is really bound to rather than from its legacy groupRef. A
+	// resource-group session reads it from its group's environment. A tenant or
+	// project session has no group at all, so a groupRef-shaped read would answer
+	// "no group" forever and hold every such request Pending; instead the bar
+	// comes from the environment of the object the session is scoped to, and the
+	// requested namespaces have to stay inside that scope. A pass that cannot
+	// read that yet holds the record with an explicit reason instead of deciding
+	// at a guessed bar.
+	approval, held, err := r.approvalFor(ctx, request, session)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-
-	approval := resourcegroup.ApprovalFor(environment)
+	if held != nil {
+		// A TTL that already ran out outranks any wait: the request is over, and
+		// holding it would keep re-evaluating a record that can no longer be
+		// granted however long the scope stays unreadable.
+		if expired(request, r.now()) {
+			return ctrl.Result{}, r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
+				status.Requester = session.Spec.Owner.User
+				status.Phase = appv1.PermissionRequestPhaseExpired
+				status.Message = expiredMessage
+			})
+		}
+		return r.holdRequest(ctx, request, session, held)
+	}
 
 	now := r.now()
 
@@ -192,7 +223,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		})
 	}
 
-	approvers := countedApprovers(request.Status.Approvals, request.Status.Requester, approval.Separated)
+	// The requester is the session's owner, read from the session rather than
+	// from the record. The record's own field is written by this pass, so on a
+	// first reconcile it is still empty; counting against an empty requester
+	// would let the requester's own approval count as somebody else's, which
+	// silently lowers every staging and production bar by one.
+	requester := requesterOf(request, session)
+
+	approvers := countedApprovers(request.Status.Approvals, requester, approval.Separated)
 	if len(approvers) < approval.Approvers {
 		// Still under review: the identity fields are still worth recording, so a
 		// reviewer can see who asked and how many people the request needs.
@@ -260,13 +298,285 @@ func (r *Reconciler) now() time.Time {
 	return time.Now()
 }
 
+// hold is what a pass does instead of deciding: it names the phase to write, the
+// message a reviewer reads, and how soon the record is looked at again.
+//
+// A zero requeue is a terminal decision: nothing will change it, and the pass is
+// ending the request rather than waiting for a fact that may arrive.
+type hold struct {
+	phase   appv1.PermissionRequestPhase
+	message string
+	requeue time.Duration
+}
+
+// approvalFor reads the bar this request is held at, from the scope the session
+// is really bound to.
+//
+// The scope decides how the bar is read, because the two kinds of session record
+// their environment in different places:
+//
+//   - a resource-group session reads it from its group's observed environment,
+//     which the group controller derives from where the group lives;
+//   - a tenant or project session has no group at all, and its environment is
+//     read from the scope object's own labels. It never falls back to a group
+//     reference the session does not carry.
+//
+// The second answer is a decision to make instead of an approval: a scope that
+// cannot be read yet holds the request rather than deciding it at a guessed bar,
+// and a request that names a namespace outside its scope is ended rather than
+// waited on, because waiting cannot bring a temporary read grant inside a
+// boundary the platform will never grant.
+func (r *Reconciler) approvalFor(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession) (resourcegroup.Approval, *hold, error) {
+	scope, _ := session.EffectiveScope()
+
+	switch scope.Kind {
+	case appv1.SessionScopeKindResourceGroup, "":
+		return r.groupApprovalFor(ctx, session)
+
+	case appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject:
+		return r.scopedApprovalFor(ctx, request, session, scope)
+
+	default:
+		return resourcegroup.Approval{}, &hold{
+			phase:   appv1.PermissionRequestPhaseRejected,
+			message: fmt.Sprintf("the session scope kind %q is not one the platform knows, so no bar can be read for it", scope.Kind),
+		}, nil
+	}
+}
+
+// groupApprovalFor is the resource-group bar: the group's observed environment.
+//
+// A group whose environment has not been observed yet is not a production group:
+// the bar derived from it would be a guess, and a dev request held at
+// production's two reviewers is one nobody will ever approve, because dev asks
+// for nobody and so no approval will ever come to move it. The record waits
+// rather than deciding on a guess, and the wait is bounded because the group
+// controller writes that field on its own resync.
+func (r *Reconciler) groupApprovalFor(ctx context.Context, session *appv1.AgentSession) (resourcegroup.Approval, *hold, error) {
+	// A legacy session that carries neither a scope nor a group has no boundary
+	// at all: there is no object whose environment could bound it, so the
+	// request is ended rather than left waiting for a group that will never be
+	// named.
+	scope, _ := session.EffectiveScope()
+	if scope.Ref.Name == "" {
+		return resourcegroup.Approval{}, &hold{
+			phase:   appv1.PermissionRequestPhaseRejected,
+			message: "the session names no resource group, so a temporary read grant has no boundary to be held at",
+		}, nil
+	}
+
+	group := r.groupOf(ctx, session)
+	environment, observed := groupEnvironment(group)
+	if !observed {
+		// Pending with an explicit reason rather than an empty bar: a reviewer
+		// reading zero approvers would take it for "nobody has to approve this",
+		// which is the opposite of what an unobserved group means.
+		return resourcegroup.Approval{}, &hold{
+			phase:   appv1.PermissionRequestPhasePending,
+			message: unobservedGroupMessage,
+			requeue: unobservedGroupRequeue,
+		}, nil
+	}
+
+	return resourcegroup.PermissionApprovalFor(environment), nil, nil
+}
+
+// scopedApprovalFor is the tenant or project bar, and the cross-scope boundary.
+//
+// It is the reason a tenant or project session needs no resource group: its
+// environment is read from the scope object, and its namespace set is the live
+// set that same scope logs and reads within. A request is therefore approved
+// only when every namespace it names belongs to that set. A namespace outside it
+// may sit in another tenant, another project or another cluster, and a temporary
+// read grant must never cross that line - so the request is rejected rather
+// than held, because no later observation can bring a foreign namespace inside.
+func (r *Reconciler) scopedApprovalFor(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession, scope appv1.SessionScope) (resourcegroup.Approval, *hold, error) {
+	facts := r.ScopeFacts
+	if facts == nil {
+		facts = readScopeFacts
+	}
+
+	state, err := facts(ctx, session)
+	if err != nil {
+		// The scope could not be read, so neither its environment nor its
+		// namespace set is known. The record waits rather than deciding: a read
+		// failure must never widen a request, and it must never end one either.
+		clog.Info("permissionrequest: the %s scope %s of session %s/%s could not be read: %v",
+			scope.Kind, scope.Ref.Name, session.Namespace, session.Name, err)
+		return resourcegroup.Approval{}, &hold{
+			phase:   appv1.PermissionRequestPhasePending,
+			message: fmt.Sprintf("the %s scope %q could not be read yet, so its environment and boundary are unknown; the request is re-evaluated", scope.Kind, scope.Ref.Name),
+			requeue: unobservedScopeRequeue,
+		}, nil
+	}
+
+	// A scope that resolves to no namespace is not a scope that allows
+	// everything: its namespace records have not been observed yet, and a grant
+	// written on that answer would name an unbounded set.
+	if len(state.Namespaces) == 0 {
+		return resourcegroup.Approval{}, &hold{
+			phase:   appv1.PermissionRequestPhasePending,
+			message: fmt.Sprintf("the %s scope %q resolves to no namespace yet, so a temporary read grant has no boundary", scope.Kind, scope.Ref.Name),
+			requeue: unobservedScopeRequeue,
+		}, nil
+	}
+
+	allowed := make(map[string]bool, len(state.Namespaces))
+	for _, namespace := range state.Namespaces {
+		allowed[namespace] = true
+	}
+	for _, namespace := range request.Spec.Namespaces {
+		if allowed[namespace] {
+			continue
+		}
+		return resourcegroup.Approval{}, &hold{
+			phase: appv1.PermissionRequestPhaseRejected,
+			message: fmt.Sprintf("the namespace %q is outside the session's %s scope %q: a temporary read grant never crosses a tenant, a project or a cluster boundary",
+				namespace, scope.Kind, scope.Ref.Name),
+		}, nil
+	}
+	for _, object := range request.Spec.Target.Objects {
+		if object.Namespace == "" || allowed[object.Namespace] {
+			continue
+		}
+		return resourcegroup.Approval{}, &hold{
+			phase: appv1.PermissionRequestPhaseRejected,
+			message: fmt.Sprintf("the object %s %s/%s is outside the session's %s scope %q",
+				object.Kind, object.Namespace, object.Name, scope.Kind, scope.Ref.Name),
+		}, nil
+	}
+
+	return resourcegroup.PermissionApprovalFor(state.Environment), nil, nil
+}
+
+// holdRequest writes a held request and answers how soon it is looked at again.
+// The requester is recorded even on the way to a rejection, because a reviewer
+// reads who asked before reading why the record ended.
+func (r *Reconciler) holdRequest(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession, held *hold) (ctrl.Result, error) {
+	if err := r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
+		status.Requester = session.Spec.Owner.User
+		status.Phase = held.phase
+		status.Message = held.message
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: held.requeue}, nil
+}
+
+// readScopeFacts reads the live boundary and environment of a tenant or project
+// scope.
+//
+// The namespace set comes from permission.Loader, which is the same resolver the
+// session's own reads and the API's submission boundary use: a request approved
+// against one set and executed against another would be a boundary with a door
+// beside it. Its authorizations are passed empty because only its namespace
+// resolution is being asked for.
+//
+// The environment is the scope object's own labels, read through the same
+// derivation every other place uses, including its default to production. A
+// tenant or project object that cannot be read is reported as an error so the
+// caller holds the record: an unreadable scope is not a production scope, and it
+// is not a dev one either.
+func readScopeFacts(ctx context.Context, session *appv1.AgentSession) (ScopeFacts, error) {
+	effective, _ := session.EffectiveScope()
+
+	// Both halves below read the platform's own cluster. Without a client the
+	// loader dereferences a nil manager rather than answering badly, so the
+	// absence is reported as the read failure it is and the caller holds the
+	// record.
+	if !clients.Ready() {
+		return ScopeFacts{}, fmt.Errorf("the platform's clients are not initialised, so the %s scope cannot be read", effective.Kind)
+	}
+
+	loader := permission.Loader{
+		Authorizations: func(context.Context, string) ([]appv1.AgentPermission, error) {
+			return nil, nil
+		},
+	}
+	resolver, err := loader.Resolve(ctx, session)
+	if err != nil {
+		return ScopeFacts{}, fmt.Errorf("resolving the %s scope: %w", effective.Kind, err)
+	}
+	set, ok := resolver.(permission.Set)
+	if !ok {
+		return ScopeFacts{}, fmt.Errorf("the %s scope resolved to no boundary", effective.Kind)
+	}
+
+	labels, err := scopeLabelsOf(ctx, effective)
+	if err != nil {
+		return ScopeFacts{}, err
+	}
+
+	return ScopeFacts{
+		Namespaces:  set.Namespaces,
+		Environment: resourcegroup.DeriveEnvironment(labels),
+	}, nil
+}
+
+// scopeLabelsOf reads the labels of the tenant or project object a session is
+// scoped to. The object is read by name and its identity is confirmed against
+// the scope's immutable UID, because a name can be deleted and recreated and the
+// new object is not this session's scope.
+func scopeLabelsOf(ctx context.Context, scope appv1.SessionScope) (map[string]string, error) {
+	if !clients.Ready() {
+		return nil, fmt.Errorf("the platform's clients are not initialised, so the %s scope cannot be read", scope.Kind)
+	}
+	kube := clients.Interface().Kubernetes(constants.LocalCluster)
+	if kube == nil {
+		return nil, fmt.Errorf("the platform's own cluster has no client")
+	}
+	pivot := kube.Direct()
+	if pivot == nil {
+		return nil, fmt.Errorf("the platform's own cluster has no direct client")
+	}
+
+	var object metav1.Object
+	switch scope.Kind {
+	case appv1.SessionScopeKindTenant:
+		tenant := &tenantv1.Tenant{}
+		if err := pivot.Get(ctx, types.NamespacedName{Name: scope.Ref.Name}, tenant); err != nil {
+			return nil, fmt.Errorf("reading the tenant %q: %w", scope.Ref.Name, err)
+		}
+		object = tenant
+	case appv1.SessionScopeKindProject:
+		project := &tenantv1.Project{}
+		if err := pivot.Get(ctx, types.NamespacedName{Name: scope.Ref.Name}, project); err != nil {
+			return nil, fmt.Errorf("reading the project %q: %w", scope.Ref.Name, err)
+		}
+		object = project
+	default:
+		return nil, fmt.Errorf("the scope kind %q records no environment", scope.Kind)
+	}
+
+	if scope.Ref.UID != "" && string(object.GetUID()) != scope.Ref.UID {
+		return nil, fmt.Errorf("the %s %q has been replaced, and this session is bound to the object that held UID %s",
+			scope.Kind, scope.Ref.Name, scope.Ref.UID)
+	}
+	return object.GetLabels(), nil
+}
+
 // groupOf reads the group a session is scoped to. A group that cannot be read is
 // answered as no group, which takes production's approval count: a request is
 // never made easier to approve by a read failure.
 func (r *Reconciler) groupOf(ctx context.Context, session *appv1.AgentSession) *appv1.ResourceGroup {
-	ref := session.Spec.GroupRef
+	// The group is read through the effective scope, so a session that moved its
+	// identity into spec.scope while an old groupRef is still present resolves
+	// the same group the rest of the platform reads for it.
+	effective, _ := session.EffectiveScope()
+	ref := appv1.GroupRef{
+		Name:      effective.Ref.Name,
+		UID:       effective.Ref.UID,
+		Cluster:   effective.Ref.Cluster,
+		Namespace: effective.Ref.Namespace,
+	}
+
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = session.Namespace
+	}
+
 	group := &appv1.ResourceGroup{}
-	key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
+	key := types.NamespacedName{Namespace: namespace, Name: ref.Name}
 	if err := r.Get(ctx, key, group); err != nil {
 		return nil
 	}
@@ -370,11 +680,52 @@ func inForceFor(grant *appv1.AgentPermission, session *appv1.AgentSession) bool 
 	}
 	switch grant.Spec.Source {
 	case appv1.PermissionSourceBaseline:
-		return grant.Spec.GroupRef != nil && grant.Spec.GroupRef.UID == session.Spec.GroupRef.UID
+		// A baseline belongs to a group, so it can only be in force for a session
+		// that is itself group-scoped. A tenant or project session carries no
+		// groupRef, and comparing two empty UIDs would otherwise read every group
+		// baseline as belonging to every such session.
+		return session.Spec.GroupRef.UID != "" && grant.Spec.GroupRef != nil &&
+			grant.Spec.GroupRef.UID == session.Spec.GroupRef.UID
 	case appv1.PermissionSourceManual, appv1.PermissionSourceRequest, "":
 		return grant.Spec.SessionRef != nil && grant.Spec.SessionRef.UID == string(session.UID)
 	default:
 		return false
+	}
+}
+
+// grantClusterOf is the cluster an approval's authorization names.
+//
+// It reads the session's effective scope rather than its legacy groupRef, because
+// a tenant or project session carries no group at all and a grant written with an
+// empty cluster would be refused by the admission rule that every authorization
+// says where its objects live. A resource-group session names its group's cluster;
+// a tenant or project scope records one only when the create request carried it,
+// and otherwise the platform's own cluster is named, which is where the namespace
+// set the scope resolves against is read.
+func grantClusterOf(session *appv1.AgentSession) (string, error) {
+	scope, _ := session.EffectiveScope()
+
+	cluster := scope.Ref.Cluster
+	if cluster == "" {
+		cluster = session.Spec.GroupRef.Cluster
+	}
+
+	switch scope.Kind {
+	case appv1.SessionScopeKindResourceGroup, "":
+		if cluster == "" {
+			return "", fmt.Errorf("the session %s/%s names no cluster, so an authorization for it would name no objects",
+				session.Namespace, session.Name)
+		}
+		return cluster, nil
+
+	case appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject:
+		if cluster == "" {
+			cluster = constants.LocalCluster
+		}
+		return cluster, nil
+
+	default:
+		return "", fmt.Errorf("the session scope kind %q is not one the platform knows", scope.Kind)
 	}
 }
 
@@ -387,6 +738,10 @@ func (r *Reconciler) grantFor(ctx context.Context, request *appv1.PermissionRequ
 	}
 
 	ttl := grantTTL(request, session, r.now())
+	cluster, err := grantClusterOf(session)
+	if err != nil {
+		return nil, err
+	}
 	grant := &appv1.AgentPermission{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      GrantName(request.Name),
@@ -394,7 +749,7 @@ func (r *Reconciler) grantFor(ctx context.Context, request *appv1.PermissionRequ
 			Labels:    map[string]string{requestLabelSessionUID: string(session.UID)},
 		},
 		Spec: appv1.AgentPermissionSpec{
-			Cluster: session.Spec.GroupRef.Cluster,
+			Cluster: cluster,
 			SessionRef: &appv1.ObjectRef{
 				Namespace: session.Namespace,
 				Name:      session.Name,
@@ -530,6 +885,21 @@ func expired(request *appv1.PermissionRequest, now time.Time) bool {
 		return false
 	}
 	return !now.Before(request.CreationTimestamp.Add(request.Spec.TTL.Duration))
+}
+
+// requesterOf is who asked: the session's owner.
+//
+// The session is the authority, not the recorded status field. The status field
+// is written by this controller, so a request that has not yet been through a
+// pass carries none, and a controller that counted against it would read "the
+// requester approved their own request" as an approval by somebody else. The
+// recorded value is used only when the session somehow names no owner, because
+// then it is the only identity left.
+func requesterOf(request *appv1.PermissionRequest, session *appv1.AgentSession) string {
+	if session != nil && session.Spec.Owner.User != "" {
+		return session.Spec.Owner.User
+	}
+	return request.Status.Requester
 }
 
 // countedApprovers is the people whose approval counts, which is not the same as

@@ -159,7 +159,7 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
-		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised()}})}
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised(session)}})}
 
 	case "tools/call":
 		return s.call(ctx, session, req)
@@ -285,11 +285,20 @@ func errorResult(err error) map[string]interface{} {
 	return toolResult(string(encoded), true)
 }
 
-func (s *Server) advertised() []map[string]interface{} {
+// advertised is the tools/list answer for one session. A session that was
+// established sees only the tools its allowlist, mode, scope and capabilities
+// allow; the zero session keeps the whole catalogue for the local-only test
+// surface, while a deployment always resolves a session before this point.
+func (s *Server) advertised(session Session) []map[string]interface{} {
 	tools := Catalogue()
 
 	out := make([]map[string]interface{}, 0, len(tools))
 	for _, tool := range tools {
+		if session.UID != "" || session.Scoped {
+			if err := session.Authorize(tool); err != nil {
+				continue
+			}
+		}
 		out = append(out, map[string]interface{}{
 			"name":        tool.Name,
 			"description": tool.Description,

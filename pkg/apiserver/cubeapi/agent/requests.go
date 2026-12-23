@@ -30,6 +30,7 @@ SOFTWARE.
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
@@ -156,7 +158,7 @@ func createPermissionRequest(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the request could not be read: %s", err.Error())
 		return
 	}
-	if err := validatePermissionRequest(session, submission); err != nil {
+	if err := validatePermissionRequest(c.Request.Context(), session, submission); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
@@ -233,7 +235,7 @@ func createPermissionRequest(c *gin.Context) {
 // would be a request for the whole cluster, a write tool is never granted by this
 // path, and a reason is what an approver decides on. A request the platform
 // cannot describe is not one a person should be asked to decide.
-func validatePermissionRequest(session appv1.AgentSession, submission *permissionRequestSubmission) error {
+func validatePermissionRequest(ctx context.Context, session appv1.AgentSession, submission *permissionRequestSubmission) error {
 	if strings.TrimSpace(submission.Reason) == "" {
 		return fmt.Errorf("a permission request needs a reason, because that is what an approver decides on")
 	}
@@ -267,7 +269,168 @@ func validatePermissionRequest(session appv1.AgentSession, submission *permissio
 		}
 	}
 
+	return validatePermissionRequestBoundary(ctx, &session, submission)
+}
+
+// validatePermissionRequestBoundary keeps a temporary read request inside the
+// session's own scope and selection.
+//
+// A tenant or project session has no resource-group reference; its boundary is
+// the live set of namespaces that scope owns, resolved from the same scope
+// facts every read uses. An explicit selection is narrower still: a request may
+// name only the objects it selected, and an empty object list is not read as
+// "all selected objects".
+func validatePermissionRequestBoundary(ctx context.Context, session *appv1.AgentSession, submission *permissionRequestSubmission) error {
+	if session == nil || submission == nil {
+		return fmt.Errorf("a permission request needs a session and a target")
+	}
+	allowed, err := permissionRequestNamespaces(ctx, session)
+	if err != nil {
+		return err
+	}
+	if len(allowed) == 0 {
+		return fmt.Errorf("the session's scope resolves to no namespace, so there is nothing a request may ask for")
+	}
+	for _, namespace := range submission.Namespaces {
+		if !allowed[namespace] {
+			return fmt.Errorf("the namespace %q is outside the session's scope", namespace)
+		}
+	}
+	for _, object := range submission.Target.Objects {
+		if object.Namespace != "" && !allowed[object.Namespace] {
+			return fmt.Errorf("the object %s %s/%s is outside the session's scope", object.Kind, object.Namespace, object.Name)
+		}
+	}
+	if err := validatePermissionRequestSelection(session, submission.Target); err != nil {
+		return err
+	}
+
+	// A new scoped session names the capability families it may use. A request
+	// for a tool outside those families would be granted by nobody who can
+	// execute it, so it is refused at submission. A legacy session has no
+	// capability list and keeps its tool-only rule.
+	if sessionUsesExplicitScope(session) {
+		effective, _ := session.EffectiveScope()
+		for _, tool := range submission.Tools {
+			capability, known := permscope.ToolCapability(tool)
+			if !known {
+				return fmt.Errorf("the tool %s names no capability", tool)
+			}
+			if !permscope.ScopeAllowsTool(permscope.Kind(effective.Kind), tool) {
+				return fmt.Errorf("a %s session cannot use the tool %s", effective.Kind, tool)
+			}
+			if capability != "" && !sessionHasCapability(session.Spec.Capabilities, capability) {
+				return fmt.Errorf("the tool %s needs the %s capability, which this session does not carry", tool, capability)
+			}
+		}
+	}
 	return nil
+}
+
+// permissionRequestNamespaces is the live namespace boundary of one session.
+// A tenant or project scope resolves its namespaces through the shared scope
+// resolver; a resource-group scope has the one group namespace.
+func permissionRequestNamespaces(ctx context.Context, session *appv1.AgentSession) (map[string]bool, error) {
+	effective, explicit := session.EffectiveScope()
+	if explicit && effective.Kind != appv1.SessionScopeKindResourceGroup {
+		loader := permission.Loader{Authorizations: func(context.Context, string) ([]appv1.AgentPermission, error) {
+			return nil, nil
+		}}
+		resolver, err := loader.Resolve(ctx, session)
+		if err != nil {
+			return nil, fmt.Errorf("resolving the session's scope: %w", err)
+		}
+		set, ok := resolver.(permission.Set)
+		if !ok {
+			return nil, fmt.Errorf("the session's scope could not be resolved")
+		}
+		allowed := make(map[string]bool, len(set.Namespaces))
+		for _, namespace := range set.Namespaces {
+			allowed[namespace] = true
+		}
+		return allowed, nil
+	}
+	namespace := sessionAuthNamespace(session)
+	if namespace == "" {
+		return nil, fmt.Errorf("the session names no namespace, so a request has no boundary")
+	}
+	return map[string]bool{namespace: true}, nil
+}
+
+// validatePermissionRequestSelection enforces the session's explicit resource
+// range. A request may only name selected objects; a kind- or namespace-wide
+// ask cannot be proven to stay inside the selection and is refused.
+func validatePermissionRequestSelection(session *appv1.AgentSession, target appv1.PermissionTarget) error {
+	if session == nil || session.Spec.Selection == nil {
+		return nil
+	}
+	selection := session.Spec.Selection
+	switch selection.Mode {
+	case "", appv1.SessionSelectionModeAll, "Inherit":
+		return nil
+	case appv1.SessionSelectionModeExplicit:
+		if len(target.Objects) == 0 {
+			return fmt.Errorf("this session's explicit selection allows requesting only the selected objects, and the request names none")
+		}
+		for _, object := range target.Objects {
+			if !requestedObjectSelected(object, selection.Resources) {
+				return fmt.Errorf("the requested object %s %s/%s is outside the session's explicit selection",
+					object.Kind, object.Namespace, object.Name)
+			}
+		}
+		return nil
+	case appv1.SessionSelectionModeDynamic:
+		// A dynamic selection is a predicate over live labels; the session's own
+		// decision still applies it before any grant, so a request can only ask
+		// within the namespace boundary checked above.
+		return nil
+	default:
+		return fmt.Errorf("the session's selection mode %q is not understood", selection.Mode)
+	}
+}
+
+// requestedObjectSelected reports whether one requested object is the object a
+// selection names. A UID, when either side states it, has to agree; the type,
+// namespace and name identify it otherwise.
+func requestedObjectSelected(requested appv1.TargetObject, selected []appv1.TargetObject) bool {
+	for _, candidate := range selected {
+		if candidate.Name != "" && requested.Name != candidate.Name {
+			continue
+		}
+		if candidate.Namespace != "" && requested.Namespace != candidate.Namespace {
+			continue
+		}
+		if candidate.Kind != "" && requested.Kind != candidate.Kind {
+			continue
+		}
+		if candidate.APIVersion != "" && requested.APIVersion != "" && candidate.APIVersion != requested.APIVersion {
+			continue
+		}
+		if candidate.UID != "" && requested.UID != "" && candidate.UID != requested.UID {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// sessionUsesExplicitScope mirrors scope.FactsOf: a session that named a scope,
+// selection or capability is governed by the three-level model.
+func sessionUsesExplicitScope(session *appv1.AgentSession) bool {
+	if session == nil {
+		return false
+	}
+	return session.Spec.Scope != nil || session.Spec.Selection != nil || len(session.Spec.Capabilities) > 0
+}
+
+// sessionHasCapability reports whether a scoped session carries one capability.
+func sessionHasCapability(capabilities []appv1.SessionCapability, want permscope.Capability) bool {
+	for _, capability := range capabilities {
+		if permscope.Capability(capability) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // listAgentRequests answers the requests this session has left behind.

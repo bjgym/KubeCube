@@ -530,7 +530,7 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 		result.Message = "TARGET_CHANGED: the target UID or resourceVersion no longer matches the approved request"
 		return result
 	}
-	if request.Status.DefaultApproval != nil {
+	if request.Status.DefaultApproval != nil && request.Spec.GroupRef.UID != "" {
 		memberOfGroup, err := objectIsGroupMember(ctx, target.Cluster, request.Spec.GroupRef.UID, object)
 		if err != nil {
 			result.Message = "TARGET_CHANGED: checking the default-approved target's group membership failed: " + err.Error()

@@ -33,6 +33,8 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
 
@@ -76,6 +78,55 @@ func TestResolve(t *testing.T) {
 	}
 }
 
+// A sandbox can expire while the session lives. Losing or replacing it clears
+// only sandbox authority; non-sandbox capabilities and the session TTL stay.
+func TestSandboxLossKeepsTheSessionAndRefusesOldSandboxWrites(t *testing.T) {
+	session := readyAgentSession()
+	established := establishedFrom(t, session)
+
+	session.Status.SandboxNamespaceUID = ""
+	resolved, err := Resolve(session, established)
+	if err != nil {
+		t.Fatalf("Resolve after sandbox expiry: %v", err)
+	}
+	if err := resolved.Authorize(mustTool(t, "describe_group")); err != nil {
+		t.Errorf("describe_group after sandbox expiry = %v, want the session capability to remain", err)
+	}
+	if err := resolved.Authorize(mustTool(t, "sandbox_apply")); err == nil {
+		t.Error("sandbox_apply after sandbox expiry = nil, want a refusal")
+	}
+
+	session.Status.SandboxNamespaceUID = "new-sandbox-uid"
+	resolved, err = Resolve(session, established)
+	if err != nil {
+		t.Fatalf("Resolve after sandbox replacement: %v", err)
+	}
+	if resolved.SandboxNamespaceUID != "" {
+		t.Errorf("the old token resolved to sandbox %q, want no sandbox authority", resolved.SandboxNamespaceUID)
+	}
+	if err := resolved.Authorize(mustTool(t, "sandbox_apply")); err == nil {
+		t.Error("sandbox_apply on a new sandbox = nil, want the old token refused")
+	}
+	if err := resolved.Authorize(mustTool(t, "describe_group")); err != nil {
+		t.Errorf("describe_group after sandbox replacement = %v, want it allowed", err)
+	}
+
+	session = readyAgentSession()
+	established = establishedFrom(t, session)
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	session.Status.SandboxExpiresAt = &past
+	resolved, err = Resolve(session, established)
+	if err != nil {
+		t.Fatalf("Resolve after sandbox deadline: %v", err)
+	}
+	if err := resolved.Authorize(mustTool(t, "describe_group")); err != nil {
+		t.Errorf("describe_group after the sandbox deadline = %v, want the session to remain", err)
+	}
+	if err := resolved.Authorize(mustTool(t, "sandbox_apply")); err == nil {
+		t.Error("sandbox_apply after the sandbox deadline = nil, want a refusal")
+	}
+}
+
 func TestResolveRefuses(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -104,10 +155,6 @@ func TestResolveRefuses(t *testing.T) {
 		{
 			name:   "a session moved to another group",
 			change: func(s *appv1.AgentSession) { s.Spec.GroupRef.UID = "another-group-uid" },
-		},
-		{
-			name:   "a session whose sandbox was replaced",
-			change: func(s *appv1.AgentSession) { s.Status.SandboxNamespaceUID = "another-namespace-uid" },
 		},
 		{
 			name:   "a session whose uid changed",

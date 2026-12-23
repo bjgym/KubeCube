@@ -102,7 +102,12 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 			return
 		}
 
-		resolved, err := mcp.Resolve(session, established)
+		facts, err := SessionFacts(session)
+		if err != nil {
+			refuse(c)
+			return
+		}
+		resolved, err := mcp.ResolveWith(session, established, facts)
 		if err != nil {
 			refuse(c)
 			return
@@ -128,7 +133,7 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 		// source is what keeps a person, a session and a decision from being
 		// told three different things about one group; the label-only default
 		// listed what the group held while refusing to read half of it.
-		resolver, err := (permission.Loader{Objects: objects, Group: groups}).Resolve(c.Request.Context(), session)
+		resolver, err := (permission.Loader{Objects: objects, Group: groups, Facts: FactsOf}).Resolve(c.Request.Context(), session)
 		if err != nil {
 			// The authorizations could not be read. Refusing is the only safe
 			// answer: an empty set would look like "nothing was granted", which

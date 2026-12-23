@@ -54,6 +54,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
@@ -690,7 +691,11 @@ func signAISessionToken(c *gin.Context, session *appv1.AgentSession, ttl time.Du
 		expiresAt := metav1.NewTime(now.Add(ttl))
 		session.Status.ExpiresAt = &expiresAt
 	}
-	claims, err := mcp.SessionClaimsOf(session, jti, now)
+	facts, err := agentmw.SessionFacts(session)
+	if err != nil {
+		return "", session, fmt.Errorf("the session cannot be issued a token yet: %w", err)
+	}
+	claims, err := mcp.SessionClaimsOfWith(session, jti, now, facts)
 	if err != nil {
 		return "", session, fmt.Errorf("the session cannot be issued a token yet: %w", err)
 	}

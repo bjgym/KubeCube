@@ -22,6 +22,9 @@ spec:
     - jsonPath: .spec.groupRef.name
       name: Group
       type: string
+    - jsonPath: .spec.source
+      name: Source
+      type: string
     - jsonPath: .spec.sessionRef.name
       name: Session
       type: string
@@ -57,8 +60,8 @@ spec:
                   a replay.
                 type: string
               changeSet:
-                description: ChangeSet is the validated set of manifests a session
-                  proposes to land.
+                description: ChangeSet is the sandbox change set for a Sandbox change.
+                  It is absent for a source that has its own trusted content reference.
                 properties:
                   configMapRef:
                     description: ConfigMapRef names the ConfigMap in that namespace
@@ -85,6 +88,15 @@ spec:
                 - digest
                 - namespace
                 type: object
+              environment:
+                description: Environment is the deployment level the change target
+                  sits in, recorded so a request outside a group can still resolve
+                  its approval level.
+                enum:
+                - prod
+                - staging
+                - dev
+                type: string
               evidence:
                 description: "Evidence is what the session proved before asking a
                   human to land a change. \n It is bound to one change set: the digest
@@ -92,8 +104,64 @@ spec:
                   what stops a reviewer approving one set of manifests while reading
                   the checks for another."
                 properties:
+                  changeRef:
+                    description: ChangeRef names the trusted change content for a
+                      source that has no sandbox change set, such as a Helm render
+                      or a server-generated tenant/project proposal.
+                    properties:
+                      name:
+                        description: Name of the object.
+                        type: string
+                      namespace:
+                        description: Namespace the object lives in.
+                        type: string
+                      uid:
+                        description: UID of the object.
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - uid
+                    type: object
+                  checks:
+                    items:
+                      description: EvidenceCheck is one named validation check outside
+                        the sandbox's fixed four (dry run, policy, quota, smoke test).
+                        A Helm render check or a server-side schema check is recorded
+                        here rather than being forced into a field it does not mean.
+                      properties:
+                        digest:
+                          description: Digest binds the check to the content it examined.
+                          type: string
+                        message:
+                          description: Message is a short human-readable result.
+                          type: string
+                        name:
+                          type: string
+                        result:
+                          description: "EvidenceResult is the outcome of one check
+                            the platform ran while a change was being prepared. \n
+                            It is a closed set rather than a free string because the
+                            rules that read it have to tell \"failed\" from \"never
+                            run\": a field nobody filled in would otherwise read as
+                            success, and a reviewer would approve something nothing
+                            checked."
+                          enum:
+                          - passed
+                          - failed
+                          - not-run
+                          type: string
+                        source:
+                          description: Source is where the check ran, for example
+                            "helm-render" or "api-server".
+                          type: string
+                      required:
+                      - name
+                      - result
+                      type: object
+                    type: array
                   digest:
-                    description: Digest must equal ChangeSet.Digest.
+                    description: Digest must equal ChangeSet.Digest for sandbox evidence.
                     type: string
                   dryRun:
                     description: "EvidenceResult is the outcome of one check the platform
@@ -107,6 +175,298 @@ spec:
                     - failed
                     - not-run
                     type: string
+                  helm:
+                    description: HelmEvidence is the evidence a Helm change carries
+                      before it can become a change request. The current and desired
+                      object sets make an out-of-scope or forbidden object visible
+                      before approval, and hooks are recorded separately because Helm
+                      hooks can outlive the release.
+                    properties:
+                      added:
+                        description: Added are objects the next revision creates.
+                        items:
+                          description: ChangeTarget is one complete object a change
+                            would touch. It carries the cluster as well as the object
+                            identity because a change may cross namespaces and a Helm
+                            release may own cluster-scoped objects.
+                          properties:
+                            apiVersion:
+                              type: string
+                            cluster:
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            operation:
+                              description: Operation is create, update or delete.
+                              enum:
+                              - create
+                              - update
+                              - delete
+                              type: string
+                            uid:
+                              description: UID is the current object identity for
+                                an update or delete. It is empty for a create.
+                              type: string
+                          required:
+                          - apiVersion
+                          - cluster
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                      current:
+                        description: Current is the set of objects the release currently
+                          owns.
+                        items:
+                          description: ChangeTarget is one complete object a change
+                            would touch. It carries the cluster as well as the object
+                            identity because a change may cross namespaces and a Helm
+                            release may own cluster-scoped objects.
+                          properties:
+                            apiVersion:
+                              type: string
+                            cluster:
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            operation:
+                              description: Operation is create, update or delete.
+                              enum:
+                              - create
+                              - update
+                              - delete
+                              type: string
+                            uid:
+                              description: UID is the current object identity for
+                                an update or delete. It is empty for a create.
+                              type: string
+                          required:
+                          - apiVersion
+                          - cluster
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                      desired:
+                        description: Desired is the set of objects the next revision
+                          would own.
+                        items:
+                          description: ChangeTarget is one complete object a change
+                            would touch. It carries the cluster as well as the object
+                            identity because a change may cross namespaces and a Helm
+                            release may own cluster-scoped objects.
+                          properties:
+                            apiVersion:
+                              type: string
+                            cluster:
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            operation:
+                              description: Operation is create, update or delete.
+                              enum:
+                              - create
+                              - update
+                              - delete
+                              type: string
+                            uid:
+                              description: UID is the current object identity for
+                                an update or delete. It is empty for a create.
+                              type: string
+                          required:
+                          - apiVersion
+                          - cluster
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                      digest:
+                        description: Digest is the digest of the rendered revision
+                          the evidence describes.
+                        type: string
+                      hooks:
+                        description: Hooks are objects Helm hooks would create or
+                          change outside the release.
+                        items:
+                          description: ChangeTarget is one complete object a change
+                            would touch. It carries the cluster as well as the object
+                            identity because a change may cross namespaces and a Helm
+                            release may own cluster-scoped objects.
+                          properties:
+                            apiVersion:
+                              type: string
+                            cluster:
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            operation:
+                              description: Operation is create, update or delete.
+                              enum:
+                              - create
+                              - update
+                              - delete
+                              type: string
+                            uid:
+                              description: UID is the current object identity for
+                                an update or delete. It is empty for a create.
+                              type: string
+                          required:
+                          - apiVersion
+                          - cluster
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                      modified:
+                        description: Modified are objects the next revision changes.
+                        items:
+                          description: ChangeTarget is one complete object a change
+                            would touch. It carries the cluster as well as the object
+                            identity because a change may cross namespaces and a Helm
+                            release may own cluster-scoped objects.
+                          properties:
+                            apiVersion:
+                              type: string
+                            cluster:
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            operation:
+                              description: Operation is create, update or delete.
+                              enum:
+                              - create
+                              - update
+                              - delete
+                              type: string
+                            uid:
+                              description: UID is the current object identity for
+                                an update or delete. It is empty for a create.
+                              type: string
+                          required:
+                          - apiVersion
+                          - cluster
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                      release:
+                        description: Release is the release binding the change belongs
+                          to.
+                        properties:
+                          chartVersion:
+                            description: ChartVersion is the chart version currently
+                              installed.
+                            type: string
+                          cluster:
+                            description: Cluster the release lives in.
+                            type: string
+                          name:
+                            description: Name of the release.
+                            type: string
+                          namespace:
+                            description: Namespace the release lives in.
+                            type: string
+                          resources:
+                            description: Resources is the set of objects the release
+                              currently manages. It is recorded so an upgrade or rollback
+                              can be checked against the group before the chart is
+                              rendered, including objects that are not members themselves.
+                            items:
+                              description: 'TargetObject names one object an authorization
+                                or a request is about. Unlike ObjectRef it carries
+                                the API version, because a kind alone does not identify
+                                a type: the same kind can exist in two API groups.'
+                              properties:
+                                apiVersion:
+                                  description: APIVersion is the fully qualified version,
+                                    for example apps/v1.
+                                  type: string
+                                kind:
+                                  description: Kind of the object.
+                                  type: string
+                                name:
+                                  description: Name of the object.
+                                  type: string
+                                namespace:
+                                  type: string
+                                uid:
+                                  description: UID pins the object across delete-and-recreate.
+                                    When set, the decision must match the current
+                                    object's UID as well as its name.
+                                  type: string
+                              type: object
+                            type: array
+                          revision:
+                            description: Revision is the release revision the binding
+                              was last confirmed against.
+                            type: integer
+                          uid:
+                            description: UID is the instance identity recorded when
+                              the binding was made. A release recreated with the same
+                              name is a different instance.
+                            type: string
+                        required:
+                        - cluster
+                        - name
+                        - namespace
+                        type: object
+                      removed:
+                        description: Removed are objects the next revision deletes.
+                        items:
+                          description: ChangeTarget is one complete object a change
+                            would touch. It carries the cluster as well as the object
+                            identity because a change may cross namespaces and a Helm
+                            release may own cluster-scoped objects.
+                          properties:
+                            apiVersion:
+                              type: string
+                            cluster:
+                              type: string
+                            kind:
+                              type: string
+                            name:
+                              type: string
+                            namespace:
+                              type: string
+                            operation:
+                              description: Operation is create, update or delete.
+                              enum:
+                              - create
+                              - update
+                              - delete
+                              type: string
+                            uid:
+                              description: UID is the current object identity for
+                                an update or delete. It is empty for a create.
+                              type: string
+                          required:
+                          - apiVersion
+                          - cluster
+                          - kind
+                          - name
+                          type: object
+                        type: array
+                    type: object
                   policy:
                     description: "EvidenceResult is the outcome of one check the platform
                       ran while a change was being prepared. \n It is a closed set
@@ -146,7 +506,8 @@ spec:
                         type: object
                     type: object
                   sandboxUID:
-                    description: SandboxUID must equal ChangeSet.SandboxUID.
+                    description: SandboxUID must equal ChangeSet.SandboxUID for sandbox
+                      evidence.
                     type: string
                   smokeTest:
                     description: "EvidenceResult is the outcome of one check the platform
@@ -160,12 +521,20 @@ spec:
                     - failed
                     - not-run
                     type: string
+                  source:
+                    description: Source is where this evidence was gathered. An empty
+                      value means the legacy sandbox evidence.
+                    enum:
+                    - Sandbox
+                    - Helm
+                    - Session
+                    - Manual
+                    type: string
                 type: object
               groupRef:
-                description: 'GroupRef points at one resource group in one cluster.
-                  It carries the UID because that, and not the name, is the scope
-                  key: a name can be deleted and recreated, a UID cannot, so recreating
-                  a name inherits nothing.'
+                description: GroupRef is present when the change is made inside a
+                  resource group's context. A tenant or project session may propose
+                  a change without one.
                 properties:
                   cluster:
                     description: Cluster the group's members live in.
@@ -209,14 +578,60 @@ spec:
                 - namespace
                 - uid
                 type: object
+              source:
+                description: Source is Sandbox, Helm, Session or Manual. An empty
+                  value is read as Sandbox for records written before the field existed.
+                enum:
+                - Sandbox
+                - Helm
+                - Session
+                - Manual
+                type: string
               summary:
                 description: Summary is what the change does, in the words a reviewer
                   reads first.
                 maxLength: 200
                 type: string
+              targets:
+                description: Targets are the complete object set the change touches.
+                  A sandbox change set carries them in its ConfigMap; a Helm or session
+                  change states them here so review does not depend on reading an
+                  arbitrary ConfigMap.
+                items:
+                  description: ChangeTarget is one complete object a change would
+                    touch. It carries the cluster as well as the object identity because
+                    a change may cross namespaces and a Helm release may own cluster-scoped
+                    objects.
+                  properties:
+                    apiVersion:
+                      type: string
+                    cluster:
+                      type: string
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    operation:
+                      description: Operation is create, update or delete.
+                      enum:
+                      - create
+                      - update
+                      - delete
+                      type: string
+                    uid:
+                      description: UID is the current object identity for an update
+                        or delete. It is empty for a create.
+                      type: string
+                  required:
+                  - apiVersion
+                  - cluster
+                  - kind
+                  - name
+                  type: object
+                type: array
             required:
-            - changeSet
-            - groupRef
             - sessionRef
             type: object
           status:
@@ -224,6 +639,127 @@ spec:
               The platform never lands a change itself, so Applied means a human landed
               it through the channel that already owns those resources.
             properties:
+              approvalSnapshot:
+                description: 'ApprovalSnapshot is the immutable policy basis copied
+                  when the request was created: the ChangeApprovalPolicy identity,
+                  environment, count and rules. Later edits to the singleton policy
+                  do not affect this request.'
+                properties:
+                  capturedAt:
+                    description: CapturedAt is when the platform froze this snapshot.
+                    format: date-time
+                    type: string
+                  defaultAction:
+                    description: DefaultAction is the policy default that applied
+                      when no rule matched.
+                    enum:
+                    - Auto
+                    - Manual
+                    - ChangeRequest
+                    - Change
+                    - Deny
+                    - Forbidden
+                    type: string
+                  digest:
+                    description: Digest binds the snapshot to the request content
+                      it was taken against.
+                    type: string
+                  environment:
+                    description: Environment is the deployment level the count was
+                      resolved for.
+                    enum:
+                    - prod
+                    - staging
+                    - dev
+                    type: string
+                  kind:
+                    description: Kind is ChangeRequest, ModificationRequest or PermissionRequest.
+                    enum:
+                    - ChangeRequest
+                    - ModificationRequest
+                    - PermissionRequest
+                    type: string
+                  policyGeneration:
+                    description: PolicyGeneration is the policy's generation at snapshot
+                      time.
+                    format: int64
+                    type: integer
+                  policyRef:
+                    description: PolicyRef names the policy object used. For a change
+                      request it is the singleton ChangeApprovalPolicy; for the other
+                      flows it is the session whose embedded policy applied, or a
+                      guardrail object.
+                    properties:
+                      name:
+                        description: Name of the object.
+                        type: string
+                      namespace:
+                        description: Namespace the object lives in.
+                        type: string
+                      uid:
+                        description: UID of the object.
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - uid
+                    type: object
+                  requiredApprovers:
+                    description: RequiredApprovers is the fixed number of distinct
+                      human approvers.
+                    type: integer
+                  rules:
+                    description: Rules are the resolved rules that applied to this
+                      request.
+                    items:
+                      description: ApprovalRuleSnapshot is one approval rule as it
+                        applied to one request. The snapshot records the rule rather
+                        than a pointer to the policy, so editing the policy later
+                        cannot change what a reviewer sees about an old request.
+                      properties:
+                        action:
+                          description: Action is the action the rule resolved to.
+                          enum:
+                          - Auto
+                          - Manual
+                          - ChangeRequest
+                          - Change
+                          - Deny
+                          - Forbidden
+                          type: string
+                        kind:
+                          description: Kind is the resource kind the rule covers,
+                            when it is a kind rule.
+                          type: string
+                        operations:
+                          description: Operations narrows the rule. Empty means every
+                            operation.
+                          items:
+                            description: 'ApprovalOperation is one action an approval
+                              rule covers. It is a string rather than a closed enum
+                              because the tool catalogue grows: a rule that names
+                              an operation is only acted on when the tool registry
+                              also knows it, and a rule naming nothing is rejected
+                              at admission.'
+                            type: string
+                          type: array
+                        resourceUID:
+                          description: ResourceUID is the concrete object the rule
+                            covers, when it is a resource rule.
+                          type: string
+                        source:
+                          description: Source names where the rule came from, for
+                            example "session", "group", "platform" or an administrator
+                            guardrail.
+                          type: string
+                      required:
+                      - action
+                      type: object
+                    type: array
+                required:
+                - capturedAt
+                - kind
+                type: object
               approvals:
                 description: Approvals is the ledger. It records who approved and
                   when; a count would not let the rules answer whether the same person

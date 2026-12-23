@@ -146,6 +146,9 @@ func presentSession(addr agentgrain.Address, session *appv1.AgentSession) {
 	}
 	session.Namespace = addr.MemberNamespace
 	session.Spec.GroupRef.Namespace = addr.MemberNamespace
+	if session.Spec.Scope != nil {
+		session.Spec.Scope.Ref.Namespace = addr.MemberNamespace
+	}
 	agentgrain.StripAddressAnnotations(session)
 }
 

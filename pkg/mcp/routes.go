@@ -57,7 +57,7 @@ import (
 // does, a call would come back as a missing object rather than as an endpoint
 // nobody wrote, and the first of those reads like a scope decision.
 func RoutesFor() map[string]Route {
-	return map[string]Route{
+	routes := map[string]Route{
 		string(appv1.ToolListGroupResources): {
 			Method: http.MethodGet,
 			Path:   constantPath(agentapi.Group),
@@ -195,6 +195,13 @@ func RoutesFor() map[string]Route {
 			Path:   constantPath(agentapi.AgentEnvironment),
 		},
 	}
+	for name, route := range HelmRoutes() {
+		routes[name] = route
+	}
+	for name, route := range EnvironmentRoutes() {
+		routes[name] = route
+	}
+	return routes
 }
 
 func listResourcesPath(_ Session, arguments json.RawMessage) (string, error) {

@@ -53,6 +53,7 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 const (
@@ -80,8 +81,19 @@ func operationSessionOf(c *gin.Context, operation appv1.PermissionOperation) (op
 		return operationSession{}, false
 	}
 	if session.Spec.Mode != appv1.SessionModeSandbox && permission.IsMutatingOperation(operation) {
-		fail(c, http.StatusForbidden, "direct operations require a sandbox session; a readonly session cannot apply, delete or exec")
-		return operationSession{}, false
+		if !sessionUsesApprovalModel(&session) {
+			fail(c, http.StatusForbidden, "direct operations require a sandbox session; a readonly session cannot apply, delete or exec")
+			return operationSession{}, false
+		}
+		effective, _ := session.EffectiveScope()
+		// A three-level session states what it may write through its scope and
+		// approval rules rather than through the legacy mode alone. A tenant or
+		// project scope never reaches a direct write; a resource-group scope
+		// may, and the shared approval predicate decides it before execution.
+		if !permscope.ScopeAllowsOperation(permscope.Kind(effective.Kind), operation) {
+			fail(c, http.StatusForbidden, "a %s session cannot perform the %s operation directly", effective.Kind, operation)
+			return operationSession{}, false
+		}
 	}
 	allowed := false
 	for _, name := range session.Spec.Tools {
@@ -365,6 +377,18 @@ func applyResource(c *gin.Context) {
 			}
 		}
 	}
+	impacts, complete := ModificationImpactsForApply(existing, manifest)
+	if !(complete && len(impacts) == 0) {
+		approved, reason, err := directWriteDecision(c.Request.Context(), &os.session, impacts...)
+		if err != nil {
+			directDecisionError(c, err)
+			return
+		}
+		if !approved {
+			refuseDirectWrite(c, reason)
+			return
+		}
+	}
 	data, err := json.Marshal(manifest.Object)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "encoding the apply patch: %s", err.Error())
@@ -447,6 +471,16 @@ func deleteResource(c *gin.Context) {
 	if _, ok := decideOperation(c, operation, target); !ok {
 		return
 	}
+	approved, reason, err := directWriteDecision(c.Request.Context(), &os.session,
+		directImpact(sessionClusterOf(c), "delete", appv1.ToolResourceDelete, target, object, true, false))
+	if err != nil {
+		directDecisionError(c, err)
+		return
+	}
+	if !approved {
+		refuseDirectWrite(c, reason)
+		return
+	}
 	if err := access.dynamic.Resource(gvr).Namespace(namespace).Delete(c.Request.Context(), name, metav1.DeleteOptions{}); err != nil {
 		fail(c, http.StatusBadGateway, "deleting %s %q: %s", gvk.Kind, name, err.Error())
 		return
@@ -521,6 +555,16 @@ func execResource(c *gin.Context) {
 	}
 	decision, ok := decideOperation(c, operation, target)
 	if !ok {
+		return
+	}
+	approved, reason, err := directWriteDecision(c.Request.Context(), &os.session,
+		directImpact(sessionClusterOf(c), "exec", appv1.ToolPodExec, target, podObject, true, false))
+	if err != nil {
+		directDecisionError(c, err)
+		return
+	}
+	if !approved {
+		refuseDirectWrite(c, reason)
 		return
 	}
 	var pod corev1.Pod

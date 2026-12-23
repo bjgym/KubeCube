@@ -46,13 +46,22 @@ import (
 type KindPolicy struct {
 	Allowed []schema.GroupKind
 	Denied  []schema.GroupKind
+
+	// AllowedObjects, when set, is the only set of concrete objects a session
+	// may reach. Denial still wins.
+	AllowedObjects []appv1.TargetObject
+
+	// DeniedObjects is refused even when AllowedObjects is empty.
+	DeniedObjects []appv1.TargetObject
 }
 
 // KindPolicyOf reads a group's scope into a KindPolicy.
 func KindPolicyOf(scope appv1.Scope) KindPolicy {
 	return KindPolicy{
-		Allowed: parseScopeKinds(scope.AllowedKinds),
-		Denied:  parseScopeKinds(scope.DeniedKinds),
+		Allowed:        parseScopeKinds(scope.AllowedKinds),
+		Denied:         parseScopeKinds(scope.DeniedKinds),
+		AllowedObjects: append([]appv1.TargetObject(nil), scope.AllowedObjects...),
+		DeniedObjects:  append([]appv1.TargetObject(nil), scope.DeniedObjects...),
 	}
 }
 
@@ -69,6 +78,20 @@ func parseScopeKinds(values []string) []schema.GroupKind {
 // Refuses reports whether a resource kind is outside the group's policy. The
 // deny list wins over the allow list, which is the rule the declaration path
 // used before; the policy can only narrow what an authorization grants.
+// RefusesTarget reports whether the group's kind and object policy refuses one
+// target. A deny wins over an allow, and a non-empty allow-list refuses every
+// object it does not name. A policy that names no kinds and no objects allows
+// what no deny names.
+func (p KindPolicy) RefusesTarget(target Target) bool {
+	if len(p.DeniedObjects) > 0 && containsObject(p.DeniedObjects, target) {
+		return true
+	}
+	if len(p.AllowedObjects) > 0 && !containsObject(p.AllowedObjects, target) {
+		return true
+	}
+	return p.Refuses(target.GVK)
+}
+
 func (p KindPolicy) Refuses(gvk schema.GroupVersionKind) bool {
 	gk := gvk.GroupKind()
 	for _, denied := range p.Denied {

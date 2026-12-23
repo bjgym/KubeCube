@@ -37,6 +37,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // Every tool the catalogue advertises has an endpoint, and no endpoint is for a
@@ -335,6 +336,12 @@ func TestReadToolsOnlyRead(t *testing.T) {
 			continue
 		}
 		if tool.Name == string(appv1.ToolAwaitRequest) {
+			continue
+		}
+		// Environment tools are RPC calls forwarded to agentenv and are all
+		// POSTs, including the read capabilities; the environment handler
+		// enforces their read/write capability before forwarding.
+		if scope.IsEnvironmentTool(tool.Name) {
 			continue
 		}
 		if route := RoutesFor()[tool.Name]; route.Method != http.MethodGet {

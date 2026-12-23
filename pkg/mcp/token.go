@@ -36,6 +36,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // Audience is what a session token's aud must carry. It is a separate value
@@ -57,8 +60,23 @@ type SessionClaims struct {
 	SessionNamespace string `json:"sessionNamespace"`
 	SessionName      string `json:"sessionName"`
 
-	// GroupUID is the group the session is scoped to.
+	// GroupUID is the group the session is scoped to. It is kept for old
+	// tokens and old readers; a scoped token carries the full scope in Scope.
 	GroupUID string `json:"groupUID"`
+
+	// Scope is the three-level scope the token was issued for. It is absent
+	// from an old token, and its absence is what keeps that token's old
+	// ResourceGroup meaning rather than upgrading it to a wider scope.
+	Scope *scope.Session `json:"scope,omitempty"`
+
+	// Capabilities are the capability families the token was issued with. A
+	// scoped token carries the list; an old token carries none and keeps its
+	// old, unrestricted-by-capability meaning.
+	Capabilities []scope.Capability `json:"capabilities,omitempty"`
+
+	// EnvironmentCapabilities narrows what the token may do inside its selected
+	// environments. An empty list leaves the group policy in charge.
+	EnvironmentCapabilities []string `json:"environmentCapabilities,omitempty"`
 
 	// SandboxNamespaceUID binds the token to one namespace object, so deleting
 	// the namespace and recreating the same name does not hand the session a
@@ -69,6 +87,10 @@ type SessionClaims struct {
 	// platform recorded.
 	Mode  Mode     `json:"mode"`
 	Tools []string `json:"tools"`
+
+	// SandboxExpiresAt binds a sandbox token to the sandbox lifetime it was
+	// issued for. A session may outlive its sandbox; only sandbox writes end.
+	SandboxExpiresAt int64 `json:"sandboxExpiresAt,omitempty"`
 
 	// StandardClaims carries aud, exp and iss, which the JWT library already
 	// models. Declaring an audience field here as well would shadow the
@@ -142,18 +164,72 @@ func (v Verifier) Verify(token string) (Session, error) {
 		return Session{}, fmt.Errorf("the token does not say which session object it was issued for")
 	}
 
+	scoped := claims.Scope != nil
+	if scoped {
+		if !claims.Scope.Valid() {
+			return Session{}, fmt.Errorf("the token names an incomplete or unknown scope")
+		}
+		for _, capability := range claims.Capabilities {
+			if !scope.KnownCapability(capability) {
+				return Session{}, fmt.Errorf("the token names the unknown capability %q", capability)
+			}
+		}
+	}
+
 	return Session{
-		UID:                 claims.SessionUID,
-		Owner:               claims.Subject,
-		SessionNamespace:    claims.SessionNamespace,
-		SessionName:         claims.SessionName,
-		TokenJTI:            claims.Id,
-		GroupUID:            claims.GroupUID,
-		SandboxNamespaceUID: claims.SandboxNamespaceUID,
-		Mode:                claims.Mode,
-		Tools:               claims.Tools,
-		ExpiresAt:           time.Unix(claims.ExpiresAt, 0),
+		UID:                     claims.SessionUID,
+		Owner:                   claims.Subject,
+		SessionNamespace:        claims.SessionNamespace,
+		SessionName:             claims.SessionName,
+		TokenJTI:                claims.Id,
+		GroupUID:                claims.GroupUID,
+		SandboxNamespaceUID:     claims.SandboxNamespaceUID,
+		SandboxExpiresAt:        sandboxExpiryFromUnix(claims.SandboxExpiresAt),
+		Mode:                    claims.Mode,
+		Tools:                   claims.Tools,
+		ExpiresAt:               time.Unix(claims.ExpiresAt, 0),
+		Scoped:                  scoped,
+		Scope:                   scopeValue(claims.Scope),
+		Capabilities:            append([]scope.Capability(nil), claims.Capabilities...),
+		EnvironmentCapabilities: environmentCapabilitiesOf(claims.EnvironmentCapabilities),
 	}, nil
+}
+
+// environmentCapabilitiesOf copies the token's environment narrowings into the
+// API's own type.
+func environmentCapabilitiesOf(values []string) []appv1.EnvironmentCapability {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]appv1.EnvironmentCapability, 0, len(values))
+	for _, value := range values {
+		out = append(out, appv1.EnvironmentCapability(value))
+	}
+	return out
+}
+
+func environmentCapabilityContains(values []appv1.EnvironmentCapability, want appv1.EnvironmentCapability) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func sandboxExpiryFromUnix(value int64) time.Time {
+	if value == 0 {
+		return time.Time{}
+	}
+	return time.Unix(value, 0)
+}
+
+// scopeValue reads an optional scope without dereferencing a nil one.
+func scopeValue(value *scope.Session) scope.Session {
+	if value == nil {
+		return scope.Session{}
+	}
+	return *value
 }
 
 // BearerToken reads the bearer token a request presents. It is the transport's

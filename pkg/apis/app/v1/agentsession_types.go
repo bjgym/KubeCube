@@ -64,7 +64,7 @@ const (
 // the authorization rules read them — session control, group reads, sandbox
 // writes, submission — because a session's allowlist is a subset of this one
 // list whatever class each name belongs to.
-// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;agent_environment
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;agent_environment;helm_list_releases;helm_get_release;helm_release_history;helm_release_values;helm_render_release;helm_release_diff;helm_install;helm_upgrade;helm_rollback;helm_uninstall;env_describe;env_endpoints;env_reset;env_delete;env_expose;shell_exec;process_start;process_list;process_stop;service_logs;file_list;file_read;file_write;browser_navigate;browser_click;browser_type;browser_snapshot;browser_screenshot;browser_console;browser_network;browser_eval;middleware_status;middleware_query;middleware_reset_seed;middleware_mount
 type ToolName string
 
 const (
@@ -126,6 +126,52 @@ const (
 	// write a production workload.
 
 	ToolAgentEnvironment ToolName = "agent_environment"
+
+	// Helm releases: reads are authorized against a release explicitly bound
+	// to the group; every write is a submission that creates a change request
+	// and never writes a member from the MCP surface.
+
+	ToolHelmListReleases   ToolName = "helm_list_releases"
+	ToolHelmGetRelease     ToolName = "helm_get_release"
+	ToolHelmReleaseHistory ToolName = "helm_release_history"
+	ToolHelmReleaseValues  ToolName = "helm_release_values"
+	ToolHelmRenderRelease  ToolName = "helm_render_release"
+	ToolHelmReleaseDiff    ToolName = "helm_release_diff"
+	ToolHelmInstall        ToolName = "helm_install"
+	ToolHelmUpgrade        ToolName = "helm_upgrade"
+	ToolHelmRollback       ToolName = "helm_rollback"
+	ToolHelmUninstall      ToolName = "helm_uninstall"
+
+	// Agent environment tools: each runs only inside a selected environment
+	// whose environment capability allows it. The names are the agentenv
+	// endpoints exposed through the resource MCP surface so a session keeps one
+	// token and one tools/list.
+
+	ToolEnvDescribe         ToolName = "env_describe"
+	ToolEnvEndpoints        ToolName = "env_endpoints"
+	ToolEnvReset            ToolName = "env_reset"
+	ToolEnvDelete           ToolName = "env_delete"
+	ToolEnvExpose           ToolName = "env_expose"
+	ToolShellExec           ToolName = "shell_exec"
+	ToolProcessStart        ToolName = "process_start"
+	ToolProcessList         ToolName = "process_list"
+	ToolProcessStop         ToolName = "process_stop"
+	ToolServiceLogs         ToolName = "service_logs"
+	ToolFileList            ToolName = "file_list"
+	ToolFileRead            ToolName = "file_read"
+	ToolFileWrite           ToolName = "file_write"
+	ToolBrowserNavigate     ToolName = "browser_navigate"
+	ToolBrowserClick        ToolName = "browser_click"
+	ToolBrowserType         ToolName = "browser_type"
+	ToolBrowserSnapshot     ToolName = "browser_snapshot"
+	ToolBrowserScreenshot   ToolName = "browser_screenshot"
+	ToolBrowserConsole      ToolName = "browser_console"
+	ToolBrowserNetwork      ToolName = "browser_network"
+	ToolBrowserEval         ToolName = "browser_eval"
+	ToolMiddlewareStatus    ToolName = "middleware_status"
+	ToolMiddlewareQuery     ToolName = "middleware_query"
+	ToolMiddlewareResetSeed ToolName = "middleware_reset_seed"
+	ToolMiddlewareMount     ToolName = "middleware_mount"
 )
 
 // ToolNames is the catalogue in the order the enum lists it. Code that counts
@@ -142,6 +188,15 @@ func ToolNames() []ToolName {
 		ToolProposeChange,
 		ToolRequestScaleWorkload, ToolRequestSetContainerImage, ToolRequestRestartWorkload, ToolRequestDeleteWorkload,
 		ToolAgentEnvironment,
+		ToolHelmListReleases, ToolHelmGetRelease, ToolHelmReleaseHistory, ToolHelmReleaseValues,
+		ToolHelmRenderRelease, ToolHelmReleaseDiff, ToolHelmInstall, ToolHelmUpgrade,
+		ToolHelmRollback, ToolHelmUninstall,
+		ToolEnvDescribe, ToolEnvEndpoints, ToolEnvReset, ToolEnvDelete, ToolEnvExpose,
+		ToolShellExec, ToolProcessStart, ToolProcessList, ToolProcessStop, ToolServiceLogs,
+		ToolFileList, ToolFileRead, ToolFileWrite, ToolBrowserNavigate, ToolBrowserClick,
+		ToolBrowserType, ToolBrowserSnapshot, ToolBrowserScreenshot, ToolBrowserConsole,
+		ToolBrowserNetwork, ToolBrowserEval, ToolMiddlewareStatus, ToolMiddlewareQuery,
+		ToolMiddlewareResetSeed, ToolMiddlewareMount,
 	}
 }
 
@@ -157,8 +212,19 @@ type SessionOwner struct {
 }
 
 // SandboxSpec is the disposable environment a session writes in.
+//
+// The sandbox is a capability of a ResourceGroup-scoped session, not a synonym
+// for permission to write: a session may have a sandbox and still hold no
+// direct production grant, and a session with a direct grant may have no
+// sandbox. Its TTL is independent of the session's own TTL.
 type SandboxSpec struct {
-	// TTL is how long the sandbox lives.
+	// Enabled asks for a disposable sandbox. When omitted, a session with
+	// mode sandbox keeps its old meaning; a readonly session has no sandbox.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// TTL is how long the sandbox lives. It is independent of spec.ttl and may
+	// be shorter; the session stays usable for reads after its sandbox ends.
 	// +optional
 	TTL *metav1.Duration `json:"ttl,omitempty"`
 
@@ -171,20 +237,64 @@ type SandboxSpec struct {
 type AgentSessionSpec struct {
 	Owner SessionOwner `json:"owner"`
 
-	// GroupRef is the group the session is scoped to.
-	GroupRef GroupRef `json:"groupRef"`
+	// Scope is the tenant, project or resource group the session is scoped to.
+	// A session created before the three-level model carries no scope and uses
+	// GroupRef instead; the two must agree when both are present. The scope
+	// identity (kind and UID) is immutable for the life of the session.
+	// +optional
+	Scope *SessionScope `json:"scope,omitempty"`
 
-	// Mode is readonly or sandbox.
+	// GroupRef is the legacy resource-group reference kept for sessions created
+	// before Scope existed. New callers write Scope; old sessions continue to
+	// resolve through this field. It must not change while the session lives.
+	// +optional
+	GroupRef GroupRef `json:"groupRef,omitempty"`
+
+	// Mode is readonly or sandbox. It is kept for legacy sessions; a new
+	// session may omit it and let sandbox.enabled and capabilities describe
+	// what it may do. A session that can write outside a sandbox must say so
+	// with an explicit capability and operation rule, never with mode alone.
 	// +optional
 	Mode SessionMode `json:"mode,omitempty"`
+
+	// Selection is the session's own resource range. It narrows the resources
+	// inside the scope and is applied before any baseline, manual or
+	// request-derived grant. A nil selection inherits All for a legacy session.
+	// +optional
+	Selection *SessionSelection `json:"selection,omitempty"`
+
+	// Capabilities are the tool families this session may use. An empty list
+	// on a legacy session keeps its old meaning; a new session names the
+	// families it needs.
+	// +optional
+	Capabilities []SessionCapability `json:"capabilities,omitempty"`
+
+	// EnvironmentCapabilities narrows what this session may do inside the
+	// selected agent environments. It is further bounded by the group's
+	// environmentPolicy; an omitted list leaves environment use governed by
+	// the group policy and the capability set.
+	// +optional
+	EnvironmentCapabilities []EnvironmentCapability `json:"environmentCapabilities,omitempty"`
 
 	// Tools is the allowlist of MCP tools this session may call. A tool absent
 	// from the list is refused before it reaches the platform.
 	// +optional
 	Tools []ToolName `json:"tools,omitempty"`
 
+	// Approval is the session's approval rules. Resolution is fixed by
+	// SessionApproval; an omitted approval defaults to Manual, and an explicit
+	// Deny is never lowered by a more specific rule.
+	// +optional
+	Approval *SessionApproval `json:"approval,omitempty"`
+
 	// +optional
 	Sandbox SandboxSpec `json:"sandbox,omitempty"`
+
+	// TTL is the session's own lifetime. It is independent of sandbox.ttl: the
+	// session can outlive its sandbox. It is bounded by the group's
+	// maxSessionTTL when the session is group-scoped.
+	// +optional
+	TTL *metav1.Duration `json:"ttl,omitempty"`
 
 	// ModificationApproval is the owner's standing modification-approval policy
 	// for this session. It is part of the session: creating the session may
@@ -241,6 +351,12 @@ type AgentSessionStatus struct {
 	// token can safely be issued for.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+
+	// SandboxExpiresAt is when the sandbox stops being usable. It is calculated
+	// separately from spec.ttl so a sandbox can end while its session remains
+	// usable for reads. Empty means the sandbox is bounded by ExpiresAt.
+	// +optional
+	SandboxExpiresAt *metav1.Time `json:"sandboxExpiresAt,omitempty"`
 
 	// SandboxNamespace is the namespace the session may write in. It is not a
 	// space: it carries kubecube.io/namespace-level: sandbox, so the readers

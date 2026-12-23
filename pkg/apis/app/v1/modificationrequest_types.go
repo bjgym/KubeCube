@@ -263,6 +263,12 @@ type ModificationRequestStatus struct {
 	// +optional
 	RequiredAuthorityApprovers int `json:"requiredAuthorityApprovers,omitempty"`
 
+	// ApprovalSnapshot is the immutable approval policy basis and resolved
+	// rules at creation. A later policy edit does not change this request's
+	// decision basis.
+	// +optional
+	ApprovalSnapshot *ApprovalSnapshot `json:"approvalSnapshot,omitempty"`
+
 	// DecisionDeadline is the immutable absolute deadline covering all
 	// pre-execution approval stages.
 	// +optional

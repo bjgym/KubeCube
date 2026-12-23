@@ -151,6 +151,10 @@ func (h *Handler) createResourceGroup(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the group could not be read: %s", err.Error())
 		return
 	}
+	if len(group.Spec.HelmBindings) > 0 {
+		fail(c, http.StatusBadRequest, "a Helm release is associated only through the helm-bindings call, which reads the release and checks ownership; a group may not be created with Helm bindings")
+		return
+	}
 
 	namespace, ok := groupNamespace(c, group.Namespace)
 	if !ok {
@@ -279,6 +283,16 @@ func (h *Handler) patchResourceGroup(c *gin.Context) {
 		}
 	}
 	body = stripAddressAnnotations(body, preserve)
+
+	// A Helm association is made only by the helm-bindings call, which reads the
+	// live release, checks ownership, protected objects and the caller's RBAC,
+	// and binds what it read to a digest a person confirmed. A patch may remove
+	// an association but never add one or rewrite one: a plain group write that
+	// could do either would be that whole review bypassed.
+	if reason := helmBindingPatchRefusal(group, body); reason != "" {
+		fail(c, http.StatusBadRequest, "%s", reason)
+		return
+	}
 
 	// A patch that names a cluster has to be checked before it is applied: once
 	// the object is written there is nothing left to refuse.

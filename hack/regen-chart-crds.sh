@@ -47,6 +47,7 @@ app_names=(
 	agentpermissions.app.kubecube.io
 	agentsandboxnetworkpolicies.app.kubecube.io
 	agentsessions.app.kubecube.io
+	changeapprovalpolicies.app.kubecube.io
 	changerequests.app.kubecube.io
 	modificationapprovalpolicies.app.kubecube.io
 	modificationrequests.app.kubecube.io
@@ -94,7 +95,7 @@ fi
 
 # Cut the app section a previous run appended: everything from the separator of
 # the first app document onwards.
-first_app="$(grep -nE '^  name: (agentenvironments|agentpermissions|agentsandboxnetworkpolicies|agentsessions|changerequests|modificationapprovalpolicies|modificationrequests|permissionrequests|resourcegroups)\.app\.kubecube\.io$' "${tmp}/current.yaml" | head -1 | cut -d: -f1 || true)"
+first_app="$(grep -nE '^  name: (agentenvironments|agentpermissions|agentsandboxnetworkpolicies|agentsessions|changeapprovalpolicies|changerequests|modificationapprovalpolicies|modificationrequests|permissionrequests|resourcegroups)\.app\.kubecube\.io$' "${tmp}/current.yaml" | head -1 | cut -d: -f1 || true)"
 if [ -n "${first_app}" ]; then
 	separator="$(awk -v limit="${first_app}" 'NR <= limit && /^---$/ { last = NR } END { print last + 0 }' "${tmp}/current.yaml")"
 	if [ "${separator}" -gt 0 ]; then

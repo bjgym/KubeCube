@@ -34,6 +34,7 @@ import (
 	"time"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // Mode is what a session is allowed to be. It is the API's own type rather than
@@ -82,8 +83,14 @@ type Session struct {
 	GroupUID string
 
 	// SandboxNamespaceUID binds the session to one namespace object, so
-	// deleting the namespace and recreating the same name invalidates it.
+	// deleting the namespace and recreating the same name invalidates it. An
+	// empty value after resolution means the sandbox this token named is gone
+	// or replaced; it does not end the session's non-sandbox capabilities.
 	SandboxNamespaceUID string
+
+	// SandboxExpiresAt is when the sandbox this token names stops accepting
+	// sandbox writes. It is independent of the session's own ExpiresAt.
+	SandboxExpiresAt time.Time
 
 	// Mode is what the session may do.
 	Mode Mode
@@ -97,6 +104,21 @@ type Session struct {
 
 	// Revoked ends a session before its expiry.
 	Revoked bool
+
+	// Scoped marks a token issued for the three-level session model. An old
+	// token leaves it false and keeps its old meaning; a scoped token with no
+	// capabilities reaches no capability-gated tool.
+	Scoped bool
+
+	// Scope is the three-level scope the token was issued for.
+	Scope scope.Session
+
+	// Capabilities are the capability families this session may use.
+	Capabilities []scope.Capability
+
+	// EnvironmentCapabilities narrows what this session may do inside the
+	// environments it selected. Empty means the group policy is the ceiling.
+	EnvironmentCapabilities []appv1.EnvironmentCapability
 }
 
 // Refusal is why a session may not call a tool. It is a value rather than a
@@ -128,19 +150,89 @@ func (s Session) Authorize(tool Tool) error {
 		return &Refusal{Tool: tool.Name, Reason: "the session expired"}
 	case !s.grants(tool.Name):
 		return &Refusal{Tool: tool.Name, Reason: "the session is not granted this tool"}
+	case s.Scoped && !s.Scope.Valid():
+		return &Refusal{Tool: tool.Name, Reason: "the session's scope is not a valid identity"}
+	case s.Scoped && !s.capabilityAllows(tool):
+		return &Refusal{Tool: tool.Name, Reason: s.capabilityReason(tool)}
+	case s.Scoped && !s.environmentAllows(tool):
+		return &Refusal{Tool: tool.Name, Reason: s.environmentCapabilityReason(tool)}
 	case !s.modeAllows(tool.Tier):
 		return &Refusal{
 			Tool:   tool.Name,
 			Reason: fmt.Sprintf("a %s session may not call a tool in the %s tier", s.Mode, tool.Tier),
 		}
+	case tool.Tier == TierSandboxWrite && s.SandboxNamespaceUID == "":
+		return &Refusal{Tool: tool.Name, Reason: "the session has no current sandbox authorization"}
+	case tool.Tier == TierSandboxWrite && !s.SandboxExpiresAt.IsZero() && time.Now().After(s.SandboxExpiresAt):
+		return &Refusal{Tool: tool.Name, Reason: "the sandbox expired"}
 	}
 
 	return nil
 }
 
+// capabilityAllows applies the session's capability list and the scope
+// level's capability ceiling. A session-control tool names no capability, so
+// it is bounded only by the scope ceiling.
+func (s Session) capabilityAllows(tool Tool) bool {
+	capability, known := scope.ToolCapability(appv1.ToolName(tool.Name))
+	if !known {
+		return false
+	}
+	if !scope.ScopeAllowsTool(s.Scope.Kind, appv1.ToolName(tool.Name)) {
+		return false
+	}
+	if capability != "" && !scope.HasCapability(s.Capabilities, capability) {
+		return false
+	}
+	return true
+}
+
+// environmentAllows applies the environment capability narrowing the session
+// recorded. The group's live environment policy is checked by the platform's
+// execution handler; this is the session's own half of the ceiling.
+func (s Session) environmentAllows(tool Tool) bool {
+	capability, ok := EnvironmentCapabilityForTool(tool.Name)
+	if !ok {
+		return true
+	}
+	if len(s.EnvironmentCapabilities) == 0 {
+		return true
+	}
+	for _, allowed := range s.EnvironmentCapabilities {
+		if allowed == capability {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Session) environmentCapabilityReason(tool Tool) string {
+	capability, _ := EnvironmentCapabilityForTool(tool.Name)
+	return fmt.Sprintf("the session is not granted the environment capability %s", capability)
+}
+
+// capabilityReason says which of the capability rules refused a tool, so a
+// model can tell asking for a capability from asking for a wider scope.
+func (s Session) capabilityReason(tool Tool) string {
+	capability, known := scope.ToolCapability(appv1.ToolName(tool.Name))
+	if !known {
+		return fmt.Sprintf("%s names no capability", tool.Name)
+	}
+	if !scope.ScopeAllowsTool(s.Scope.Kind, appv1.ToolName(tool.Name)) {
+		return fmt.Sprintf("a %s scope does not allow %s", s.Scope.Kind, tool.Name)
+	}
+	return fmt.Sprintf("the session is not granted the %s capability", capability)
+}
+
 func (s Session) grants(name string) bool {
 	for _, granted := range s.Tools {
 		if granted == name {
+			return true
+		}
+		// The environment family is admitted through agent_environment until
+		// the API's ToolName enum carries each environment tool. The platform
+		// handler uses the same family gate, so discovery and execution agree.
+		if s.Scoped && granted == string(appv1.ToolAgentEnvironment) && scope.IsEnvironmentTool(name) {
 			return true
 		}
 	}
@@ -153,13 +245,29 @@ func (s Session) grants(name string) bool {
 // A readonly session may reach the submit tier: asking for scope and handing a
 // change to a person produce no write, and refusing them would force a write
 // session to be opened for the whole approval wait. It may not reach the
-// sandbox-write tier, which is what readonly means here.
+// sandbox-write tier, which is what readonly means here, and it may not reach
+// the environment-write tier: a side effect inside a selected environment is a
+// write even though it is not a write to a group member.
+//
+// A sandbox is not what grants environment access. A session may hold an
+// environment capability without any sandbox — that is the environment
+// development shortcut's shape, and the group's environment policy plus the
+// session's environment capabilities are its ceiling — so the environment-write
+// tier is reachable in both modes and the tier itself is not the sandbox gate.
 func (s Session) modeAllows(tier Tier) bool {
+	// A scoped session's authority is its scope, capabilities and tool
+	// allowlist. The legacy mode is kept in the token for old readers, but it
+	// must not become a second, accidental ceiling on a direct operation or a
+	// sandbox a new session was explicitly granted.
+	if s.Scoped {
+		return true
+	}
 	switch s.Mode {
 	case ModeReadOnly:
 		return tier == TierRead || tier == TierPropose || tier == TierSubmit
 	case ModeSandbox:
-		return tier == TierRead || tier == TierPropose || tier == TierSandboxWrite || tier == TierOperation || tier == TierSubmit
+		return tier == TierRead || tier == TierPropose || tier == TierSandboxWrite ||
+			tier == TierOperation || tier == TierSubmit || tier == TierEnvironmentWrite
 	default:
 		return false
 	}

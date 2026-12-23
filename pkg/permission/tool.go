@@ -49,7 +49,9 @@ SOFTWARE.
 package permission
 
 import (
+	"github.com/kubecube-io/kubecube/pkg/agenthelm"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // Class is the authorization rule a tool falls under.
@@ -100,6 +102,22 @@ var classOf = map[appv1.ToolName]Class{
 	appv1.ToolAwaitRequest:       ClassSession,
 	appv1.ToolCancelRequest:      ClassSession,
 
+	// Helm reads and proposals. They are authorized against a bound release
+	// and the helm capability, not against a group member.
+	appv1.ToolName(agenthelm.ToolListReleases):   ClassResource,
+	appv1.ToolName(agenthelm.ToolGetRelease):     ClassResource,
+	appv1.ToolName(agenthelm.ToolReleaseHistory): ClassResource,
+	appv1.ToolName(agenthelm.ToolReleaseValues):  ClassResource,
+	appv1.ToolName(agenthelm.ToolRenderRelease):  ClassResource,
+	appv1.ToolName(agenthelm.ToolReleaseDiff):    ClassResource,
+
+	// Helm writes are change requests: they are submissions, never direct
+	// operations, and a person accepts the change before anything runs.
+	appv1.ToolName(agenthelm.ToolInstall):   ClassSubmit,
+	appv1.ToolName(agenthelm.ToolUpgrade):   ClassSubmit,
+	appv1.ToolName(agenthelm.ToolRollback):  ClassSubmit,
+	appv1.ToolName(agenthelm.ToolUninstall): ClassSubmit,
+
 	// Group reads.
 	appv1.ToolGetResource:       ClassResource,
 	appv1.ToolListResources:     ClassResource,
@@ -139,6 +157,9 @@ var classOf = map[appv1.ToolName]Class{
 // classifies is a tool nothing can authorize, and defaulting it to a class
 // would be choosing its rule by accident.
 func ClassOf(name appv1.ToolName) Class {
+	if scope.IsEnvironmentTool(string(name)) {
+		return ClassSession
+	}
 	return classOf[name]
 }
 
@@ -155,6 +176,12 @@ func AuthorizableTools() []appv1.ToolName {
 		appv1.ToolRenderMember,
 		appv1.ToolValidateChange,
 		appv1.ToolListChartVersions,
+		appv1.ToolName(agenthelm.ToolListReleases),
+		appv1.ToolName(agenthelm.ToolGetRelease),
+		appv1.ToolName(agenthelm.ToolReleaseHistory),
+		appv1.ToolName(agenthelm.ToolReleaseValues),
+		appv1.ToolName(agenthelm.ToolRenderRelease),
+		appv1.ToolName(agenthelm.ToolReleaseDiff),
 	}
 }
 

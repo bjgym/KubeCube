@@ -31,8 +31,10 @@ package mcp
 
 import (
 	"fmt"
+	"time"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // Resolve checks the session a token established against the session the
@@ -49,6 +51,21 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 	if recorded == nil {
 		return Session{}, fmt.Errorf("the token names a session that does not exist")
 	}
+	facts, err := scope.FactsOf(recorded)
+	if err != nil {
+		return Session{}, err
+	}
+	return ResolveWith(recorded, established, facts)
+}
+
+// ResolveWith resolves a token against the session and the three-level facts a
+// handler reads from the API. A scoped session's scope and capabilities are
+// compared with the token: tightening uses the live value, while an expansion
+// the token was not issued for is refused so the credential has to be rotated.
+func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.Facts) (Session, error) {
+	if recorded == nil {
+		return Session{}, fmt.Errorf("the token names a session that does not exist")
+	}
 	if established.UID != string(recorded.UID) {
 		return Session{}, fmt.Errorf("the token names session %s, not %s", established.UID, recorded.UID)
 	}
@@ -61,18 +78,46 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 	if recorded.Status.ExpiresAt == nil || recorded.Status.ExpiresAt.IsZero() {
 		return Session{}, fmt.Errorf("the session has no expiry, and a session without one is not trusted")
 	}
-	if recorded.Spec.Mode != established.Mode {
+	mode := effectiveMode(recorded, facts)
+	if !facts.Scoped && mode != established.Mode {
 		return Session{}, fmt.Errorf("the session's mode is now %q, and the token carries %q",
-			recorded.Spec.Mode, established.Mode)
+			mode, established.Mode)
 	}
-	if recorded.Spec.GroupRef.UID != established.GroupUID {
-		return Session{}, fmt.Errorf("the session is scoped to group %s, and the token carries %s",
-			recorded.Spec.GroupRef.UID, established.GroupUID)
+	if err := facts.Valid(); err != nil {
+		return Session{}, err
 	}
-	if recorded.Spec.Mode == appv1.SessionModeSandbox &&
-		recorded.Status.SandboxNamespaceUID != established.SandboxNamespaceUID {
-		return Session{}, fmt.Errorf("the session's sandbox is no longer the one the token was issued for")
+	if facts.Scoped {
+		if !established.Scoped {
+			return Session{}, fmt.Errorf("the session is now scoped to %s %s, and the token was issued for an old session", facts.Scope.Kind, facts.Scope.Ref.Name)
+		}
+		if !facts.Scope.Equal(established.Scope) {
+			return Session{}, fmt.Errorf("the session is scoped to %s %s, and the token carries %s %s",
+				facts.Scope.Kind, facts.Scope.Ref.UID, established.Scope.Kind, established.Scope.Ref.UID)
+		}
+		for _, capability := range facts.Capabilities {
+			if !scope.HasCapability(established.Capabilities, capability) {
+				return Session{}, fmt.Errorf("the session now has the %s capability, which the token was not issued for", capability)
+			}
+		}
+		for _, capability := range recorded.Spec.EnvironmentCapabilities {
+			if !environmentCapabilityContains(established.EnvironmentCapabilities, capability) {
+				return Session{}, fmt.Errorf("the session now has the %s environment capability, which the token was not issued for", capability)
+			}
+		}
+	} else {
+		if established.Scoped {
+			return Session{}, fmt.Errorf("the token was issued for a scoped session, and the session no longer has one")
+		}
+		if recorded.Spec.GroupRef.UID != established.GroupUID {
+			return Session{}, fmt.Errorf("the session is scoped to group %s, and the token carries %s",
+				recorded.Spec.GroupRef.UID, established.GroupUID)
+		}
 	}
+	// The session may outlive its sandbox. A token whose sandbox is gone or
+	// replaced keeps its non-sandbox capabilities, while its sandbox authority
+	// is cleared rather than transferred to a new sandbox.
+	sandboxAuthorized := established.SandboxNamespaceUID != "" &&
+		recorded.Status.SandboxNamespaceUID == established.SandboxNamespaceUID
 	// The owner is compared rather than trusted: the token's subject is the
 	// identity every action is attributed to — on a cluster-grain member it is
 	// also what the platform impersonates, while a namespace-grain request runs
@@ -89,16 +134,45 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 		tools = append(tools, string(tool))
 	}
 
-	return Session{
-		UID:                 string(recorded.UID),
-		Owner:               recorded.Spec.Owner.User,
-		SessionNamespace:    recorded.Namespace,
-		SessionName:         recorded.Name,
-		TokenJTI:            recorded.Status.TokenJTI,
-		GroupUID:            recorded.Spec.GroupRef.UID,
-		SandboxNamespaceUID: recorded.Status.SandboxNamespaceUID,
-		Mode:                recorded.Spec.Mode,
-		Tools:               tools,
-		ExpiresAt:           recorded.Status.ExpiresAt.Time,
-	}, nil
+	resolved := Session{
+		UID:              string(recorded.UID),
+		Owner:            recorded.Spec.Owner.User,
+		SessionNamespace: recorded.Namespace,
+		SessionName:      recorded.Name,
+		TokenJTI:         recorded.Status.TokenJTI,
+		GroupUID:         recorded.Spec.GroupRef.UID,
+		Mode:             mode,
+		Tools:            tools,
+		ExpiresAt:        recorded.Status.ExpiresAt.Time,
+	}
+	if sandboxAuthorized {
+		resolved.SandboxNamespaceUID = established.SandboxNamespaceUID
+		resolved.SandboxExpiresAt = earlierTime(established.SandboxExpiresAt, sandboxExpiryOf(recorded))
+	}
+	if facts.Scoped {
+		resolved.Scoped = true
+		resolved.Scope = facts.Scope
+		resolved.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
+		resolved.EnvironmentCapabilities = append([]appv1.EnvironmentCapability(nil), recorded.Spec.EnvironmentCapabilities...)
+		if facts.Scope.Kind == scope.KindResourceGroup {
+			resolved.GroupUID = facts.Scope.Ref.UID
+		}
+	}
+	return resolved, nil
+}
+
+// earlierTime keeps the tighter of a token's sandbox deadline and the live
+// sandbox deadline. A token issued for a shorter sandbox cannot be extended by
+// editing the session; a shortened sandbox stops the token earlier too.
+func earlierTime(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero():
+		return a
+	case a.Before(b):
+		return a
+	default:
+		return b
+	}
 }

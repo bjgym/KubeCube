@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // Target is the object a decision is about.
@@ -46,6 +47,11 @@ import (
 type Target struct {
 	// Namespace the object lives in.
 	Namespace string
+
+	// Cluster the object lives in, when the caller resolved it. A grant and a
+	// session scope name their cluster; a target without one cannot be checked
+	// against them, which is why a caller that knows it should set it.
+	Cluster string
 
 	// UID is the object's identity when the caller has read it. A selector that
 	// names a UID does not match a recreated object with the same name.
@@ -74,7 +80,42 @@ type Target struct {
 	// be reproduced in a sandbox without the agent reading the credentials that
 	// were used to configure it.
 	Secret bool
+
+	// Protected marks an object whose lifecycle is owned by an environment or
+	// another derived member. A generic write is refused even when a grant
+	// names it; the environment's own operations are the way to change it.
+	Protected bool
+
+	// GroupUID is the resource group the target belongs to when the caller
+	// resolved it from the object's owner chain or membership. It lets a
+	// tenant or project decision read the target group's protection even when
+	// a derived object carries no label of its own.
+	GroupUID string
 }
+
+// Outcome is the unified answer the design names for one authorization
+// question. Allowed and Denied are final; the three middle answers tell the
+// caller which flow the request belongs in. It is the shared vocabulary's type
+// rather than a second copy, so a preview, an MCP discovery answer and the
+// environment execution decision can quote one set of states.
+type Outcome = scope.Outcome
+
+const (
+	// OutcomeDenied is an explicit refusal.
+	OutcomeDenied = scope.OutcomeDenied
+
+	// OutcomeAllowed may execute now.
+	OutcomeAllowed = scope.OutcomeAllowed
+
+	// OutcomePermissionRequired may ask for a temporary read authorization.
+	OutcomePermissionRequired = scope.OutcomePermissionRequired
+
+	// OutcomeApprovalRequired needs a human modification approval.
+	OutcomeApprovalRequired = scope.OutcomeApprovalRequired
+
+	// OutcomeChangeRequired needs a change request.
+	OutcomeChangeRequired = scope.OutcomeChangeRequired
+)
 
 // Decision is the answer to one authorization question.
 //
@@ -83,6 +124,11 @@ type Target struct {
 // and the name into the refusal a caller shows the model, which is what lets it
 // ask for the right thing instead of guessing.
 type Decision struct {
+	// Outcome is the unified answer a preview, a call and an approval flow all
+	// read. Allowed is kept as the convenience boolean for callers that only
+	// need to know whether to proceed now.
+	Outcome Outcome
+
 	// Allowed is whether the call may proceed.
 	Allowed bool
 
@@ -105,6 +151,21 @@ type Decision struct {
 	// Constraints carries the limits of the authorization that allowed the
 	// call. A handler enforces them before touching the member cluster.
 	Constraints *appv1.PermissionConstraints
+}
+
+// LiveAuthorizer checks the session owner's real permissions at execution
+// time. It is what makes a grant a ceiling rather than a substitute for the
+// owner's own RBAC: losing the permission stops an otherwise allowed call.
+type LiveAuthorizer interface {
+	Allow(ctx context.Context, operation appv1.PermissionOperation, target Target) (bool, string)
+}
+
+// LiveAuthorizerFunc adapts a function to LiveAuthorizer.
+type LiveAuthorizerFunc func(ctx context.Context, operation appv1.PermissionOperation, target Target) (bool, string)
+
+// Allow calls the function.
+func (f LiveAuthorizerFunc) Allow(ctx context.Context, operation appv1.PermissionOperation, target Target) (bool, string) {
+	return f(ctx, operation, target)
 }
 
 // Resolver answers the authorization questions of one request.

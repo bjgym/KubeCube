@@ -315,6 +315,11 @@ func ignoreAlreadyExists(err error) error {
 // by another controller — so it is asked about with a SubjectAccessReview rather
 // than inferred from the namespace existing.
 func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
+	scope, _ := session.EffectiveScope()
+	if scope.Kind != appv1.SessionScopeKindResourceGroup {
+		return r.holdScopeUnsupported(ctx, session, "SandboxNotSupported",
+			"only a resource-group session can have a sandbox; tenant and project sessions are for reading and requesting access")
+	}
 	// A namespace-grain session never gets a sandbox namespace. The API refuses
 	// the mode and the controller's observe path holds the session Pending; this
 	// guard is the last line so no future caller of ensureSandbox can create a
@@ -339,7 +344,8 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 		return ctrl.Result{}, fmt.Errorf("the session %s/%s cannot be given a sandbox: no member cluster client is configured", session.Namespace, session.Name)
 	}
 
-	cluster := session.Spec.GroupRef.Cluster
+	groupRef := groupRefOfSession(session)
+	cluster := groupRef.Cluster
 	if cluster == "" {
 		return ctrl.Result{}, r.holdSandbox(ctx, session, SandboxProvisioningCondition, "NoCluster",
 			"the session names no cluster, so no sandbox can be created for it")
@@ -351,13 +357,13 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	// the quota chain and the ownership labels are facts of that namespace. They
 	// are read live rather than copied from the session: a session records the
 	// group by UID, not the tenancy of a namespace.
-	space, err := r.Sandbox.GetNamespace(ctx, cluster, session.Spec.GroupRef.Namespace)
+	space, err := r.Sandbox.GetNamespace(ctx, cluster, groupRef.Namespace)
 	if err != nil {
 		if isNotFound(err) {
 			return ctrl.Result{RequeueAfter: groupLookupInterval}, r.holdSandbox(ctx, session, SandboxProvisioningCondition,
-				"SpaceUnavailable", fmt.Sprintf("the namespace %q of the group is not in cluster %q", session.Spec.GroupRef.Namespace, cluster))
+				"SpaceUnavailable", fmt.Sprintf("the namespace %q of the group is not in cluster %q", groupRef.Namespace, cluster))
 		}
-		return ctrl.Result{}, fmt.Errorf("reading the group's namespace %q in cluster %q: %w", session.Spec.GroupRef.Namespace, cluster, err)
+		return ctrl.Result{}, fmt.Errorf("reading the group's namespace %q in cluster %q: %w", groupRef.Namespace, cluster, err)
 	}
 
 	tenant, hasTenant := ownership.TenantOf(space)
@@ -455,6 +461,9 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	status.Phase = appv1.SessionPhaseReady
 	status.ObservedGeneration = session.Generation
 	status.ExpiresAt = sessionTTLOf(session, group, now)
+	if status.ExpiresAt != nil {
+		status.SandboxExpiresAt = sandboxExpiresAtOf(session, status.ExpiresAt.Time, now)
+	}
 	meta.RemoveStatusCondition(&status.Conditions, SandboxProvisioningCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxRBACPendingCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxObjectConflictCondition)
@@ -462,12 +471,21 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
 	meta.RemoveStatusCondition(&status.Conditions, GrainUnsupportedCondition)
+	meta.RemoveStatusCondition(&status.Conditions, ScopeUnsupportedCondition)
+	meta.RemoveStatusCondition(&status.Conditions, SandboxExpiredCondition)
 
 	if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	requeue := time.Until(status.ExpiresAt.Time)
+	if status.ExpiresAt == nil {
+		status.ExpiresAt = &metav1.Time{Time: now.Add(sessionTTL(session, group))}
+	}
+	deadline := status.ExpiresAt.Time
+	if status.SandboxExpiresAt != nil && status.SandboxExpiresAt.Time.Before(deadline) {
+		deadline = status.SandboxExpiresAt.Time
+	}
+	requeue := time.Until(deadline)
 	if requeue > sandboxSweepInterval {
 		requeue = sandboxSweepInterval
 	}
@@ -718,7 +736,23 @@ func sessionTTLOf(session *appv1.AgentSession, group *appv1.ResourceGroup, now t
 	if session.Status.ExpiresAt != nil {
 		return session.Status.ExpiresAt
 	}
-	return &metav1.Time{Time: now.Add(sessionTTL(group))}
+	return &metav1.Time{Time: now.Add(sessionTTL(session, group))}
+}
+
+// sandboxExpiresAtOf bounds the sandbox by its own TTL, never letting it
+// outlive the session. It is written once, like the session expiry.
+func sandboxExpiresAtOf(session *appv1.AgentSession, sessionExpiresAt, now time.Time) *metav1.Time {
+	if session.Status.SandboxExpiresAt != nil {
+		return session.Status.SandboxExpiresAt
+	}
+	expiresAt := &metav1.Time{Time: sessionExpiresAt}
+	if session.Spec.Sandbox.TTL != nil && session.Spec.Sandbox.TTL.Duration > 0 {
+		candidate := now.Add(session.Spec.Sandbox.TTL.Duration)
+		if candidate.Before(sessionExpiresAt) {
+			return &metav1.Time{Time: candidate}
+		}
+	}
+	return expiresAt
 }
 
 // refreshSmokeTests reads the Jobs of smoke tests still marked Pending and
@@ -729,7 +763,7 @@ func (r *Reconciler) refreshSmokeTests(ctx context.Context, session *appv1.Agent
 		return false
 	}
 
-	cluster := session.Spec.GroupRef.Cluster
+	cluster := groupRefOfSession(session).Cluster
 	namespace := session.Status.SandboxNamespace
 	running := false
 	status := session.Status
@@ -823,7 +857,7 @@ func (r *Reconciler) destroySandbox(ctx context.Context, session *appv1.AgentSes
 	if session.Status.SandboxNamespace == "" || r.Sandbox == nil {
 		return nil
 	}
-	cluster := session.Spec.GroupRef.Cluster
+	cluster := groupRefOfSession(session).Cluster
 	if cluster == "" {
 		return nil
 	}

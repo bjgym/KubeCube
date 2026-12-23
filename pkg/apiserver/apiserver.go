@@ -45,6 +45,7 @@ import (
 	cubeinstall "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/install"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/k8s"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/key"
+	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/platformmcp"
 	resourcemanage "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/resourcemanage/handle"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/scout"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/user"
@@ -81,7 +82,8 @@ func registerCubeAPI(cfg *Config) http.Handler {
 
 	// register apis do not need middlewares
 	auditHandler := auditmw.NewHandler(cfg.Gi18nManagers)
-	apisOutsideMiddlewares(router, &auditHandler)
+	platformMCP := platformmcp.NewHandler()
+	apisOutsideMiddlewares(router, &auditHandler, platformMCP)
 
 	// The onboarding bootstrap routes fetch the files one command needs: the
 	// script, the manifests, the chart and the registration credential. They are
@@ -97,6 +99,12 @@ func registerCubeAPI(cfg *Config) http.Handler {
 	// requests. They are registered here, after the middlewares, because they are
 	// the console's calls and carry a person's token.
 	cubeagent.NewHandler().AddApisTo(router)
+
+	// Platform MCP personal-centre APIs: the external authorizations a person
+	// can list, create and revoke. The MCP endpoint itself is mounted outside
+	// the console middlewares in apisOutsideMiddlewares because it also accepts
+	// a grant token the console's authenticator does not speak.
+	platformMCP.AddApisTo(router)
 
 	// clusters apis handler
 	cluster.NewHandler().AddApisTo(router)
@@ -201,7 +209,13 @@ func withSimpleServer(s *APIServer) *APIServer {
 	return s
 }
 
-func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler) {
+func apisOutsideMiddlewares(root *gin.Engine, auditHandler *auditmw.Handler, platformMCP *platformmcp.Handler) {
+	// Platform MCP is user-scoped: a console token is an assistant and a
+	// revocable platform grant is an external client. It is registered before
+	// the console middlewares because the console's auth would refuse a grant
+	// token and would accept a resource session token as a nameless user.
+	platformMCP.AddPlatformMCPTo(root, auditHandler)
+
 	// The agent surface answers with its own credential: a session token rather
 	// than a person's, verified against the agent signing key. It is registered
 	// before the middlewares because the console's auth would otherwise read that

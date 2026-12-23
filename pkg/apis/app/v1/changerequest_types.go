@@ -46,6 +46,123 @@ const (
 	ChangeRequestPhaseCancelled ChangeRequestPhase = "Cancelled"
 )
 
+// ChangeSource is where a proposed change came from. A sandbox change is a
+// validated change set; a Helm change is a release revision; a session change
+// is a tenant/project session's server-generated proposal; a manual change is a
+// declared proposal with an explicit target. The source decides which evidence
+// is required and which path may land the change.
+// +kubebuilder:validation:Enum=Sandbox;Helm;Session;Manual
+type ChangeSource string
+
+const (
+	// ChangeSourceSandbox is a change set validated in a session's sandbox.
+	ChangeSourceSandbox ChangeSource = "Sandbox"
+
+	// ChangeSourceHelm is a Helm install, upgrade, rollback or uninstall whose
+	// rendered objects and hooks were checked.
+	ChangeSourceHelm ChangeSource = "Helm"
+
+	// ChangeSourceSession is a server-generated proposal from a tenant or
+	// project session that has no sandbox.
+	ChangeSourceSession ChangeSource = "Session"
+
+	// ChangeSourceManual is a declared change with an explicit target set.
+	ChangeSourceManual ChangeSource = "Manual"
+)
+
+// ChangeTargetOperation is what a change would do to one target.
+// +kubebuilder:validation:Enum=create;update;delete
+type ChangeTargetOperation string
+
+const (
+	ChangeTargetCreate ChangeTargetOperation = "create"
+	ChangeTargetUpdate ChangeTargetOperation = "update"
+	ChangeTargetDelete ChangeTargetOperation = "delete"
+)
+
+// ChangeTarget is one complete object a change would touch. It carries the
+// cluster as well as the object identity because a change may cross namespaces
+// and a Helm release may own cluster-scoped objects.
+type ChangeTarget struct {
+	Cluster    string `json:"cluster"`
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	Name string `json:"name"`
+
+	// UID is the current object identity for an update or delete. It is empty
+	// for a create.
+	// +optional
+	UID string `json:"uid,omitempty"`
+
+	// Operation is create, update or delete.
+	// +optional
+	Operation ChangeTargetOperation `json:"operation,omitempty"`
+}
+
+// EvidenceCheck is one named validation check outside the sandbox's fixed
+// four (dry run, policy, quota, smoke test). A Helm render check or a
+// server-side schema check is recorded here rather than being forced into a
+// field it does not mean.
+type EvidenceCheck struct {
+	Name   string         `json:"name"`
+	Result EvidenceResult `json:"result"`
+
+	// Source is where the check ran, for example "helm-render" or
+	// "api-server".
+	// +optional
+	Source string `json:"source,omitempty"`
+
+	// Digest binds the check to the content it examined.
+	// +optional
+	Digest string `json:"digest,omitempty"`
+
+	// Message is a short human-readable result.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// HelmEvidence is the evidence a Helm change carries before it can become a
+// change request. The current and desired object sets make an out-of-scope or
+// forbidden object visible before approval, and hooks are recorded separately
+// because Helm hooks can outlive the release.
+type HelmEvidence struct {
+	// Release is the release binding the change belongs to.
+	// +optional
+	Release *HelmReleaseBinding `json:"release,omitempty"`
+
+	// Current is the set of objects the release currently owns.
+	// +optional
+	Current []ChangeTarget `json:"current,omitempty"`
+
+	// Desired is the set of objects the next revision would own.
+	// +optional
+	Desired []ChangeTarget `json:"desired,omitempty"`
+
+	// Added are objects the next revision creates.
+	// +optional
+	Added []ChangeTarget `json:"added,omitempty"`
+
+	// Modified are objects the next revision changes.
+	// +optional
+	Modified []ChangeTarget `json:"modified,omitempty"`
+
+	// Removed are objects the next revision deletes.
+	// +optional
+	Removed []ChangeTarget `json:"removed,omitempty"`
+
+	// Hooks are objects Helm hooks would create or change outside the release.
+	// +optional
+	Hooks []ChangeTarget `json:"hooks,omitempty"`
+
+	// Digest is the digest of the rendered revision the evidence describes.
+	// +optional
+	Digest string `json:"digest,omitempty"`
+}
+
 // EvidenceResult is the outcome of one check the platform ran while a change
 // was being prepared.
 //
@@ -105,13 +222,24 @@ type EvidenceQuota struct {
 // ones on ChangeSet, which is what stops a reviewer approving one set of
 // manifests while reading the checks for another.
 type Evidence struct {
-	// Digest must equal ChangeSet.Digest.
+	// Source is where this evidence was gathered. An empty value means the
+	// legacy sandbox evidence.
+	// +optional
+	Source ChangeSource `json:"source,omitempty"`
+
+	// Digest must equal ChangeSet.Digest for sandbox evidence.
 	// +optional
 	Digest string `json:"digest,omitempty"`
 
-	// SandboxUID must equal ChangeSet.SandboxUID.
+	// SandboxUID must equal ChangeSet.SandboxUID for sandbox evidence.
 	// +optional
 	SandboxUID string `json:"sandboxUID,omitempty"`
+
+	// ChangeRef names the trusted change content for a source that has no
+	// sandbox change set, such as a Helm render or a server-generated
+	// tenant/project proposal.
+	// +optional
+	ChangeRef *ObjectRef `json:"changeRef,omitempty"`
 
 	// +optional
 	DryRun EvidenceResult `json:"dryRun,omitempty"`
@@ -124,23 +252,52 @@ type Evidence struct {
 
 	// +optional
 	SmokeTest EvidenceResult `json:"smokeTest,omitempty"`
+
+	// +optional
+	Checks []EvidenceCheck `json:"checks,omitempty"`
+
+	// +optional
+	Helm *HelmEvidence `json:"helm,omitempty"`
 }
 
 // ChangeRequestSpec defines the desired state of ChangeRequest
 type ChangeRequestSpec struct {
-	GroupRef GroupRef `json:"groupRef"`
+	// GroupRef is present when the change is made inside a resource group's
+	// context. A tenant or project session may propose a change without one.
+	// +optional
+	GroupRef GroupRef `json:"groupRef,omitempty"`
 
 	// SessionRef names the AgentSession that produced the change. It carries
 	// the session UID, so a name deleted and recreated does not inherit the
 	// change requests of the session that held it.
 	SessionRef ObjectRef `json:"sessionRef"`
 
+	// Source is Sandbox, Helm, Session or Manual. An empty value is read as
+	// Sandbox for records written before the field existed.
+	// +optional
+	Source ChangeSource `json:"source,omitempty"`
+
+	// Environment is the deployment level the change target sits in, recorded
+	// so a request outside a group can still resolve its approval level.
+	// +optional
+	Environment Environment `json:"environment,omitempty"`
+
+	// Targets are the complete object set the change touches. A sandbox
+	// change set carries them in its ConfigMap; a Helm or session change
+	// states them here so review does not depend on reading an arbitrary
+	// ConfigMap.
+	// +optional
+	Targets []ChangeTarget `json:"targets,omitempty"`
+
 	// Summary is what the change does, in the words a reviewer reads first.
 	// +kubebuilder:validation:MaxLength=200
 	// +optional
 	Summary string `json:"summary,omitempty"`
 
-	ChangeSet ChangeSet `json:"changeSet"`
+	// ChangeSet is the sandbox change set for a Sandbox change. It is absent
+	// for a source that has its own trusted content reference.
+	// +optional
+	ChangeSet ChangeSet `json:"changeSet,omitempty"`
 
 	// +optional
 	Evidence Evidence `json:"evidence,omitempty"`
@@ -181,6 +338,12 @@ type ChangeRequestStatus struct {
 	// +optional
 	RequiredApprovers int `json:"requiredApprovers,omitempty"`
 
+	// ApprovalSnapshot is the immutable policy basis copied when the request
+	// was created: the ChangeApprovalPolicy identity, environment, count and
+	// rules. Later edits to the singleton policy do not affect this request.
+	// +optional
+	ApprovalSnapshot *ApprovalSnapshot `json:"approvalSnapshot,omitempty"`
+
 	// LandedBy records the human who landed the change, once it is Applied.
 	// +optional
 	LandedBy string `json:"landedBy,omitempty"`
@@ -202,6 +365,7 @@ type ChangeRequestStatus struct {
 // ChangeRequest is the Schema for the changerequests API
 // +kubebuilder:resource:categories="kubecube",scope="Namespaced"
 // +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.spec.groupRef.name`
+// +kubebuilder:printcolumn:name="Source",type=string,JSONPath=`.spec.source`
 // +kubebuilder:printcolumn:name="Session",type=string,JSONPath=`.spec.sessionRef.name`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"

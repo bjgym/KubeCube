@@ -50,21 +50,45 @@ func TestCatalogueMatchesTheAPIToolNames(t *testing.T) {
 		api[string(name)] = true
 	}
 
+	// Helm and environment tools are advertised before the API enum carries
+	// their individual names: Helm's owner adds its list, and the environment
+	// family is admitted through agent_environment. They still have to be
+	// advertised exactly once and the API's own names all have to be present.
+	provisional := make(map[string]bool)
+	for _, tool := range HelmTools() {
+		if !api[tool.Name] {
+			provisional[tool.Name] = true
+		}
+	}
+	for _, name := range EnvironmentToolNames() {
+		if !api[name] {
+			provisional[name] = true
+		}
+	}
+
 	advertised := make(map[string]bool)
 	for _, tool := range Catalogue() {
+		if advertised[tool.Name] {
+			t.Errorf("this surface advertises %q more than once", tool.Name)
+		}
 		advertised[tool.Name] = true
-		if !api[tool.Name] {
-			t.Errorf("this surface advertises %q, which the API does not name", tool.Name)
+
+		if api[tool.Name] {
+			delete(api, tool.Name)
 			continue
 		}
-		delete(api, tool.Name)
+		if !provisional[tool.Name] {
+			t.Errorf("this surface advertises %q, which neither the API nor a known tool family names", tool.Name)
+			continue
+		}
+		delete(provisional, tool.Name)
 	}
 
 	for name := range api {
 		t.Errorf("the API names %q, which this surface does not advertise", name)
 	}
-	if len(advertised) != len(appv1.ToolNames()) {
-		t.Errorf("the catalogue has %d tools, and the API names %d", len(advertised), len(appv1.ToolNames()))
+	for name := range provisional {
+		t.Errorf("the tool family names %q, which this surface does not advertise", name)
 	}
 }
 
@@ -74,8 +98,8 @@ func TestCatalogueMatchesTheAPIToolNames(t *testing.T) {
 func TestCatalogueOrderFollowsTheAPIEnum(t *testing.T) {
 	catalogue := Catalogue()
 	names := appv1.ToolNames()
-	if len(catalogue) != len(names) {
-		t.Fatalf("catalogue has %d tools, want %d", len(catalogue), len(names))
+	if len(catalogue) < len(names) {
+		t.Fatalf("catalogue has %d tools, want at least the API's %d", len(catalogue), len(names))
 	}
 	for i, name := range names {
 		if catalogue[i].Name != string(name) {

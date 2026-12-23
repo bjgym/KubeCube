@@ -61,7 +61,10 @@ func TestClassesAgreeWithTheTiers(t *testing.T) {
 		}
 
 		allowedTiers := map[Class][]mcp.Tier{
-			ClassSession: {mcp.TierRead, mcp.TierSubmit},
+			// Session control spans a read and two submissions. The environment
+			// family is session-controlled too, but its side effects sit in the
+			// environment-write tier, so a session-class tool may be either.
+			ClassSession: {mcp.TierRead, mcp.TierSubmit, mcp.TierEnvironmentWrite},
 			ClassResource: {
 				mcp.TierRead,
 				mcp.TierPropose,
@@ -96,8 +99,8 @@ func TestOnlyResourceToolsAreAuthorizable(t *testing.T) {
 	}
 
 	authorizable := AuthorizableTools()
-	if len(authorizable) != 7 {
-		t.Fatalf("len(AuthorizableTools()) = %d, want the seven group-reading tools", len(authorizable))
+	if len(authorizable) != 13 {
+		t.Fatalf("len(AuthorizableTools()) = %d, want the seven group-reading tools and six Helm reads", len(authorizable))
 	}
 	for _, name := range authorizable {
 		if !IsAuthorizable(name) {

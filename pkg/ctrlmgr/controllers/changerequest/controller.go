@@ -55,6 +55,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/utils/env"
 )
 
 const (
@@ -85,6 +86,7 @@ const (
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=changerequests,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=changerequests/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=app.kubecube.io,resources=resourcegroups,verbs=get;list;watch
+//+kubebuilder:rbac:groups=app.kubecube.io,resources=changeapprovalpolicies,verbs=get;list;watch
 
 // Reconciler advances one change request.
 type Reconciler struct {
@@ -147,14 +149,28 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 	}
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 
-	approval := resourcegroup.ApprovalFor(environment)
+	snapshot := status.ApprovalSnapshot
+	if snapshot == nil {
+		var err error
+		snapshot, err = r.approvalSnapshotFor(ctx, environment, change.Spec.Evidence.Digest)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		status.ApprovalSnapshot = snapshot
+		status.RequiredApprovers = snapshot.RequiredApprovers
+	}
+	if status.RequiredApprovers < 0 {
+		status.RequiredApprovers = 0
+	}
 
-	verdict := resourcegroup.Review(resourcegroup.Change{
-		Requester:   change.Status.Requester,
-		Environment: environment,
-		Approvers:   approversOf(change.Status.Approvals),
-		Evidence:    evidenceOf(change.Spec.Evidence),
-	})
+	review := *change
+	review.Status = status
+	verdict := resourcegroup.ReviewChangeRequest(&review)
+	if review.Spec.Source != "" && review.Spec.Source != appv1.ChangeSourceSandbox {
+		if evidence := resourcegroup.ValidateEvidence(resourcegroup.EvidenceOfChange(review.Spec.Evidence, review.Spec.Targets)); !evidence.MayLand {
+			verdict = evidence
+		}
+	}
 
 	setBoolCondition(&status, change, ApprovalsSatisfiedCondition, verdict.MayLand,
 		"ShortOfApprovals", verdict.Reason,
@@ -170,7 +186,7 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 		} else {
 			status.Phase = next
 			status.Message = fmt.Sprintf("%d approval(s) recorded: %s (this environment asks for %d)",
-				len(approversOf(change.Status.Approvals)), verdict.Reason, approval.Approvers)
+				len(approversOf(change.Status.Approvals)), verdict.Reason, snapshot.RequiredApprovers)
 		}
 	}
 
@@ -200,8 +216,26 @@ func (r *Reconciler) land(status *appv1.ChangeRequestStatus, change *appv1.Chang
 
 // environmentOf reads where the change's group sits.
 func (r *Reconciler) environmentOf(ctx context.Context, change *appv1.ChangeRequest) (appv1.Environment, string, error) {
+	source := change.Spec.Source
+	if source == "" {
+		source = appv1.ChangeSourceSandbox
+	}
+	// A non-sandbox change from a tenant or project session has no group to
+	// derive its level from; the API validated spec.environment, and the
+	// controller uses that same recorded level.
+	if source != appv1.ChangeSourceSandbox && change.Spec.Environment != "" {
+		switch change.Spec.Environment {
+		case appv1.EnvironmentProd, appv1.EnvironmentStaging, appv1.EnvironmentDev:
+			return change.Spec.Environment, "", nil
+		default:
+			return "", fmt.Sprintf("the change request records the unknown environment %q", change.Spec.Environment), nil
+		}
+	}
 	ref := change.Spec.GroupRef
 	if ref.Name == "" {
+		if source != appv1.ChangeSourceSandbox {
+			return "", "the non-sandbox change request names no environment and no group", nil
+		}
 		return "", "the change request names no group, so its approval threshold cannot be derived", nil
 	}
 	namespace := ref.Namespace
@@ -223,14 +257,21 @@ func (r *Reconciler) environmentOf(ctx context.Context, change *appv1.ChangeRequ
 	return group.Status.Environment, "", nil
 }
 
-// evidenceOf turns what the session recorded into the rules' own type.
-func evidenceOf(evidence appv1.Evidence) resourcegroup.Evidence {
-	return resourcegroup.Evidence{
-		DryRun:         evidence.DryRun,
-		Policy:         evidence.Policy,
-		SmokeTest:      evidence.SmokeTest,
-		QuotaEstimated: len(evidence.Quota.Delta) > 0 || len(evidence.Quota.Remaining) > 0,
+// approvalSnapshotFor reads the platform ChangeApprovalPolicy singleton and
+// freezes the count for one environment. A missing policy keeps the designed
+// defaults, so the controller still works before the singleton is installed.
+func (r *Reconciler) approvalSnapshotFor(ctx context.Context, environment appv1.Environment, digest string) (*appv1.ApprovalSnapshot, error) {
+	var policy *appv1.ChangeApprovalPolicy
+	object := &appv1.ChangeApprovalPolicy{}
+	key := types.NamespacedName{Namespace: env.CubeNamespace(), Name: appv1.ChangeApprovalPolicyName}
+	if err := r.Get(ctx, key, object); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+	} else {
+		policy = object
 	}
+	return resourcegroup.ChangeApprovalSnapshot(policy, environment, digest, metav1.Now().Time), nil
 }
 
 // approversOf flattens the ledger. The rules count distinct people themselves:
@@ -251,6 +292,16 @@ func approversOf(records []appv1.ApprovalRecord) []string {
 // session with the same name reuse a change set number without inheriting its
 // evidence.
 func evidenceBound(change *appv1.ChangeRequest) bool {
+	source := change.Spec.Source
+	if source != "" && source != appv1.ChangeSourceSandbox {
+		if len(change.Spec.Targets) == 0 {
+			return false
+		}
+		if source == appv1.ChangeSourceHelm && change.Spec.Evidence.Helm != nil && change.Spec.Evidence.Helm.Digest != "" {
+			return change.Spec.Evidence.Digest == "" || change.Spec.Evidence.Digest == change.Spec.Evidence.Helm.Digest
+		}
+		return change.Spec.Evidence.Digest != "" || change.Spec.Evidence.ChangeRef != nil || len(change.Spec.Evidence.Checks) > 0
+	}
 	if change.Spec.ChangeSet.Digest == "" || change.Spec.Evidence.Digest == "" {
 		return false
 	}

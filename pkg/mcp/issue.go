@@ -38,6 +38,7 @@ import (
 	"github.com/golang-jwt/jwt"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // NewJTI mints the identifier of one issued token. The platform records it on
@@ -64,14 +65,30 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 	if session == nil {
 		return SessionClaims{}, fmt.Errorf("no session was given")
 	}
+	facts, err := scope.FactsOf(session)
+	if err != nil {
+		return SessionClaims{}, err
+	}
+	return SessionClaimsOfWith(session, jti, now, facts)
+}
+
+// SessionClaimsOfWith builds the claims for one session with the three-level
+// facts a handler reads from the API. SessionClaimsOf is the legacy form; this
+// is the one a scoped session uses, and it is what lets a token carry an
+// immutable scope identity and the capability list it was issued with.
+func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time, facts scope.Facts) (SessionClaims, error) {
+	if session == nil {
+		return SessionClaims{}, fmt.Errorf("no session was given")
+	}
 	if session.UID == "" {
 		return SessionClaims{}, fmt.Errorf("the session has no UID, so a token for it could not be tied to it")
 	}
 	if jti == "" {
 		return SessionClaims{}, fmt.Errorf("no token id was given, so the token could not be revoked")
 	}
-	if session.Spec.Mode != appv1.SessionModeReadOnly && session.Spec.Mode != appv1.SessionModeSandbox {
-		return SessionClaims{}, fmt.Errorf("the session carries the unknown mode %q", session.Spec.Mode)
+	mode := effectiveMode(session, facts)
+	if mode != appv1.SessionModeReadOnly && mode != appv1.SessionModeSandbox {
+		return SessionClaims{}, fmt.Errorf("the session carries the unknown mode %q", mode)
 	}
 	if session.Status.ExpiresAt == nil || session.Status.ExpiresAt.IsZero() {
 		return SessionClaims{}, fmt.Errorf("the session has no expiry, and a session without one is not trusted")
@@ -82,10 +99,13 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 	if session.Spec.Owner.User == "" {
 		return SessionClaims{}, fmt.Errorf("the session records no owner, so nothing it did could be attributed")
 	}
+	if err := facts.Valid(); err != nil {
+		return SessionClaims{}, err
+	}
 
 	// A sandbox session writes somewhere, so it has to say where. A read-only
 	// session has no sandbox and is not asked for one.
-	if session.Spec.Mode == appv1.SessionModeSandbox && session.Status.SandboxNamespaceUID == "" {
+	if mode == appv1.SessionModeSandbox && session.Status.SandboxNamespaceUID == "" {
 		return SessionClaims{}, fmt.Errorf("the session may write in a sandbox but records no sandbox namespace")
 	}
 
@@ -94,13 +114,13 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 		tools = append(tools, string(tool))
 	}
 
-	return SessionClaims{
+	claims := SessionClaims{
 		SessionUID:          string(session.UID),
 		SessionNamespace:    session.Namespace,
 		SessionName:         session.Name,
 		GroupUID:            session.Spec.GroupRef.UID,
 		SandboxNamespaceUID: session.Status.SandboxNamespaceUID,
-		Mode:                Mode(session.Spec.Mode),
+		Mode:                Mode(mode),
 		Tools:               tools,
 		StandardClaims: jwt.StandardClaims{
 			Audience:  Audience,
@@ -109,5 +129,56 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 			ExpiresAt: session.Status.ExpiresAt.Unix(),
 			Subject:   session.Spec.Owner.User,
 		},
-	}, nil
+	}
+	if facts.Scoped {
+		claims.Scope = &facts.Scope
+		claims.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
+		for _, capability := range session.Spec.EnvironmentCapabilities {
+			claims.EnvironmentCapabilities = append(claims.EnvironmentCapabilities, string(capability))
+		}
+		if facts.Scope.Kind == scope.KindResourceGroup {
+			claims.GroupUID = facts.Scope.Ref.UID
+		}
+	}
+	if session.Status.SandboxNamespaceUID != "" {
+		if expiry := sandboxExpiryOf(session); !expiry.IsZero() {
+			claims.SandboxExpiresAt = expiry.Unix()
+		}
+	}
+	return claims, nil
+}
+
+// sandboxExpiryOf is the sandbox's own deadline when it has one and the
+// session's deadline otherwise, because an unset sandbox expiry means the
+// sandbox is bounded by the session.
+func sandboxExpiryOf(session *appv1.AgentSession) time.Time {
+	if session == nil {
+		return time.Time{}
+	}
+	if session.Status.SandboxExpiresAt != nil && !session.Status.SandboxExpiresAt.IsZero() {
+		return session.Status.SandboxExpiresAt.Time
+	}
+	if session.Status.ExpiresAt != nil && !session.Status.ExpiresAt.IsZero() {
+		return session.Status.ExpiresAt.Time
+	}
+	return time.Time{}
+}
+
+// effectiveMode gives a scoped session the mode its token gate needs. The
+// three-level model decides writes by capabilities and operation rules rather
+// than by mode; the token still carries readonly or sandbox so existing
+// readers, the sandbox gate and old tokens keep one vocabulary. A legacy
+// session keeps exactly the mode it recorded.
+func effectiveMode(session *appv1.AgentSession, facts scope.Facts) appv1.SessionMode {
+	if !facts.Scoped {
+		return session.Spec.Mode
+	}
+	// A scoped session's sandbox lifetime is independent of the session's.
+	// When the controller clears the sandbox UID the session stays usable for
+	// its non-sandbox capabilities; the token can only describe the sandbox
+	// that is actually present.
+	if session.Status.SandboxNamespaceUID == "" {
+		return appv1.SessionModeReadOnly
+	}
+	return appv1.SessionModeSandbox
 }

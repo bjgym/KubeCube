@@ -76,7 +76,7 @@ func (r *Reconciler) sandboxNetworkPolicyFor(ctx context.Context, session *appv1
 			sessionPolicy = policy
 			break
 		}
-		if policy.Spec.GroupRef != nil && policy.Spec.GroupRef.UID == session.Spec.GroupRef.UID {
+		if policy.Spec.GroupRef != nil && policy.Spec.GroupRef.UID == groupRefOfSession(session).UID {
 			groupPolicy = policy
 		}
 	}
@@ -87,7 +87,7 @@ func (r *Reconciler) sandboxNetworkPolicyFor(ctx context.Context, session *appv1
 	if chosen == nil {
 		return sandboxNetworkPolicy(namespace), nil
 	}
-	return networkPolicyFromObject(chosen, namespace, session.Spec.GroupRef.Namespace)
+	return networkPolicyFromObject(chosen, namespace, groupRefOfSession(session).Namespace)
 }
 
 func networkPolicyFromObject(policy *appv1.AgentSandboxNetworkPolicy, namespace, groupNamespace string) (*networkingv1.NetworkPolicy, error) {

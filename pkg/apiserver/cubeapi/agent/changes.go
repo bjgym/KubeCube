@@ -34,6 +34,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -74,6 +75,18 @@ type proposeRequestBody struct {
 	Summary        string `json:"summary"`
 	ChangeSet      string `json:"changeSet"`
 	IdempotencyKey string `json:"idempotencyKey"`
+
+	// Source is Sandbox, Helm, Session or Manual. An empty value with a
+	// changeSet is the legacy sandbox proposal; an empty value with targets or
+	// evidence is inferred from the evidence.
+	Source appv1.ChangeSource `json:"source,omitempty"`
+
+	// Targets are the complete object set a non-sandbox change touches.
+	Targets []appv1.ChangeTarget `json:"targets,omitempty"`
+
+	// Evidence is the validation evidence a non-sandbox source carries. The
+	// server validates its shape and binds it to the targets and digest.
+	Evidence *appv1.Evidence `json:"evidence,omitempty"`
 }
 
 // proposeChange creates the record a person reviews.
@@ -102,8 +115,29 @@ func proposeChange(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the request could not be read: %s", err.Error())
 		return
 	}
-	if body.ChangeSet == "" || body.IdempotencyKey == "" {
-		fail(c, http.StatusBadRequest, "a change needs the change set its evidence was gathered for and an idempotency key")
+	if body.IdempotencyKey == "" {
+		fail(c, http.StatusBadRequest, "a change needs an idempotency key")
+		return
+	}
+	source := body.Source
+	if source == "" {
+		switch {
+		case body.ChangeSet != "":
+			source = appv1.ChangeSourceSandbox
+		case body.Evidence != nil && body.Evidence.Helm != nil:
+			source = appv1.ChangeSourceHelm
+		case body.Evidence != nil || len(body.Targets) > 0:
+			source = appv1.ChangeSourceSession
+		default:
+			source = appv1.ChangeSourceSandbox
+		}
+	}
+	if source != appv1.ChangeSourceSandbox {
+		proposeNonSandboxChange(c, session, body, source)
+		return
+	}
+	if body.ChangeSet == "" {
+		fail(c, http.StatusBadRequest, "a sandbox change needs the change set its evidence was gathered for")
 		return
 	}
 
@@ -155,7 +189,12 @@ func proposeChange(c *gin.Context) {
 		return
 	}
 
-	approval := resourcegroup.ApprovalFor(group.Status.Environment)
+	changePolicy, err := loadChangeApprovalPolicy(c.Request.Context())
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	approval := resourcegroup.ChangeApprovalFor(group.Status.Environment, changePolicy)
 
 	name, err := agentapi.RequestName(constants.RequestIDPrefixChange, sessionUID, body.IdempotencyKey)
 	if err != nil {
@@ -179,9 +218,12 @@ func proposeChange(c *gin.Context) {
 			Labels:    map[string]string{constants.LabelSessionUID: sessionUID},
 		},
 		Spec: appv1.ChangeRequestSpec{
-			GroupRef:   session.Spec.GroupRef,
-			SessionRef: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: sessionUID},
-			Summary:    body.Summary,
+			GroupRef:    session.Spec.GroupRef,
+			SessionRef:  appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: sessionUID},
+			Source:      appv1.ChangeSourceSandbox,
+			Environment: group.Status.Environment,
+			Targets:     changeTargetsFromObjects(record, cluster),
+			Summary:     body.Summary,
 			ChangeSet: appv1.ChangeSet{
 				Namespace:    namespace,
 				ConfigMapRef: body.ChangeSet,
@@ -189,6 +231,7 @@ func proposeChange(c *gin.Context) {
 				SandboxUID:   evidence.SandboxUID,
 			},
 			Evidence: appv1.Evidence{
+				Source:     appv1.ChangeSourceSandbox,
 				Digest:     evidence.Digest,
 				SandboxUID: evidence.SandboxUID,
 				DryRun:     evidence.DryRun,
@@ -203,6 +246,7 @@ func proposeChange(c *gin.Context) {
 			Phase:             appv1.ChangeRequestPhasePending,
 			Requester:         session.Spec.Owner.User,
 			RequiredApprovers: approval.Approvers,
+			ApprovalSnapshot:  resourcegroup.ChangeApprovalSnapshot(changePolicy, group.Status.Environment, evidence.Digest, time.Now()),
 			Message:           "waiting for people to approve it",
 		},
 	}
@@ -473,12 +517,18 @@ func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.Change
 	succeedAccepted(c, receiptBody(changeReceiptOf(updated)))
 }
 
-// landChangeRequest records that a person landed an accepted change through the
-// channel that owns the resources.
+// landChangeRequest lands an accepted change.
 //
-// Nothing is applied here. The change request is a record of a decision, and a
-// platform that wrote production objects would be a second write path nobody
-// reviewed.
+// A Helm change is executed here, by the platform, as the person landing it:
+// the executor re-reads the release, the binding and the policy, requires the
+// plan digest the change was approved against, and only then performs the
+// write. When the platform cannot perform it — no runner, no trusted content,
+// no live session, a release that moved after approval — the answer says so and
+// the record stays Accepted. A landing that was not performed is never
+// recorded as performed.
+//
+// Every other source is a record of a decision: the person landed it through
+// the channel that owns those resources, and nothing is applied here.
 func (h *Handler) landChangeRequest(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -502,23 +552,179 @@ func (h *Handler) landChangeRequest(c *gin.Context) {
 		return
 	}
 
-	updated, err := mutateChangeRequestStatus(c.Request.Context(), change, func(current *appv1.ChangeRequest) {
+	// Claim the one landing attempt before any member write. A retry or a
+	// concurrent land sees the claim and never starts a second Helm execution.
+	claimed, err := claimChangeLanding(c.Request.Context(), change, user)
+	if err != nil {
+		fail(c, http.StatusConflict, "%s", err.Error())
+		return
+	}
+	change = claimed
+
+	var helmOutcome *helmLandingOutcome
+	if change.Spec.Source == appv1.ChangeSourceHelm {
+		landed, ok := helmLandChange(c, change, user)
+		if !ok {
+			// A pre-runner refusal releases the claim. A runner error may have
+			// changed the member, so it keeps the claim and records that manual
+			// verification is required before any retry.
+			settleFailedHelmLanding(c, change, user, landed)
+			return
+		}
+		helmOutcome = &landed
+	}
+
+	var writebackErr error
+	if helmOutcome != nil {
+		writebackErr = helmWriteBackBinding(c.Request.Context(), change, *helmOutcome)
+	}
+
+	updated, err := mutateChangeRequestStatusChecked(c.Request.Context(), change, func(current *appv1.ChangeRequest) error {
+		if current.Status.Phase != appv1.ChangeRequestPhaseAccepted || current.Status.LandedBy != "" {
+			return fmt.Errorf("the change is no longer Accepted or was already landed")
+		}
+		claim := meta.FindStatusCondition(current.Status.Conditions, landingConditionType)
+		if claim == nil || claim.Reason != landingClaimReason || claim.Message != fmt.Sprintf("landing by %s", user) {
+			return fmt.Errorf("the landing claim for %s was lost before the landing could be recorded", user)
+		}
+
 		current.Status.Phase = next
 		current.Status.LandedBy = user
-		current.Status.Message = fmt.Sprintf("landed by %s", user)
+		message := fmt.Sprintf("landed by %s", user)
+		reason := "Landed"
+		conditionMessage := fmt.Sprintf("landed by %s", user)
+		if helmOutcome != nil {
+			message = helmOutcome.message(user)
+			reason = helmOutcome.reason()
+			conditionMessage = helmOutcome.condition(user)
+		}
+		if writebackErr != nil {
+			warning := fmt.Sprintf("; Helm binding writeback failed: %s", writebackErr.Error())
+			message += warning
+			conditionMessage += warning
+		}
+		current.Status.Message = message
 		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
-			Type:               "Landed",
+			Type:               landingConditionType,
 			Status:             metav1.ConditionTrue,
-			Reason:             "LandedByPerson",
-			Message:            fmt.Sprintf("%s recorded landing this change through the channel that owns the resources", user),
+			Reason:             reason,
+			Message:            conditionMessage,
 			ObservedGeneration: current.Generation,
 		})
+		if helmOutcome != nil {
+			if writebackErr != nil {
+				meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type:               "HelmBindingSynced",
+					Status:             metav1.ConditionFalse,
+					Reason:             "WriteBackFailed",
+					Message:            writebackErr.Error(),
+					ObservedGeneration: current.Generation,
+				})
+			} else {
+				meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+					Type:               "HelmBindingSynced",
+					Status:             metav1.ConditionTrue,
+					Reason:             "BindingUpdated",
+					Message:            "the resource group Helm binding was updated from the landed release",
+					ObservedGeneration: current.Generation,
+				})
+			}
+		}
+		return nil
 	})
 	if err != nil {
+		if helmOutcome == nil {
+			releaseChangeLandingClaim(c.Request.Context(), change, user)
+		} else {
+			// The member write ran before this status write. Audit the actual
+			// execution even though recording it failed, and keep the claim so
+			// a retry cannot execute it a second time.
+			helmSetLandingAudit(c, change, user, *helmOutcome)
+		}
 		fail(c, http.StatusInternalServerError, "recording the landing: %s", err.Error())
 		return
 	}
+	if helmOutcome != nil {
+		helmSetLandingAudit(c, change, user, *helmOutcome)
+	} else {
+		setChangeLandingAudit(c, change, user, nil)
+	}
 	succeedAccepted(c, receiptBody(changeReceiptOf(updated)))
+}
+
+// claimChangeLanding writes the single landing claim into the status. The
+// status resourceVersion makes the claim atomic between concurrent land calls.
+func claimChangeLanding(ctx context.Context, change *appv1.ChangeRequest, user string) (*appv1.ChangeRequest, error) {
+	pivotClient, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	var updated *appv1.ChangeRequest
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.ChangeRequest{}
+		if err := pivotClient.Direct().Get(ctx, types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, current); err != nil {
+			return err
+		}
+		if current.Status.LandedBy != "" {
+			return fmt.Errorf("the change was already landed by %s", current.Status.LandedBy)
+		}
+		if current.Status.Phase != appv1.ChangeRequestPhaseAccepted {
+			return fmt.Errorf("the change is %s, so it cannot be landed", current.Status.Phase)
+		}
+		if claim := meta.FindStatusCondition(current.Status.Conditions, landingConditionType); claim != nil && claim.Status != metav1.ConditionTrue {
+			return fmt.Errorf("the change is already being landed or requires manual verification: %s", claim.Message)
+		}
+		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+			Type:               landingConditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             landingClaimReason,
+			Message:            fmt.Sprintf("landing by %s", user),
+			ObservedGeneration: current.Generation,
+		})
+		if err := pivotClient.Direct().Status().Update(ctx, current); err != nil {
+			return err
+		}
+		updated = current
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// releaseChangeLandingClaim removes only the landing claim the named caller
+// wrote, after a refusal or a failed non-Helm landing. It never rewrites a
+// landed record.
+func releaseChangeLandingClaim(ctx context.Context, change *appv1.ChangeRequest, user string) {
+	pivotClient, err := pivot()
+	if err != nil {
+		return
+	}
+	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.ChangeRequest{}
+		if err := pivotClient.Direct().Get(ctx, types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, current); err != nil {
+			return err
+		}
+		if current.Status.LandedBy != "" {
+			return nil
+		}
+		expected := fmt.Sprintf("landing by %s", user)
+		conditions := make([]metav1.Condition, 0, len(current.Status.Conditions))
+		changed := false
+		for _, condition := range current.Status.Conditions {
+			if condition.Type == landingConditionType && condition.Reason == landingClaimReason && condition.Message == expected {
+				changed = true
+				continue
+			}
+			conditions = append(conditions, condition)
+		}
+		if !changed {
+			return nil
+		}
+		current.Status.Conditions = conditions
+		return pivotClient.Direct().Status().Update(ctx, current)
+	})
 }
 
 // authorizeChangeRequestWrite checks the caller may write a change request's
@@ -550,22 +756,39 @@ func checkReadAuthorized(ctx context.Context, cluster, user, namespace, resource
 // mutateChangeRequestStatus reads the record again inside a retry and writes its
 // status, so two decisions racing cannot overwrite each other's ledger.
 func mutateChangeRequestStatus(ctx context.Context, change *appv1.ChangeRequest, mutate func(*appv1.ChangeRequest)) (*appv1.ChangeRequest, error) {
+	return mutateChangeRequestStatusChecked(ctx, change, func(current *appv1.ChangeRequest) error {
+		mutate(current)
+		return nil
+	})
+}
+
+// mutateChangeRequestStatusChecked is mutateChangeRequestStatus with a
+// precondition: a mutation that decides the current object may no longer be
+// changed returns an error instead of overwriting the newer ledger.
+func mutateChangeRequestStatusChecked(ctx context.Context, change *appv1.ChangeRequest, mutate func(*appv1.ChangeRequest) error) (*appv1.ChangeRequest, error) {
 	pivotClient, err := pivot()
 	if err != nil {
 		return nil, err
 	}
-	current := &appv1.ChangeRequest{}
+	var updated *appv1.ChangeRequest
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &appv1.ChangeRequest{}
 		if err := pivotClient.Direct().Get(ctx, types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, current); err != nil {
 			return err
 		}
-		mutate(current)
-		return pivotClient.Direct().Status().Update(ctx, current)
+		if err := mutate(current); err != nil {
+			return err
+		}
+		if err := pivotClient.Direct().Status().Update(ctx, current); err != nil {
+			return err
+		}
+		updated = current
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return current, nil
+	return updated, nil
 }
 
 // readChangeRequest reads one change request and answers the request when it is
@@ -582,4 +805,310 @@ func readChangeRequest(c *gin.Context, namespace, name string) (*appv1.ChangeReq
 		return nil, false
 	}
 	return change, true
+}
+
+// proposeNonSandboxChange records a Helm, session-generated or manual change.
+// It never writes a member object: it validates the evidence the source
+// supplied, checks every target is inside the session's scope, freezes the
+// platform change-approval count and leaves the record for a person.
+func proposeNonSandboxChange(c *gin.Context, session appv1.AgentSession, body proposeRequestBody, source appv1.ChangeSource) {
+	if body.Evidence == nil {
+		fail(c, http.StatusBadRequest, "a %s change needs its validation evidence", source)
+		return
+	}
+	evidence := body.Evidence.DeepCopy()
+	if evidence.Source == "" {
+		evidence.Source = source
+	}
+	if evidence.Source != source {
+		fail(c, http.StatusBadRequest, "the evidence names source %q, and the proposal names %q", evidence.Source, source)
+		return
+	}
+	switch source {
+	case appv1.ChangeSourceHelm:
+		if evidence.Helm == nil {
+			fail(c, http.StatusBadRequest, "a Helm change needs its rendered revision evidence")
+			return
+		}
+	case appv1.ChangeSourceSession:
+		if evidence.ChangeRef == nil {
+			fail(c, http.StatusBadRequest, "a session change needs the trusted content reference it was validated against")
+			return
+		}
+		if len(body.Targets) == 0 {
+			fail(c, http.StatusBadRequest, "a session change needs its complete target set")
+			return
+		}
+	case appv1.ChangeSourceManual:
+		if len(body.Targets) == 0 {
+			fail(c, http.StatusBadRequest, "a manual change needs its complete target set")
+			return
+		}
+	default:
+		fail(c, http.StatusBadRequest, "the change source %q is not a non-sandbox source", source)
+		return
+	}
+
+	scopeTargets := changeTargetsForScope(evidence, body.Targets)
+	if len(scopeTargets) == 0 {
+		fail(c, http.StatusBadRequest, "the change names no object it would touch")
+		return
+	}
+	for _, target := range scopeTargets {
+		reason, err := changeTargetScopeRefusal(c.Request.Context(), &session, target)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "reading the target scope: %s", err.Error())
+			return
+		}
+		if reason != "" {
+			fail(c, http.StatusForbidden, "%s", reason)
+			return
+		}
+	}
+
+	recordTargets := body.Targets
+	if len(recordTargets) == 0 {
+		recordTargets = scopeTargets
+	}
+	verdict := resourcegroup.ValidateEvidence(resourcegroup.EvidenceOfChange(*evidence, recordTargets))
+	if !verdict.MayLand {
+		fail(c, http.StatusBadRequest, "%s", verdict.Reason)
+		return
+	}
+
+	environment, err := changeEnvironmentForTargets(c.Request.Context(), scopeTargets)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "resolving the change environment: %s", err.Error())
+		return
+	}
+	changePolicy, err := loadChangeApprovalPolicy(c.Request.Context())
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	approval := resourcegroup.ChangeApprovalFor(environment, changePolicy)
+
+	contentDigest := evidence.Digest
+	if contentDigest == "" && evidence.Helm != nil {
+		contentDigest = evidence.Helm.Digest
+	}
+	argsDigest, err := agentapi.ArgsDigest(struct {
+		Summary  string               `json:"summary"`
+		Source   appv1.ChangeSource   `json:"source"`
+		Targets  []appv1.ChangeTarget `json:"targets"`
+		Digest   string               `json:"digest"`
+		Evidence *appv1.Evidence      `json:"evidence"`
+	}{Summary: body.Summary, Source: source, Targets: recordTargets, Digest: contentDigest, Evidence: evidence})
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	name, err := agentapi.RequestName(constants.RequestIDPrefixChange, string(session.UID), body.IdempotencyKey)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
+
+	change := &appv1.ChangeRequest{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: session.Namespace,
+			Labels:    map[string]string{constants.LabelSessionUID: string(session.UID)},
+		},
+		Spec: appv1.ChangeRequestSpec{
+			GroupRef:       session.Spec.GroupRef,
+			SessionRef:     appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+			Source:         source,
+			Environment:    environment,
+			Targets:        recordTargets,
+			Summary:        body.Summary,
+			Evidence:       *evidence,
+			IdempotencyKey: body.IdempotencyKey,
+			ArgsDigest:     argsDigest,
+		},
+		Status: appv1.ChangeRequestStatus{
+			Phase:             appv1.ChangeRequestPhasePending,
+			Requester:         session.Spec.Owner.User,
+			RequiredApprovers: approval.Approvers,
+			ApprovalSnapshot:  resourcegroup.ChangeApprovalSnapshot(changePolicy, environment, contentDigest, time.Now()),
+			Message:           "waiting for people to approve it",
+		},
+	}
+
+	pivotClient, err := pivot()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		return
+	}
+	if err := pivotClient.Direct().Create(c.Request.Context(), change); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			fail(c, http.StatusInternalServerError, "creating the change request: %s", err.Error())
+			return
+		}
+		existing := &appv1.ChangeRequest{}
+		if getErr := pivotClient.Direct().Get(c.Request.Context(), types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, existing); getErr != nil {
+			fail(c, http.StatusInternalServerError, "reading the recorded change request: %s", getErr.Error())
+			return
+		}
+		if !agentapi.SameSubmission(existing.Spec.ArgsDigest, argsDigest) {
+			fail(c, http.StatusConflict, "the idempotency key %q was already used for a different change", body.IdempotencyKey)
+			return
+		}
+		succeed(c, receiptBody(changeReceiptOf(existing)))
+		return
+	}
+	succeedAccepted(c, receiptBody(changeReceiptOf(change)))
+}
+
+func changeTargetsFromObjects(record *recordedChangeSet, cluster string) []appv1.ChangeTarget {
+	if record == nil {
+		return nil
+	}
+	targets := make([]appv1.ChangeTarget, 0, len(record.objects))
+	for i := range record.objects {
+		object := &record.objects[i]
+		targets = append(targets, appv1.ChangeTarget{
+			Cluster:    cluster,
+			APIVersion: object.GetAPIVersion(),
+			Kind:       object.GetKind(),
+			Namespace:  object.GetNamespace(),
+			Name:       object.GetName(),
+			UID:        string(object.GetUID()),
+			Operation:  appv1.ChangeTargetUpdate,
+		})
+	}
+	return targets
+}
+
+func changeTargetsForScope(evidence *appv1.Evidence, targets []appv1.ChangeTarget) []appv1.ChangeTarget {
+	out := make([]appv1.ChangeTarget, 0, len(targets))
+	seen := map[string]bool{}
+	add := func(target appv1.ChangeTarget) {
+		key := target.Cluster + "\x00" + target.APIVersion + "\x00" + target.Kind + "\x00" + target.Namespace + "\x00" + target.Name + "\x00" + target.UID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, target)
+	}
+	for _, target := range targets {
+		add(target)
+	}
+	if evidence != nil && evidence.Helm != nil {
+		for _, list := range [][]appv1.ChangeTarget{
+			evidence.Helm.Current, evidence.Helm.Desired, evidence.Helm.Added,
+			evidence.Helm.Modified, evidence.Helm.Removed, evidence.Helm.Hooks,
+		} {
+			for _, target := range list {
+				add(target)
+			}
+		}
+	}
+	return out
+}
+
+func changeTargetScopeRefusal(ctx context.Context, session *appv1.AgentSession, target appv1.ChangeTarget) (string, error) {
+	if target.Cluster == "" {
+		return "the change target names no cluster", nil
+	}
+	if target.Namespace == "" {
+		return fmt.Sprintf("the cluster-scoped target %s %s is not supported by a session-scoped change", target.Kind, target.Name), nil
+	}
+	targetScope, err := memberScope(ctx, target.Cluster, target.Namespace)
+	if err != nil {
+		return "", err
+	}
+	scope, _ := session.EffectiveScope()
+	switch scope.Kind {
+	case appv1.SessionScopeKindResourceGroup:
+		if scope.Ref.Cluster != "" && target.Cluster != scope.Ref.Cluster {
+			return fmt.Sprintf("the target %s %s/%s is outside the session's cluster %q", target.Kind, target.Namespace, target.Name, scope.Ref.Cluster), nil
+		}
+		groupScope, err := memberScope(ctx, target.Cluster, scope.Ref.Namespace)
+		if err != nil {
+			return "", err
+		}
+		if err := sameModificationBoundary(groupScope, targetScope); err != nil {
+			return err.Error(), nil
+		}
+		group, err := resourceGroupOf(ctx, scope.Ref.Namespace, scope.Ref.Name)
+		if err != nil {
+			return "", err
+		}
+		if group != nil {
+			if scope.Ref.UID != "" && string(group.UID) != scope.Ref.UID {
+				return "the session's resource group was replaced", nil
+			}
+			if refused, kind, err := scopeKindRefusal(group, target.APIVersion, target.Kind); err != nil {
+				return "", err
+			} else if refused {
+				return fmt.Sprintf("the group's kind policy does not allow %s", kind), nil
+			}
+			impact := ModificationImpact{
+				Cluster: target.Cluster, APIVersion: target.APIVersion, Kind: target.Kind,
+				Namespace: target.Namespace, Name: target.Name, UID: target.UID,
+			}
+			if reason := groupScopeRefusal(group, impact); reason != "" {
+				return reason, nil
+			}
+		}
+	case appv1.SessionScopeKindTenant:
+		if targetScope.PlatformOwned || targetScope.Tenant != scope.Ref.Name {
+			return fmt.Sprintf("the target %s %s/%s is outside the session's tenant %q", target.Kind, target.Namespace, target.Name, scope.Ref.Name), nil
+		}
+	case appv1.SessionScopeKindProject:
+		if targetScope.PlatformOwned || targetScope.Project != scope.Ref.Name {
+			return fmt.Sprintf("the target %s %s/%s is outside the session's project %q", target.Kind, target.Namespace, target.Name, scope.Ref.Name), nil
+		}
+	default:
+		return fmt.Sprintf("the session scope kind %q is not one the platform knows", scope.Kind), nil
+	}
+	impact := ModificationImpact{
+		Cluster: target.Cluster, APIVersion: target.APIVersion, Kind: target.Kind,
+		Namespace: target.Namespace, Name: target.Name, UID: target.UID,
+	}
+	if reason := sessionSelectionRefusal(session, impact); reason != "" {
+		return reason, nil
+	}
+	return "", nil
+}
+
+func changeEnvironmentForTargets(ctx context.Context, targets []appv1.ChangeTarget) (appv1.Environment, error) {
+	environment := appv1.Environment("")
+	for _, target := range targets {
+		if target.Namespace == "" {
+			continue
+		}
+		namespace, err := readMemberNamespace(ctx, target.Cluster, target.Namespace)
+		if err != nil {
+			return "", err
+		}
+		scope, err := scopeOfMemberNamespace(namespace)
+		if err != nil {
+			return "", err
+		}
+		derived := modificationEnvironment(ctx, target.Cluster, target.Namespace, namespace.Labels, scope)
+		environment = stricterEnvironment(environment, derived)
+	}
+	if environment == "" {
+		environment = appv1.EnvironmentProd
+	}
+	return environment, nil
+}
+
+func stricterEnvironment(a, b appv1.Environment) appv1.Environment {
+	rank := func(environment appv1.Environment) int {
+		switch environment {
+		case appv1.EnvironmentDev:
+			return 0
+		case appv1.EnvironmentStaging:
+			return 1
+		default:
+			return 2
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }

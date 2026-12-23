@@ -93,24 +93,269 @@ spec:
                 maxLength: 100
                 minLength: 1
                 type: string
+              environmentPolicy:
+                description: EnvironmentPolicy limits what a session may do inside
+                  an agent environment. TemplatePolicy separately limits which templates
+                  exist.
+                properties:
+                  allowedCapabilities:
+                    description: AllowedCapabilities, when set, is the only set of
+                      environment capabilities a session in this group may hold.
+                    items:
+                      description: EnvironmentCapability is one thing a session may
+                        do inside an agent environment. The environment is managed
+                        as a whole resource, so these are the operations that reach
+                        its files, shell, processes, browser, middleware and lifecycle.
+                      enum:
+                      - status
+                      - access
+                      - file_read
+                      - file_write
+                      - shell
+                      - process
+                      - browser
+                      - middleware_status
+                      - middleware_query
+                      - middleware_mount
+                      - reset
+                      - delete
+                      - expose_port
+                      type: string
+                    type: array
+                  deniedCapabilities:
+                    description: DeniedCapabilities is refused even when the allow
+                      list is empty.
+                    items:
+                      description: EnvironmentCapability is one thing a session may
+                        do inside an agent environment. The environment is managed
+                        as a whole resource, so these are the operations that reach
+                        its files, shell, processes, browser, middleware and lifecycle.
+                      enum:
+                      - status
+                      - access
+                      - file_read
+                      - file_write
+                      - shell
+                      - process
+                      - browser
+                      - middleware_status
+                      - middleware_query
+                      - middleware_mount
+                      - reset
+                      - delete
+                      - expose_port
+                      type: string
+                    type: array
+                type: object
+              helmBindings:
+                description: HelmBindings are the Helm releases explicitly associated
+                  with this group. Helm writes are checked against the resources a
+                  release owns and the resources its next revision would own.
+                items:
+                  description: HelmReleaseBinding is a Helm release explicitly associated
+                    with a resource group. A release is a release record over a set
+                    of objects, so the group records both the release identity and
+                    the object set it currently owns; the release's storage Secret
+                    is never exposed as a member.
+                  properties:
+                    chartVersion:
+                      description: ChartVersion is the chart version currently installed.
+                      type: string
+                    cluster:
+                      description: Cluster the release lives in.
+                      type: string
+                    name:
+                      description: Name of the release.
+                      type: string
+                    namespace:
+                      description: Namespace the release lives in.
+                      type: string
+                    resources:
+                      description: Resources is the set of objects the release currently
+                        manages. It is recorded so an upgrade or rollback can be checked
+                        against the group before the chart is rendered, including
+                        objects that are not members themselves.
+                      items:
+                        description: 'TargetObject names one object an authorization
+                          or a request is about. Unlike ObjectRef it carries the API
+                          version, because a kind alone does not identify a type:
+                          the same kind can exist in two API groups.'
+                        properties:
+                          apiVersion:
+                            description: APIVersion is the fully qualified version,
+                              for example apps/v1.
+                            type: string
+                          kind:
+                            description: Kind of the object.
+                            type: string
+                          name:
+                            description: Name of the object.
+                            type: string
+                          namespace:
+                            type: string
+                          uid:
+                            description: UID pins the object across delete-and-recreate.
+                              When set, the decision must match the current object's
+                              UID as well as its name.
+                            type: string
+                        type: object
+                      type: array
+                    revision:
+                      description: Revision is the release revision the binding was
+                        last confirmed against.
+                      type: integer
+                    uid:
+                      description: UID is the instance identity recorded when the
+                        binding was made. A release recreated with the same name is
+                        a different instance.
+                      type: string
+                  required:
+                  - cluster
+                  - name
+                  - namespace
+                  type: object
+                type: array
+              operationLimits:
+                description: OperationLimits are group-level ceilings on operations.
+                  A session may narrow one but cannot relax a Deny or a forced approval
+                  level.
+                items:
+                  description: 'OperationLimit is one group-level ceiling on an operation.
+                    It governs every session in the group and can only be tightened
+                    by a session, never relaxed: Deny forbids the operation, Manual
+                    and ChangeRequest force that approval level, and Auto is the ordinary
+                    allow the session may still narrow.'
+                  properties:
+                    action:
+                      description: 'Action is Auto, Manual, ChangeRequest or Deny.
+                        It is a ceiling: a session cannot downgrade Manual or ChangeRequest
+                        to Auto, and cannot override Deny.'
+                      enum:
+                      - Auto
+                      - Manual
+                      - ChangeRequest
+                      - Change
+                      - Deny
+                      - Forbidden
+                      type: string
+                    operation:
+                      description: Operation is the action name, for example scale,
+                        delete or exec.
+                      type: string
+                  required:
+                  - action
+                  - operation
+                  type: object
+                type: array
+              readPolicy:
+                description: ReadPolicy is what sessions in this group may read by
+                  default. A session selection narrows it further; it can never widen
+                  it.
+                properties:
+                  allowMembers:
+                    description: AllowMembers allows a session to read declared and
+                      derived members of the group. An explicit empty selection still
+                      denies everything.
+                    type: boolean
+                  contents:
+                    description: Contents are the read classes the baseline grant
+                      carries. An empty list keeps the legacy baseline, which grants
+                      basic reads, events and logs but not full YAML. New groups should
+                      name every class they want.
+                    items:
+                      description: 'ReadContent is one class of read a group allows
+                        its sessions by default. Each class is a separate grant: allowing
+                        logs does not imply the full YAML.'
+                      enum:
+                      - basic
+                      - events
+                      - logs
+                      - yaml
+                      type: string
+                    type: array
+                type: object
               scope:
-                description: "Scope narrows which kinds may be declared as members
-                  of this group. \n A kind is written as \"kind\" for the core group
+                description: "Scope narrows which kinds an agent session may reach
+                  in this group's namespace. It is an authorization policy, not a
+                  membership filter: a group can hold any top-level namespaced Kubernetes
+                  or custom resource, including an environment anchor, while these
+                  lists bound what a session may reach. The environment anchor is
+                  structural and stays readable as the environment's identity; every
+                  other object is checked against these lists when a session asks
+                  for it, including through an explicit permission grant and through
+                  the MCP tools. \n A kind is written as \"kind\" for the core group
                   and \"group/kind\" otherwise, the way kubectl spells one, because
-                  the group of apiVersion: v1 is the empty group rather than \"v1\"."
+                  the group of apiVersion: v1 is the empty group rather than \"v1\".
+                  Denial wins over allowance, and an empty allow list allows every
+                  kind outside the deny list."
                 properties:
                   allowedKinds:
                     description: AllowedKinds, when set, is the only set of kinds
-                      a member may be. Empty means every namespaced kind outside DeniedKinds.
+                      an agent session may reach. Empty means every kind outside DeniedKinds.
                     items:
                       type: string
                     type: array
+                  allowedObjects:
+                    description: AllowedObjects, when set, is the only set of concrete
+                      objects an agent session may reach. Denial still wins.
+                    items:
+                      description: 'TargetObject names one object an authorization
+                        or a request is about. Unlike ObjectRef it carries the API
+                        version, because a kind alone does not identify a type: the
+                        same kind can exist in two API groups.'
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the fully qualified version,
+                            for example apps/v1.
+                          type: string
+                        kind:
+                          description: Kind of the object.
+                          type: string
+                        name:
+                          description: Name of the object.
+                          type: string
+                        namespace:
+                          type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
+                      type: object
+                    type: array
                   deniedKinds:
-                    description: DeniedKinds adds to the built-in denylist, which
-                      already holds PVC, PV, Namespace, CRDs and every cluster-scoped
-                      kind. It can only add.
+                    description: DeniedKinds is refused even when the allow list is
+                      empty.
                     items:
                       type: string
+                    type: array
+                  deniedObjects:
+                    description: DeniedObjects is refused even when AllowedObjects
+                      is empty.
+                    items:
+                      description: 'TargetObject names one object an authorization
+                        or a request is about. Unlike ObjectRef it carries the API
+                        version, because a kind alone does not identify a type: the
+                        same kind can exist in two API groups.'
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the fully qualified version,
+                            for example apps/v1.
+                          type: string
+                        kind:
+                          description: Kind of the object.
+                          type: string
+                        name:
+                          description: Name of the object.
+                          type: string
+                        namespace:
+                          type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
+                      type: object
                     type: array
                 type: object
               templatePolicy:

@@ -105,6 +105,10 @@ type PermissionRequestStatus struct {
 	// +optional
 	RequiredApprovers int `json:"requiredApprovers,omitempty"`
 
+	// ApprovalSnapshot is the immutable approval basis at creation.
+	// +optional
+	ApprovalSnapshot *ApprovalSnapshot `json:"approvalSnapshot,omitempty"`
+
 	// GrantRef is the authorization approval produced.
 	// +optional
 	GrantRef *ObjectRef `json:"grantRef,omitempty"`

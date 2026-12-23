@@ -51,7 +51,6 @@ import (
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
-	"github.com/kubecube-io/kubecube/pkg/utils/env"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/response"
 )
@@ -106,6 +105,12 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	// The request-only modification tools: each typed tool records one atomic
 	// change for a human, and never writes to the member cluster itself.
 	AddModificationRequestApisTo(group)
+
+	// The environment and Helm tools are separate capability surfaces over the
+	// same authenticated session. Their registration functions own their own
+	// paths under this group, which is the same prefix the MCP surface calls.
+	AddEnvironmentApisTo(group)
+	AddHelmApisTo(group)
 }
 
 // relative turns a path from the contract package into one a group can register,
@@ -196,6 +201,10 @@ func listGroupResources(c *gin.Context) {
 	inventory := resourcegroup.TakeInventory(objects, session.Spec.GroupRef.UID)
 	inventory.Declared = filterRefsByKind(inventory.Declared, policy)
 	inventory.Derived = filterRefsByKind(inventory.Derived, policy)
+	// The session's own selection is applied after the group's kind policy and
+	// before anything is returned: a group default never widens it.
+	inventory.Declared = filterRefsBySessionSelection(inventory.Declared, objects, session.Spec.Selection)
+	inventory.Derived = filterRefsBySessionSelection(inventory.Derived, objects, session.Spec.Selection)
 
 	succeed(c, gin.H{
 		"group":     session.Spec.GroupRef.Name,
@@ -239,24 +248,30 @@ func describeSession(c *gin.Context) {
 			"uid":            string(session.UID),
 			"namespace":      session.Namespace,
 			"name":           session.Name,
-			"groupUID":       session.Spec.GroupRef.UID,
+			"groupUID":       session.ScopeUID(),
 			"groupCluster":   session.Spec.GroupRef.Cluster,
 			"groupNamespace": session.Spec.GroupRef.Namespace,
 			"groupName":      session.Spec.GroupRef.Name,
 			"owner":          session.Spec.Owner.User,
 			"mode":           session.Spec.Mode,
 			"tools":          session.Spec.Tools,
+			"scope":          session.Spec.Scope,
+			"selection":      session.Spec.Selection,
+			"capabilities":   session.Spec.Capabilities,
+			"approval":       session.Spec.Approval,
+			"ttl":            session.Spec.TTL,
 			"phase":          session.Status.Phase,
 			"expiresAt":      session.Status.ExpiresAt,
 		},
 	})
 }
 
-// agentEnvironment tells an agent how to reach its resource group's isolated
-// agent environment. Permission rides on the session: a session without the
-// agent_environment tool is refused here, and the environment endpoint verifies
-// the same tool again with this session's token. The environment is never a
-// group member and its tools run only inside the isolated runtime.
+// agentEnvironment tells an agent how to reach its session's environments.
+// There is one resource MCP entry for every capability: the same /mcp endpoint
+// and the same session bearer token carry Kubernetes, Helm and environment
+// tools. No separate environment credential or group-scoped endpoint is
+// needed; the environment is never a group member and its tools run only
+// inside the isolated runtime.
 func agentEnvironment(c *gin.Context) {
 	session, ok := requireAgentSession(c)
 	if !ok {
@@ -266,16 +281,12 @@ func agentEnvironment(c *gin.Context) {
 		fail(c, http.StatusForbidden, "the session is not granted the tool %s", appv1.ToolAgentEnvironment)
 		return
 	}
-	endpoint := env.AgentEnvironmentMCPURL()
-	if endpoint == "" {
-		endpoint = "/api/v1/agentenv/mcp/group"
-	}
 	succeed(c, gin.H{
 		"tool":           string(appv1.ToolAgentEnvironment),
-		"groupUID":       session.Spec.GroupRef.UID,
-		"mcpEndpoint":    endpoint,
-		"authentication": "the resource group session's bearer token",
-		"scope":          "only this group's isolated agent environment; never production resources",
+		"groupUID":       session.ScopeUID(),
+		"mcpEndpoint":    "/mcp",
+		"authentication": "the resource session's existing bearer token; no separate environment credential is required",
+		"scope":          "only the environments selected in this session; environment tools use the same /mcp endpoint",
 	})
 }
 
@@ -803,13 +814,20 @@ func refuseScope(c *gin.Context, tool appv1.ToolName, decision permission.Decisi
 	if message == "" {
 		message = "the object is outside what this session may reach"
 	}
+	hint := decision.Hint || decision.Outcome == permission.OutcomePermissionRequired
 
 	info := &errcode.ErrorInfoData{
 		ErrorInfo: errcode.CustomReturn(http.StatusForbidden, "%s", message),
 	}
-	if decision.Hint {
-		info.Data = map[string]interface{}{
-			"hint": map[string]interface{}{
+	if hint || decision.Outcome != "" {
+		data := map[string]interface{}{
+			"tool": string(tool),
+		}
+		if decision.Outcome != "" {
+			data["outcome"] = string(decision.Outcome)
+		}
+		if hint {
+			data["hint"] = map[string]interface{}{
 				"request_permission": true,
 				"suggested_target": map[string]interface{}{
 					"namespace":  target.Namespace,
@@ -817,9 +835,9 @@ func refuseScope(c *gin.Context, tool appv1.ToolName, decision permission.Decisi
 					"kind":       target.GVK.Kind,
 					"name":       target.Name,
 				},
-			},
-			"tool": string(tool),
+			}
 		}
+		info.Data = data
 	}
 
 	c.JSON(http.StatusForbidden, info)

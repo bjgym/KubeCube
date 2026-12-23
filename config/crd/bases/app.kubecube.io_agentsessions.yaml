@@ -54,8 +54,166 @@ spec:
           spec:
             description: AgentSessionSpec defines the desired state of AgentSession
             properties:
+              approval:
+                description: Approval is the session's approval rules. Resolution
+                  is fixed by SessionApproval; an omitted approval defaults to Manual,
+                  and an explicit Deny is never lowered by a more specific rule.
+                properties:
+                  defaultAction:
+                    description: DefaultAction is the fallback when no kind or resource
+                      rule matches. An omitted value is treated as Manual.
+                    enum:
+                    - Auto
+                    - Manual
+                    - ChangeRequest
+                    - Change
+                    - Deny
+                    - Forbidden
+                    type: string
+                  kindRules:
+                    description: KindRules are rules by resource type, optionally
+                      by operation.
+                    items:
+                      description: KindApprovalRule sets the approval action for one
+                        resource type, optionally narrowed to named operations. An
+                        empty operation list covers every operation on that kind;
+                        a rule with operations is more specific than the bare kind
+                        rule.
+                      properties:
+                        action:
+                          description: Action is Auto, Manual, ChangeRequest or Deny.
+                          enum:
+                          - Auto
+                          - Manual
+                          - ChangeRequest
+                          - Change
+                          - Deny
+                          - Forbidden
+                          type: string
+                        kind:
+                          description: Kind is the resource kind, either "Deployment"
+                            or the qualified "apps/v1/Deployment".
+                          type: string
+                        operations:
+                          description: Operations narrows the rule. Empty covers every
+                            operation.
+                          items:
+                            description: 'ApprovalOperation is one action an approval
+                              rule covers. It is a string rather than a closed enum
+                              because the tool catalogue grows: a rule that names
+                              an operation is only acted on when the tool registry
+                              also knows it, and a rule naming nothing is rejected
+                              at admission.'
+                            type: string
+                          type: array
+                      required:
+                      - action
+                      - kind
+                      type: object
+                    type: array
+                  resourceRules:
+                    description: ResourceRules are rules for concrete objects, optionally
+                      by operation. A rule for one object may override a kind rule's
+                      default; an explicit Deny is never overridden.
+                    items:
+                      description: ResourceApprovalRule sets the approval action for
+                        one concrete object, optionally narrowed to named operations.
+                        The UID is what binds the exception to an instance; a replacement
+                        object needs a new rule.
+                      properties:
+                        action:
+                          description: Action is Auto, Manual, ChangeRequest or Deny.
+                          enum:
+                          - Auto
+                          - Manual
+                          - ChangeRequest
+                          - Change
+                          - Deny
+                          - Forbidden
+                          type: string
+                        apiVersion:
+                          description: APIVersion and Kind identify the type, for
+                            display and matching.
+                          type: string
+                        cluster:
+                          description: Cluster the object lives in.
+                          type: string
+                        kind:
+                          type: string
+                        name:
+                          type: string
+                        namespace:
+                          type: string
+                        operations:
+                          description: Operations narrows the rule. Empty covers every
+                            operation.
+                          items:
+                            description: 'ApprovalOperation is one action an approval
+                              rule covers. It is a string rather than a closed enum
+                              because the tool catalogue grows: a rule that names
+                              an operation is only acted on when the tool registry
+                              also knows it, and a rule naming nothing is rejected
+                              at admission.'
+                            type: string
+                          type: array
+                        uid:
+                          description: UID of the concrete object.
+                          type: string
+                      required:
+                      - action
+                      - uid
+                      type: object
+                    type: array
+                type: object
+              capabilities:
+                description: Capabilities are the tool families this session may use.
+                  An empty list on a legacy session keeps its old meaning; a new session
+                  names the families it needs.
+                items:
+                  description: SessionCapability is a family of tools a session may
+                    use. A capability is the coarse grant; the tool allowlist and
+                    the operation rules remain the finer, independent limits.
+                  enum:
+                  - kubernetes
+                  - environment
+                  - helm
+                  - sandbox
+                  - database
+                  - network
+                  - pipeline
+                  type: string
+                type: array
+              environmentCapabilities:
+                description: EnvironmentCapabilities narrows what this session may
+                  do inside the selected agent environments. It is further bounded
+                  by the group's environmentPolicy; an omitted list leaves environment
+                  use governed by the group policy and the capability set.
+                items:
+                  description: EnvironmentCapability is one thing a session may do
+                    inside an agent environment. The environment is managed as a whole
+                    resource, so these are the operations that reach its files, shell,
+                    processes, browser, middleware and lifecycle.
+                  enum:
+                  - status
+                  - access
+                  - file_read
+                  - file_write
+                  - shell
+                  - process
+                  - browser
+                  - middleware_status
+                  - middleware_query
+                  - middleware_mount
+                  - reset
+                  - delete
+                  - expose_port
+                  type: string
+                type: array
               groupRef:
-                description: GroupRef is the group the session is scoped to.
+                description: GroupRef is the legacy resource-group reference kept
+                  for sessions created before Scope existed. New callers write Scope;
+                  old sessions continue to resolve through this field. It must not
+                  change while the session lives.
                 properties:
                   cluster:
                     description: Cluster the group's members live in.
@@ -76,7 +234,11 @@ spec:
                 - uid
                 type: object
               mode:
-                description: Mode is readonly or sandbox.
+                description: Mode is readonly or sandbox. It is kept for legacy sessions;
+                  a new session may omit it and let sandbox.enabled and capabilities
+                  describe what it may do. A session that can write outside a sandbox
+                  must say so with an explicit capability and operation rule, never
+                  with mode alone.
                 enum:
                 - readonly
                 - sandbox
@@ -132,6 +294,41 @@ spec:
                       - request_restart_workload
                       - request_delete_workload
                       - agent_environment
+                      - helm_list_releases
+                      - helm_get_release
+                      - helm_release_history
+                      - helm_release_values
+                      - helm_render_release
+                      - helm_release_diff
+                      - helm_install
+                      - helm_upgrade
+                      - helm_rollback
+                      - helm_uninstall
+                      - env_describe
+                      - env_endpoints
+                      - env_reset
+                      - env_delete
+                      - env_expose
+                      - shell_exec
+                      - process_start
+                      - process_list
+                      - process_stop
+                      - service_logs
+                      - file_list
+                      - file_read
+                      - file_write
+                      - browser_navigate
+                      - browser_click
+                      - browser_type
+                      - browser_snapshot
+                      - browser_screenshot
+                      - browser_console
+                      - browser_network
+                      - browser_eval
+                      - middleware_status
+                      - middleware_query
+                      - middleware_reset_seed
+                      - middleware_mount
                       type: string
                     type: array
                   decisionTimeout:
@@ -211,6 +408,41 @@ spec:
                             - request_restart_workload
                             - request_delete_workload
                             - agent_environment
+                            - helm_list_releases
+                            - helm_get_release
+                            - helm_release_history
+                            - helm_release_values
+                            - helm_render_release
+                            - helm_release_diff
+                            - helm_install
+                            - helm_upgrade
+                            - helm_rollback
+                            - helm_uninstall
+                            - env_describe
+                            - env_endpoints
+                            - env_reset
+                            - env_delete
+                            - env_expose
+                            - shell_exec
+                            - process_start
+                            - process_list
+                            - process_stop
+                            - service_logs
+                            - file_list
+                            - file_read
+                            - file_write
+                            - browser_navigate
+                            - browser_click
+                            - browser_type
+                            - browser_snapshot
+                            - browser_screenshot
+                            - browser_console
+                            - browser_network
+                            - browser_eval
+                            - middleware_status
+                            - middleware_query
+                            - middleware_reset_seed
+                            - middleware_mount
                             type: string
                           type: array
                         uid:
@@ -241,9 +473,18 @@ spec:
                 - user
                 type: object
               sandbox:
-                description: SandboxSpec is the disposable environment a session writes
-                  in.
+                description: "SandboxSpec is the disposable environment a session
+                  writes in. \n The sandbox is a capability of a ResourceGroup-scoped
+                  session, not a synonym for permission to write: a session may have
+                  a sandbox and still hold no direct production grant, and a session
+                  with a direct grant may have no sandbox. Its TTL is independent
+                  of the session's own TTL."
                 properties:
+                  enabled:
+                    description: Enabled asks for a disposable sandbox. When omitted,
+                      a session with mode sandbox keeps its old meaning; a readonly
+                      session has no sandbox.
+                    type: boolean
                   quotaCap:
                     additionalProperties:
                       anyOf:
@@ -255,8 +496,108 @@ spec:
                       namespace carries.
                     type: object
                   ttl:
-                    description: TTL is how long the sandbox lives.
+                    description: TTL is how long the sandbox lives. It is independent
+                      of spec.ttl and may be shorter; the session stays usable for
+                      reads after its sandbox ends.
                     type: string
+                type: object
+              scope:
+                description: Scope is the tenant, project or resource group the session
+                  is scoped to. A session created before the three-level model carries
+                  no scope and uses GroupRef instead; the two must agree when both
+                  are present. The scope identity (kind and UID) is immutable for
+                  the life of the session.
+                properties:
+                  kind:
+                    description: Kind is Tenant, Project or ResourceGroup.
+                    enum:
+                    - Tenant
+                    - Project
+                    - ResourceGroup
+                    type: string
+                  ref:
+                    description: Ref pins the scoped object by UID.
+                    properties:
+                      cluster:
+                        description: Cluster the scoped object lives in. A resource
+                          group names its cluster; tenant and project objects are
+                          pivot objects and may omit it.
+                        type: string
+                      name:
+                        description: Name of the tenant, project or resource group.
+                        type: string
+                      namespace:
+                        description: Namespace the scoped resource group lives in,
+                          or the project's namespace. A tenant or project scope may
+                          omit it.
+                        type: string
+                      uid:
+                        description: UID of that object. It is immutable for the life
+                          of the session.
+                        type: string
+                    required:
+                    - name
+                    - uid
+                    type: object
+                required:
+                - kind
+                - ref
+                type: object
+              selection:
+                description: Selection is the session's own resource range. It narrows
+                  the resources inside the scope and is applied before any baseline,
+                  manual or request-derived grant. A nil selection inherits All for
+                  a legacy session.
+                properties:
+                  kinds:
+                    description: Kinds narrows a Dynamic selection. Entries use the
+                      same spelling as ResourceGroup.spec.scope.allowedKinds.
+                    items:
+                      type: string
+                    type: array
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: MatchLabels narrows a Dynamic selection by label.
+                    type: object
+                  mode:
+                    description: Mode is All, Explicit or Dynamic. Omitted means All
+                      for a legacy session.
+                    enum:
+                    - All
+                    - Inherit
+                    - Explicit
+                    - Dynamic
+                    type: string
+                  resources:
+                    description: Resources is the explicit object set when Mode is
+                      Explicit. UID binds each entry to one object instance; an empty
+                      list is invalid.
+                    items:
+                      description: 'TargetObject names one object an authorization
+                        or a request is about. Unlike ObjectRef it carries the API
+                        version, because a kind alone does not identify a type: the
+                        same kind can exist in two API groups.'
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the fully qualified version,
+                            for example apps/v1.
+                          type: string
+                        kind:
+                          description: Kind of the object.
+                          type: string
+                        name:
+                          description: Name of the object.
+                          type: string
+                        namespace:
+                          type: string
+                        uid:
+                          description: UID pins the object across delete-and-recreate.
+                            When set, the decision must match the current object's
+                            UID as well as its name.
+                          type: string
+                      type: object
+                    type: array
                 type: object
               tools:
                 description: Tools is the allowlist of MCP tools this session may
@@ -300,10 +641,49 @@ spec:
                   - request_restart_workload
                   - request_delete_workload
                   - agent_environment
+                  - helm_list_releases
+                  - helm_get_release
+                  - helm_release_history
+                  - helm_release_values
+                  - helm_render_release
+                  - helm_release_diff
+                  - helm_install
+                  - helm_upgrade
+                  - helm_rollback
+                  - helm_uninstall
+                  - env_describe
+                  - env_endpoints
+                  - env_reset
+                  - env_delete
+                  - env_expose
+                  - shell_exec
+                  - process_start
+                  - process_list
+                  - process_stop
+                  - service_logs
+                  - file_list
+                  - file_read
+                  - file_write
+                  - browser_navigate
+                  - browser_click
+                  - browser_type
+                  - browser_snapshot
+                  - browser_screenshot
+                  - browser_console
+                  - browser_network
+                  - browser_eval
+                  - middleware_status
+                  - middleware_query
+                  - middleware_reset_seed
+                  - middleware_mount
                   type: string
                 type: array
+              ttl:
+                description: 'TTL is the session''s own lifetime. It is independent
+                  of sandbox.ttl: the session can outlive its sandbox. It is bounded
+                  by the group''s maxSessionTTL when the session is group-scoped.'
+                type: string
             required:
-            - groupRef
             - owner
             type: object
           status:
@@ -401,6 +781,13 @@ spec:
                 - Ready
                 - Expired
                 - Revoked
+                type: string
+              sandboxExpiresAt:
+                description: SandboxExpiresAt is when the sandbox stops being usable.
+                  It is calculated separately from spec.ttl so a sandbox can end while
+                  its session remains usable for reads. Empty means the sandbox is
+                  bounded by ExpiresAt.
+                format: date-time
                 type: string
               sandboxNamespace:
                 description: 'SandboxNamespace is the namespace the session may write
