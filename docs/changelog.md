@@ -1,5 +1,8 @@
 # v1.9.3
 
+## Fix
+- Use the parsed upstream authority for the cluster proxy Host header so WebSocket upgrades can reach Pod endpoints.
+
 ## Feature
 - let resource groups declare ordinary namespaced Kubernetes and custom
   resources as members alongside environment anchors: any existing namespaced

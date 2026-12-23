@@ -265,7 +265,8 @@ func directerFunc(c *gin.Context, internalCluster *multicluster.InternalCluster,
 		uri.RawQuery = c.Request.URL.RawQuery
 		uri.Path = proxyUrl
 		req.URL = uri
-		req.Host = internalCluster.Config.Host
+		// The HTTP Host field must contain only the authority, including any port.
+		req.Host = uri.Host
 
 		err = requestutil.AddFieldManager(req, username)
 		if err != nil {
