@@ -548,3 +548,23 @@ func TestHumanChangeRequestListFiltersByAuthorization(t *testing.T) {
 		t.Errorf("the list = %+v, want only the readable change", answer)
 	}
 }
+
+// A change request whose requester is not yet recorded cannot accept an
+// approval: counting against an empty requester would let the requester's own
+// approval pass as somebody else's.
+func TestHumanApproveRefusesChangeWithoutRequester(t *testing.T) {
+	change := changeRequestObject("alice")
+	change.Status.Requester = ""
+	startPlatform(t, []client.Object{groupObject(), change}, nil)
+	withAuthorize(t, allowAll)
+
+	path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/approve"
+	recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-a", nil)
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("approve without a recorded requester = %d, want 409: %s", recorder.Code, recorder.Body.String())
+	}
+	stored := readChangeRequestObject(t)
+	if len(stored.Status.Approvals) != 0 {
+		t.Errorf("approvals = %+v, want no approval recorded", stored.Status.Approvals)
+	}
+}

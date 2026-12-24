@@ -55,7 +55,7 @@ func TestEmptyPhaseInitializesPendingAndKeepsApprovalBasis(t *testing.T) {
 		Digest:            testDigest,
 	}
 	change.Status.ApprovalSnapshot = snapshot
-	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), change)
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), changeSession(), change)
 
 	mustReconcile(t, r, testChange)
 
@@ -89,7 +89,7 @@ func TestEmptyPhaseTransitionsFromInitializedPending(t *testing.T) {
 		{User: "reviewer-a", At: metav1.NewTime(time.Now().Add(-2 * time.Second))},
 		{User: "reviewer-b", At: metav1.Now()},
 	}
-	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), change)
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), changeSession(), change)
 
 	mustReconcile(t, r, testChange)
 
@@ -142,6 +142,111 @@ func TestStatusWritePreservesConcurrentApprovalsAndPhase(t *testing.T) {
 		got := readChange(t, fakeClient)
 		if got.Status.Phase != appv1.ChangeRequestPhaseRejected {
 			t.Fatalf("phase = %q, want the later Rejected phase preserved", got.Status.Phase)
+		}
+	})
+}
+
+func changeNeedingTwoApprovals() *appv1.ChangeRequest {
+	change := newChange()
+	change.Status.RequiredApprovers = 2
+	change.Status.ApprovalSnapshot = &appv1.ApprovalSnapshot{
+		Kind:              appv1.ApprovalSnapshotKindChangeRequest,
+		Environment:       appv1.EnvironmentProd,
+		RequiredApprovers: 2,
+		CapturedAt:        metav1.Now(),
+		Digest:            testDigest,
+	}
+	change.Status.Approvals = []appv1.ApprovalRecord{
+		{User: "reviewer-a", At: metav1.NewTime(time.Now().Add(-2 * time.Second))},
+		{User: "reviewer-b", At: metav1.Now()},
+	}
+	return change
+}
+
+// A requester recorded nowhere is filled from the trusted session owner, and
+// the approvals already recorded can then be counted against that identity.
+func TestRequesterIsFilledFromTrustedSession(t *testing.T) {
+	change := changeNeedingTwoApprovals()
+	change.Status.Requester = ""
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), changeSession(), change)
+
+	mustReconcile(t, r, testChange)
+
+	got := readChange(t, fakeClient)
+	if got.Status.Requester != "alice" {
+		t.Fatalf("requester = %q, want the session owner alice", got.Status.Requester)
+	}
+	if got.Status.Phase != appv1.ChangeRequestPhaseAccepted {
+		t.Fatalf("phase = %q, want %q", got.Status.Phase, appv1.ChangeRequestPhaseAccepted)
+	}
+}
+
+// A requester already recorded on the change stays the requester when the
+// trusted session confirms it.
+func TestExistingRequesterIsPreserved(t *testing.T) {
+	change := changeNeedingTwoApprovals()
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), changeSession(), change)
+
+	mustReconcile(t, r, testChange)
+
+	got := readChange(t, fakeClient)
+	if got.Status.Requester != "alice" {
+		t.Fatalf("requester = %q, want the recorded alice preserved", got.Status.Requester)
+	}
+	if got.Status.Phase != appv1.ChangeRequestPhaseAccepted {
+		t.Fatalf("phase = %q, want %q", got.Status.Phase, appv1.ChangeRequestPhaseAccepted)
+	}
+}
+
+// Without a trusted session identity no approval may be counted and the change
+// cannot be accepted, even when the status field names somebody or approvals
+// are already recorded.
+func TestMissingOrMismatchedSessionCannotAcceptOrCount(t *testing.T) {
+	t.Run("no session", func(t *testing.T) {
+		change := changeNeedingTwoApprovals()
+		change.Status.Requester = ""
+		r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), change)
+
+		mustReconcile(t, r, testChange)
+
+		got := readChange(t, fakeClient)
+		if got.Status.Phase != appv1.ChangeRequestPhasePending {
+			t.Fatalf("phase = %q, want %q", got.Status.Phase, appv1.ChangeRequestPhasePending)
+		}
+		if condition := conditionOf(got, ApprovalsSatisfiedCondition); condition == nil || condition.Status != metav1.ConditionFalse {
+			t.Errorf("approvals condition = %+v, want it false", condition)
+		}
+	})
+
+	t.Run("session replaced", func(t *testing.T) {
+		change := changeNeedingTwoApprovals()
+		session := changeSession()
+		session.UID = types.UID("other-session-uid")
+		r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), session, change)
+
+		mustReconcile(t, r, testChange)
+
+		got := readChange(t, fakeClient)
+		if got.Status.Phase != appv1.ChangeRequestPhasePending {
+			t.Fatalf("phase = %q, want %q", got.Status.Phase, appv1.ChangeRequestPhasePending)
+		}
+	})
+
+	t.Run("session owner missing", func(t *testing.T) {
+		change := changeNeedingTwoApprovals()
+		change.Status.Requester = ""
+		session := changeSession()
+		session.Spec.Owner.User = ""
+		r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), session, change)
+
+		mustReconcile(t, r, testChange)
+
+		got := readChange(t, fakeClient)
+		if got.Status.Phase != appv1.ChangeRequestPhasePending {
+			t.Fatalf("phase = %q, want %q", got.Status.Phase, appv1.ChangeRequestPhasePending)
+		}
+		if got.Status.Requester != "" {
+			t.Errorf("requester = %q, want no requester filled from an ownerless session", got.Status.Requester)
 		}
 	})
 }

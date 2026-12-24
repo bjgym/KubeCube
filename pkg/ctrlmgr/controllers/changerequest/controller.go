@@ -167,12 +167,28 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 		status.RequiredApprovers = 0
 	}
 
-	review := *change
-	review.Status = status
-	verdict := resourcegroup.ReviewChangeRequest(&review)
-	if review.Spec.Source != "" && review.Spec.Source != appv1.ChangeSourceSandbox {
-		if evidence := resourcegroup.ValidateEvidence(resourcegroup.EvidenceOfChange(review.Spec.Evidence, review.Spec.Targets)); !evidence.MayLand {
-			verdict = evidence
+	requester, reason, err := r.requesterOf(ctx, change)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if requester != "" {
+		status.Requester = requester
+	}
+
+	var verdict resourcegroup.Verdict
+	if requester == "" {
+		// Without a trusted requester there is no separation-of-duties rule to
+		// count against: no approval may be counted and the change may not be
+		// accepted.
+		verdict = resourcegroup.Verdict{Reason: reason}
+	} else {
+		review := *change
+		review.Status = status
+		verdict = resourcegroup.ReviewChangeRequest(&review)
+		if review.Spec.Source != "" && review.Spec.Source != appv1.ChangeSourceSandbox {
+			if evidence := resourcegroup.ValidateEvidence(resourcegroup.EvidenceOfChange(review.Spec.Evidence, review.Spec.Targets)); !evidence.MayLand {
+				verdict = evidence
+			}
 		}
 	}
 
@@ -276,6 +292,31 @@ func (r *Reconciler) approvalSnapshotFor(ctx context.Context, environment appv1.
 		policy = object
 	}
 	return resourcegroup.ChangeApprovalSnapshot(policy, environment, digest, metav1.Now().Time), nil
+}
+
+// requesterOf reads the trusted owner of the session the change names. The
+// session UID in Spec.SessionRef is the identity: a missing, replaced or
+// ownerless session cannot establish a requester, and the controller then
+// neither counts approvals nor accepts the change.
+func (r *Reconciler) requesterOf(ctx context.Context, change *appv1.ChangeRequest) (string, string, error) {
+	ref := change.Spec.SessionRef
+	if ref.Namespace == "" || ref.Name == "" || ref.UID == "" {
+		return "", "the change request names no complete session reference, so its requester cannot be established", nil
+	}
+	session := &appv1.AgentSession{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, session); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Sprintf("the session %s/%s named by the change request no longer exists, so its requester cannot be established", ref.Namespace, ref.Name), nil
+		}
+		return "", "", err
+	}
+	if string(session.UID) != ref.UID {
+		return "", fmt.Sprintf("the session %s/%s named by the change request has been replaced, so its requester cannot be established", ref.Namespace, ref.Name), nil
+	}
+	if session.Spec.Owner.User == "" {
+		return "", fmt.Sprintf("the session %s/%s names no owner, so its requester cannot be established", ref.Namespace, ref.Name), nil
+	}
+	return session.Spec.Owner.User, "", nil
 }
 
 // approversOf flattens the ledger. The rules count distinct people themselves:

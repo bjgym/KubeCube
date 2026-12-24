@@ -52,7 +52,7 @@ func TestChangeApprovalPolicySetsAndFreezesQuorum(t *testing.T) {
 		}},
 	}
 	change := newChange()
-	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), policy, change)
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), policy, changeSession(), change)
 
 	mustReconcile(t, r, testChange)
 	got := readChange(t, fakeClient)
@@ -117,7 +117,7 @@ func TestNoGroupChangeUsesSpecEnvironmentAndRechecksEvidence(t *testing.T) {
 	}
 	change.Status.RequiredApprovers = 0
 
-	r, fakeClient := newReconciler(t, change)
+	r, fakeClient := newReconciler(t, changeSession(), change)
 	mustReconcile(t, r, testChange)
 	if got := readChange(t, fakeClient); got.Status.Phase != appv1.ChangeRequestPhaseAccepted {
 		t.Fatalf("phase = %q, want Accepted for a validated no-group development change: %v", got.Status.Phase, got.Status.Conditions)
@@ -139,7 +139,7 @@ func TestNoGroupChangeUsesSpecEnvironmentAndRechecksEvidence(t *testing.T) {
 	}
 	tampered.Status.RequiredApprovers = 0
 
-	r2, fakeClient2 := newReconciler(t, tampered)
+	r2, fakeClient2 := newReconciler(t, changeSession(), tampered)
 	mustReconcile(t, r2, "cr-tampered")
 	if got := readChangeByName(t, fakeClient2, "cr-tampered"); got.Status.Phase != appv1.ChangeRequestPhasePending {
 		t.Fatalf("phase = %q, want Pending when an evidence check fails", got.Status.Phase)

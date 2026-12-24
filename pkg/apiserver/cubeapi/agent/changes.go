@@ -444,6 +444,10 @@ func (h *Handler) approveChangeRequest(c *gin.Context) {
 			change.Status.Phase, appv1.ChangeRequestPhasePending)
 		return
 	}
+	if change.Status.Requester == "" {
+		fail(c, http.StatusConflict, "the change request records no requester, so its approvals cannot be counted")
+		return
+	}
 	if user == change.Status.Requester {
 		fail(c, http.StatusForbidden, "the requester's own approval never counts for this change")
 		return

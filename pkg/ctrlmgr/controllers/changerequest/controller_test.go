@@ -106,6 +106,21 @@ func newChange() *appv1.ChangeRequest {
 	}
 }
 
+// changeSession is the trusted session newChange names: its UID and owner are
+// the identity the controller reads the requester from.
+func changeSession() *appv1.AgentSession {
+	return &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sess-1",
+			Namespace: testNamespace,
+			UID:       types.UID("session-uid"),
+		},
+		Spec: appv1.AgentSessionSpec{
+			Owner: appv1.SessionOwner{User: "alice"},
+		},
+	}
+}
+
 func newReconciler(t *testing.T, objects ...client.Object) (*Reconciler, client.Client) {
 	t.Helper()
 
@@ -167,7 +182,7 @@ func approve(t *testing.T, c client.Client, change *appv1.ChangeRequest, user st
 // one of them.
 func TestProductionChangeNeedsTwoOtherApprovers(t *testing.T) {
 	change := newChange()
-	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), change)
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentProd), changeSession(), change)
 
 	// The requester approving their own change does not count.
 	approve(t, fakeClient, readChange(t, fakeClient), "alice")
@@ -205,7 +220,7 @@ func TestProductionChangeNeedsTwoOtherApprovers(t *testing.T) {
 func TestDevelopmentChangeIsAcceptedWithoutApprovals(t *testing.T) {
 	change := newChange()
 	change.Status.RequiredApprovers = 0
-	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentDev), change)
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentDev), changeSession(), change)
 
 	mustReconcile(t, r, testChange)
 
@@ -219,7 +234,7 @@ func TestDevelopmentChangeIsAcceptedWithoutApprovals(t *testing.T) {
 func TestChangeWithUnboundEvidenceIsNotAccepted(t *testing.T) {
 	change := newChange()
 	change.Spec.Evidence.Digest = "sha256:other"
-	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentDev), change)
+	r, fakeClient := newReconciler(t, newGroup(appv1.EnvironmentDev), changeSession(), change)
 
 	mustReconcile(t, r, testChange)
 
@@ -325,7 +340,7 @@ func TestChangeIsReconsideredWhenTheGroupIsNotObservedYet(t *testing.T) {
 func TestChangeIsAcceptedWhenTheGroupRecordsItsEnvironment(t *testing.T) {
 	change := newChange()
 	group := newGroup("")
-	r, fakeClient := newReconciler(t, group, change)
+	r, fakeClient := newReconciler(t, group, changeSession(), change)
 
 	mustReconcile(t, r, testChange)
 

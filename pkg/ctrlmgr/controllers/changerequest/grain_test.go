@@ -78,6 +78,19 @@ func grainCRGroupObject(storage string, environment appv1.Environment) *appv1.Re
 	}
 }
 
+func grainCRSessionObject(storage string) *appv1.AgentSession {
+	return &appv1.AgentSession{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      grainCRSessionName,
+			Namespace: storage,
+			UID:       types.UID("session-uid-grain"),
+		},
+		Spec: appv1.AgentSessionSpec{
+			Owner: appv1.SessionOwner{User: "root"},
+		},
+	}
+}
+
 func grainCRChangeObject(storage, groupRefNamespace string) *appv1.ChangeRequest {
 	return &appv1.ChangeRequest{
 		ObjectMeta: metav1.ObjectMeta{
@@ -134,6 +147,7 @@ func TestGrainChangeRequestResolvesGroupInStorageNamespace(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r, fakeClient := newReconciler(t,
 				grainCRGroupObject(storage, appv1.EnvironmentDev),
+				grainCRSessionObject(storage),
 				grainCRChangeObject(storage, groupRefNamespace))
 
 			if _, err := r.Reconcile(context.Background(), ctrl.Request{
