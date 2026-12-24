@@ -113,7 +113,11 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 		return ctrl.Result{}, nil
 	}
 
+	original := *change.Status.DeepCopy()
 	status := change.Status
+	if status.Phase == "" {
+		status.Phase = appv1.ChangeRequestPhasePending
+	}
 	status.ObservedGeneration = change.Generation
 
 	bound := evidenceBound(change)
@@ -122,7 +126,7 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 		"EvidenceBound", "the evidence names the change set it was gathered for")
 
 	if change.Status.Phase == appv1.ChangeRequestPhaseAccepted && change.Status.LandedBy != "" {
-		return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(change), r.land(&status, change))
+		return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(change), original, r.land(&status, change))
 	}
 
 	environment, reason, err := r.environmentOf(ctx, change)
@@ -138,7 +142,7 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 			ObservedGeneration: change.Generation,
 		})
 		meta.RemoveStatusCondition(&status.Conditions, ApprovalsSatisfiedCondition)
-		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(change), status); err != nil {
+		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(change), original, status); err != nil {
 			return ctrl.Result{}, err
 		}
 		// The threshold is unknowable for a moment rather than for good: the
@@ -180,7 +184,7 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 	// people have taken responsibility for it. The evidence rule is asked first
 	// so a broken binding is what the message says rather than a head count.
 	if bound && verdict.MayLand {
-		next, err := resourcegroup.NextPhase(change.Status.Phase, resourcegroup.EventAccept)
+		next, err := resourcegroup.NextPhase(status.Phase, resourcegroup.EventAccept)
 		if err != nil {
 			clog.Warn("changerequest: %s/%s cannot be accepted: %v", change.Namespace, change.Name, err)
 		} else {
@@ -190,14 +194,14 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 		}
 	}
 
-	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(change), status)
+	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(change), original, status)
 }
 
 // land moves an accepted change to Applied once somebody recorded landing it.
 // The phase is written here as well as by the API so that a landedBy written by
 // any other client still moves the record.
 func (r *Reconciler) land(status *appv1.ChangeRequestStatus, change *appv1.ChangeRequest) appv1.ChangeRequestStatus {
-	next, err := resourcegroup.NextPhase(change.Status.Phase, resourcegroup.EventApply)
+	next, err := resourcegroup.NextPhase(status.Phase, resourcegroup.EventApply)
 	if err != nil {
 		clog.Warn("changerequest: %s/%s cannot be marked applied: %v", change.Namespace, change.Name, err)
 		return *status
@@ -345,12 +349,19 @@ func terminal(phase appv1.ChangeRequestPhase) bool {
 	}
 }
 
-// writeStatus records the status unless it is already what it would be.
-func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, status appv1.ChangeRequestStatus) error {
+// writeStatus records the status unless it is already what it would be. The
+// pass writes only if the stored status still equals the status it read: a
+// concurrent approval, a later phase transition or a condition another writer
+// changed is a conflict, and the pass leaves the record for a fresh reconcile
+// rather than merging fields by hand.
+func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, original, status appv1.ChangeRequestStatus) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		change := &appv1.ChangeRequest{}
 		if err := r.Get(ctx, key, change); err != nil {
 			return client.IgnoreNotFound(err)
+		}
+		if !reflect.DeepEqual(change.Status, original) {
+			return nil
 		}
 		if reflect.DeepEqual(change.Status, status) {
 			return nil
