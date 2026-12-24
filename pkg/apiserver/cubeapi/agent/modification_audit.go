@@ -252,7 +252,7 @@ func setModificationSubmitChain(c *gin.Context, request *appv1.ModificationReque
 		RequestID:    request.Name,
 		SessionName:  session.Name,
 		GroupName:    session.Spec.GroupRef.Name,
-		Cluster:      session.Spec.GroupRef.Cluster,
+		Cluster:      sessionScopeCluster(session),
 		Owner:        session.Spec.Owner.User,
 		Tool:         string(request.Spec.Operation.Tool),
 		ArgsHash:     request.Spec.ArgsDigest,

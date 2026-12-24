@@ -80,7 +80,7 @@ func sessionClusterOf(c *gin.Context) string {
 		return cluster
 	}
 	if session, ok := agentSessionOf(c); ok {
-		return session.Spec.GroupRef.Cluster
+		return sessionScopeCluster(&session)
 	}
 	return ""
 }

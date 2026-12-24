@@ -141,7 +141,7 @@ func proposeChange(c *gin.Context) {
 		return
 	}
 
-	cluster := session.Spec.GroupRef.Cluster
+	cluster := sessionScopeCluster(&session)
 	namespace := session.Status.SandboxNamespace
 	if cluster == "" || namespace == "" {
 		fail(c, http.StatusConflict, "the session has no sandbox, so there is no change set to propose")
@@ -1019,11 +1019,11 @@ func changeTargetScopeRefusal(ctx context.Context, session *appv1.AgentSession, 
 		return "", err
 	}
 	scope, _ := session.EffectiveScope()
+	if scope.Ref.Cluster != "" && target.Cluster != scope.Ref.Cluster {
+		return fmt.Sprintf("the target %s %s/%s is outside the session's cluster %q", target.Kind, target.Namespace, target.Name, scope.Ref.Cluster), nil
+	}
 	switch scope.Kind {
 	case appv1.SessionScopeKindResourceGroup:
-		if scope.Ref.Cluster != "" && target.Cluster != scope.Ref.Cluster {
-			return fmt.Sprintf("the target %s %s/%s is outside the session's cluster %q", target.Kind, target.Namespace, target.Name, scope.Ref.Cluster), nil
-		}
 		groupScope, err := memberScope(ctx, target.Cluster, scope.Ref.Namespace)
 		if err != nil {
 			return "", err

@@ -135,7 +135,7 @@ func DecideSessionModification(ctx context.Context, session *appv1.AgentSession,
 func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSession, impact ModificationImpact) (*SessionModificationDecision, error) {
 	cluster := impact.Cluster
 	if cluster == "" {
-		cluster, _ = sessionCluster(session)
+		cluster = sessionScopeCluster(session)
 	}
 	if cluster == "" {
 		return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: "the session names no cluster", Source: "scope"}, nil
@@ -167,6 +167,9 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 		return nil, fmt.Errorf("reading the target namespace scope: %w", err)
 	}
 	effective, _ := session.EffectiveScope()
+	if effective.Ref.Cluster != "" && cluster != effective.Ref.Cluster {
+		return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: fmt.Sprintf("the target %s %s/%s is outside the session's cluster %q", impact.Kind, impact.Namespace, impact.Name, effective.Ref.Cluster), Source: "scope"}, nil
+	}
 	switch effective.Kind {
 	case appv1.SessionScopeKindResourceGroup:
 		groupScope, err := memberScope(ctx, cluster, effective.Ref.Namespace)

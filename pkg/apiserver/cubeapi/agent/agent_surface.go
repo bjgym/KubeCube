@@ -154,7 +154,7 @@ func requireAgentSession(c *gin.Context) (appv1.AgentSession, bool) {
 // pivot-side platform-administrator boundary already decided the caller may use
 // the workspace. memberAccessForRead selects between the two.
 func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, bool) {
-	cluster := session.Spec.GroupRef.Cluster
+	cluster := sessionScopeCluster(&session)
 	if cluster == "" {
 		fail(c, http.StatusConflict, "the session names no cluster, so there is nothing to read")
 		return nil, false
@@ -394,12 +394,13 @@ func listGroupObjects(ctx context.Context, session appv1.AgentSession) ([]*unstr
 	if err != nil {
 		return nil, err
 	}
-	access, err := memberAccessForRead(session.Spec.GroupRef.Cluster, session.Spec.Owner.User, string(session.UID))
+	cluster := sessionScopeCluster(&session)
+	access, err := memberAccessForRead(cluster, session.Spec.Owner.User, string(session.UID))
 	if err != nil {
 		return nil, err
 	}
 	if access.discovery == nil {
-		return nil, fmt.Errorf("the cluster %q cannot be enumerated", session.Spec.GroupRef.Cluster)
+		return nil, fmt.Errorf("the cluster %q cannot be enumerated", cluster)
 	}
 
 	resourceLists, err := access.discovery.ServerPreferredNamespacedResources()

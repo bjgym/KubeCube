@@ -151,7 +151,7 @@ func decideOperation(c *gin.Context, operation appv1.PermissionOperation, target
 }
 
 func writeAccessFor(c *gin.Context, session appv1.AgentSession) (*memberAccess, bool) {
-	cluster := session.Spec.GroupRef.Cluster
+	cluster := sessionScopeCluster(&session)
 	if cluster == "" {
 		fail(c, http.StatusConflict, "the session names no cluster")
 		return nil, false

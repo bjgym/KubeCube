@@ -287,7 +287,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		SessionNamespace: session.Namespace,
 		GroupName:        session.Spec.GroupRef.Name,
 		GroupNamespace:   session.Spec.GroupRef.Namespace,
-		Cluster:          session.Spec.GroupRef.Cluster,
+		Cluster:          sessionScopeCluster(&session),
 		Owner:            session.Spec.Owner.User,
 		Tool:             string(tool),
 	})
@@ -303,7 +303,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusForbidden, "the session is not granted the tool %s", tool)
 		return
 	}
-	if _, grain := agentgrain.GrainManagedNamespace(session.Spec.GroupRef.Cluster); grain {
+	if _, grain := agentgrain.GrainManagedNamespace(sessionScopeCluster(&session)); grain {
 		fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support modification requests")
 		return
 	}
@@ -356,7 +356,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 
 	cluster := sub.Cluster
 	if cluster == "" {
-		cluster = session.Spec.GroupRef.Cluster
+		cluster = sessionScopeCluster(&session)
 	}
 	if cluster == "" {
 		fail(c, http.StatusBadRequest, "the submission must name the target cluster for a session outside a resource group")

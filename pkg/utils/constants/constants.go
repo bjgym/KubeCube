@@ -351,7 +351,7 @@ const (
 	// DeleteCollectionVerb deletecollection resource
 	DeleteCollectionVerb = "deletecollection"
 	// PatchVerb patch resource
-	PatchVerb
+	PatchVerb = "patch"
 	// WatchVerb watch resource
 	WatchVerb = "watch"
 )

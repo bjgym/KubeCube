@@ -182,7 +182,7 @@ func sandboxTargetOf(c *gin.Context, tool appv1.ToolName) (*sandboxTarget, bool)
 		return nil, false
 	}
 
-	cluster := session.Spec.GroupRef.Cluster
+	cluster := sessionScopeCluster(&session)
 	owner := session.Spec.Owner.User
 	sessionUID := string(session.UID)
 	if cluster == "" || owner == "" || sessionUID == "" {

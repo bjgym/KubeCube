@@ -615,7 +615,7 @@ func previewOf(c *gin.Context, ref appv1.ObjectRef, namespaces []string, target 
 		return scopePreview{}, err
 	}
 
-	access, err := memberAccessFor(session.Spec.GroupRef.Cluster, session.Spec.Owner.User, string(session.UID))
+	access, err := memberAccessFor(sessionScopeCluster(session), session.Spec.Owner.User, string(session.UID))
 	if err != nil {
 		return scopePreview{}, err
 	}

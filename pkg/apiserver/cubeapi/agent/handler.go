@@ -394,6 +394,23 @@ func sessionCluster(session *appv1.AgentSession) (string, error) {
 	return cluster, nil
 }
 
+// sessionScopeCluster is the member cluster a session's effective scope
+// addresses. A resource-group session names its group's cluster; a legacy
+// session keeps that meaning through its group reference. A tenant or project
+// scope records the cluster the create request selected. An omitted cluster is
+// left empty: choosing a cluster here would widen what the session can read.
+func sessionScopeCluster(session *appv1.AgentSession) string {
+	if session == nil {
+		return ""
+	}
+	effective, _ := session.EffectiveScope()
+	cluster := effective.Ref.Cluster
+	if cluster == "" {
+		cluster = session.Spec.GroupRef.Cluster
+	}
+	return cluster
+}
+
 // sessionAuthNamespace is the logical namespace a session's RBAC is checked
 // in. A resource-group session uses the group's namespace; a scoped control
 // plane session uses the namespace it is stored in.
