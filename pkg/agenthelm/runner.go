@@ -197,7 +197,10 @@ func uninstallRelease(cfg *action.Configuration, exec Execution, timeout time.Du
 }
 
 func (h HelmRunner) actionConfig(access MemberAccess, namespace string) (*action.Configuration, error) {
-	getter, err := restClientGetterOf(access)
+	if namespace == "" {
+		return nil, fmt.Errorf("the Helm write names no namespace, so it has no release to act on")
+	}
+	getter, err := restClientGetterOf(access, namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -218,20 +221,26 @@ type helmClientGetter struct {
 	disc   discovery.CachedDiscoveryInterface
 }
 
-func restClientGetterOf(access MemberAccess) (*helmClientGetter, error) {
+func restClientGetterOf(access MemberAccess, namespace string) (*helmClientGetter, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("the Helm write names no namespace, so Helm would act in the wrong one")
+	}
 	if access.Discovery == nil {
 		return nil, fmt.Errorf("the member credential has no discovery client, so Helm cannot plan its writes")
 	}
 	if access.Mapper == nil {
 		return nil, fmt.Errorf("the member credential has no REST mapper, so Helm cannot decide an object's scope")
 	}
-	raw, err := apiConfigOf(access.Config)
+	raw, err := apiConfigOf(access.Config, namespace)
 	if err != nil {
 		return nil, err
 	}
+	overrides := &clientcmd.ConfigOverrides{
+		Context: clientcmdapi.Context{Namespace: namespace},
+	}
 	return &helmClientGetter{
 		config: rest.CopyConfig(access.Config),
-		loader: clientcmd.NewNonInteractiveClientConfig(raw, "", &clientcmd.ConfigOverrides{}, nil),
+		loader: clientcmd.NewNonInteractiveClientConfig(raw, "", overrides, nil),
 		mapper: access.Mapper,
 		disc:   access.Discovery,
 	}, nil
@@ -239,7 +248,7 @@ func restClientGetterOf(access MemberAccess) (*helmClientGetter, error) {
 
 // apiConfigOf spells one rest.Config as the kubeconfig shape Helm's internals
 // read. No file is written and no kubeconfig from the host is consulted.
-func apiConfigOf(config *rest.Config) (clientcmdapi.Config, error) {
+func apiConfigOf(config *rest.Config, namespace string) (clientcmdapi.Config, error) {
 	if config == nil || config.Host == "" {
 		return clientcmdapi.Config{}, fmt.Errorf("the member credential names no host")
 	}
@@ -259,6 +268,7 @@ func apiConfigOf(config *rest.Config) (clientcmdapi.Config, error) {
 	context := clientcmdapi.NewContext()
 	context.Cluster = "member"
 	context.AuthInfo = "executor"
+	context.Namespace = namespace
 	return clientcmdapi.Config{
 		Clusters:       map[string]*clientcmdapi.Cluster{"member": cluster},
 		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"executor": auth},
