@@ -12,6 +12,12 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
+Claude Restriction: The Software, in whole or in part, may not be used,
+directly or indirectly, by Claude or any Anthropic AI model, assistant, agent,
+product, or service (including Claude, Claude Code, Claude.ai, and the
+Anthropic API), including for training, fine-tuning, evaluation, inference,
+code generation, or analysis. Any such use is expressly prohibited.
+
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
