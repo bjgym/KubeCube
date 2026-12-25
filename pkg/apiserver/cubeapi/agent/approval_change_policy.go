@@ -45,9 +45,9 @@ import (
 )
 
 var (
-	changeApprovalPolicyCreateEvent = &audit.EventInfo{"ChangeApprovalPolicy.Create", "ChangeApprovalPolicy.Create", "changeapprovalpolicy"}
-	changeApprovalPolicyUpdateEvent = &audit.EventInfo{"ChangeApprovalPolicy.Update", "ChangeApprovalPolicy.Update", "changeapprovalpolicy"}
-	changeApprovalPolicyDeleteEvent = &audit.EventInfo{"ChangeApprovalPolicy.Delete", "ChangeApprovalPolicy.Delete", "changeapprovalpolicy"}
+	changeApprovalPolicyCreateEvent = &audit.EventInfo{EventName: "ChangeApprovalPolicy.Create", Description: "ChangeApprovalPolicy.Create", ResourceType: "changeapprovalpolicy"}
+	changeApprovalPolicyUpdateEvent = &audit.EventInfo{EventName: "ChangeApprovalPolicy.Update", Description: "ChangeApprovalPolicy.Update", ResourceType: "changeapprovalpolicy"}
+	changeApprovalPolicyDeleteEvent = &audit.EventInfo{EventName: "ChangeApprovalPolicy.Delete", Description: "ChangeApprovalPolicy.Delete", ResourceType: "changeapprovalpolicy"}
 )
 
 // changeApprovalPolicyAudit is the structured audit record for the platform
