@@ -2,7 +2,7 @@
 # Use of this source code is governed by the MIT license
 # that can be found in the LICENSE file.
 
-IMG ?= docker-hub.gitee.work/gitee-test/cube:v1.8.2
+IMG ?= docker-hub.gitee.work/gitee-test/cube:v1.8.3
 IMAGE_MCP ?= docker-hub.gitee.work/gitee-test/mcp:v0.1.0
 MULTI_ARCH ?= true
 # Where the sibling installer and chart checkouts live, so the cube image can
