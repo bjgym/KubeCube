@@ -68,7 +68,7 @@ func claimLease(ctx context.Context, c client.Client, ns string, req testRequest
 	switch {
 	case newClaim:
 		lease.ObjectMeta = metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{claimLabel: "true"}}
-	case err != nil || lease.Labels[claimLabel] != "true" || lease.Spec.HolderIdentity == nil || lease.Spec.RenewTime == nil || lease.DeletionTimestamp != nil:
+	case err != nil || lease.ResourceVersion == "" || lease.Labels[claimLabel] != "true" || lease.Spec.HolderIdentity == nil || lease.Spec.RenewTime == nil || lease.DeletionTimestamp != nil:
 		return errUnavailable
 	case *lease.Spec.HolderIdentity == req.RequestID || now.Sub(lease.Spec.RenewTime.Time) < time.Minute:
 		return errDuplicate

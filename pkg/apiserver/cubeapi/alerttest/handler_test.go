@@ -32,6 +32,7 @@ package alerttest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,6 +46,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -244,39 +246,77 @@ func TestRequestReadsOnlyApprovedSavedChannelAsUser(t *testing.T) {
 	}
 }
 
+// controller-runtime v0.15.1's fake tracker performs its version check
+// (Get) and write (Update) under two separate locks. Model the API server's
+// atomic Update only. Keep claimLease, including its Get, fully concurrent.
+type atomicFakeUpdates struct {
+	client.Client
+	mu sync.Mutex
+}
+
+func (c *atomicFakeUpdates) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+// Force every contender to see exactly the same initial version, including
+// the initial NotFound. This exercises both AlreadyExists and Conflict.
+type concurrentReads struct {
+	client.Client
+	ready sync.WaitGroup
+}
+
+func (c *concurrentReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := c.Client.Get(ctx, key, obj, opts...)
+	c.ready.Done()
+	c.ready.Wait()
+	return err
+}
+
 func TestCrossReplicaCooldown(t *testing.T) {
+	exerciseCooldown(t, &atomicFakeUpdates{Client: fake.NewClientBuilder().Build()}, "pivot")
+}
+
+func exerciseCooldown(t *testing.T, c client.Client, ns string) {
+	t.Helper()
 	now := time.Now()
-	ctx := context.Background()
-	c := fake.NewClientBuilder().Build()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	req := requestFor(policy(), now)
-	acquire := func(req testRequest, now time.Time) error { return claimLease(ctx, c, "pivot", req, now) }
-	for _, stamp := range []time.Time{now, now.Add(61 * time.Second)} {
-		var wg sync.WaitGroup
-		var accepted atomic.Int32
-		for i := 0; i < 5; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := acquire(req, stamp); err == nil {
-					accepted.Add(1)
-				} else if err != errDuplicate {
-					t.Error(err)
-				}
-			}()
+	req.Target.UID = fmt.Sprintf("test-%d", now.UnixNano())
+	const replicas = 5
+	for round, stamp := range []time.Time{now, now.Add(61 * time.Second)} {
+		req.RequestedAt = stamp
+		parallel := &concurrentReads{Client: c}
+		parallel.ready.Add(replicas)
+		results := make(chan error, replicas)
+		for i := 0; i < replicas; i++ {
+			attempt := req
+			attempt.RequestID = fmt.Sprintf("%032x", round*replicas+i)
+			go func() { results <- claimLease(ctx, parallel, ns, attempt, stamp) }()
 		}
-		wg.Wait()
-		if accepted.Load() != 1 {
-			t.Fatalf("accepted %d", accepted.Load())
+		accepted, duplicates := 0, 0
+		for i := 0; i < replicas; i++ {
+			switch err := <-results; err {
+			case nil:
+				accepted++
+			case errDuplicate:
+				duplicates++
+			default:
+				t.Error(err)
+			}
 		}
-		req.RequestID = strings.Repeat("b", 32)
-		req.RequestedAt = now.Add(5 * time.Second)
-		if stamp.Equal(now) && acquire(req, req.RequestedAt) != errDuplicate {
+		if accepted != 1 || duplicates != replicas-1 {
+			t.Fatalf("round %d: accepted %d, duplicates %d", round, accepted, duplicates)
+		}
+		req.RequestedAt = stamp.Add(5 * time.Second)
+		if claimLease(ctx, c, ns, req, req.RequestedAt) != errDuplicate {
 			t.Fatal("bypassed cooldown")
 		}
-		req.RequestedAt = now.Add(61 * time.Second)
 	}
 	req.Phase = "firing"
-	if acquire(req, req.RequestedAt) != nil {
+	if claimLease(ctx, c, ns, req, req.RequestedAt) != nil {
 		t.Fatal("independent phase blocked")
 	}
 }
@@ -310,5 +350,27 @@ func TestNoUnapprovedExits(t *testing.T) {
 		if p.valid() {
 			t.Errorf("restricted destination %q approved", ip)
 		}
+	}
+}
+
+// A missing version must never turn a lease renewal into a blind overwrite.
+type noLeaseVersion struct{ client.Client }
+
+func (c noLeaseVersion) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := c.Client.Get(ctx, key, obj, opts...)
+	obj.SetResourceVersion("")
+	return err
+}
+
+func TestClaimWithoutVersionFailsClosed(t *testing.T) {
+	c := fake.NewClientBuilder().Build()
+	req := requestFor(policy(), time.Now())
+	if err := claimLease(context.Background(), c, "pivot", req, req.RequestedAt); err != nil {
+		t.Fatal(err)
+	}
+	req.RequestID = strings.Repeat("b", 32)
+	req.RequestedAt = req.RequestedAt.Add(time.Minute)
+	if err := claimLease(context.Background(), noLeaseVersion{c}, "pivot", req, req.RequestedAt); err != errUnavailable {
+		t.Fatal("accepted a versionless renewal")
 	}
 }
