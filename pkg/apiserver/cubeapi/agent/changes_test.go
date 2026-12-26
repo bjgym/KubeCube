@@ -568,3 +568,35 @@ func TestHumanApproveRefusesChangeWithoutRequester(t *testing.T) {
 		t.Errorf("approvals = %+v, want no approval recorded", stored.Status.Approvals)
 	}
 }
+
+// Listing a readable record must not offer a vote to the requester, an
+// existing approver or a reader who cannot update its status.
+func TestChangeListApprovalHints(t *testing.T) {
+	change := changeRequestObject("alice")
+	change.Status.Approvals = []appv1.ApprovalRecord{{User: "prior"}}
+	startPlatform(t, []client.Object{groupObject(), change}, nil)
+	withAuthorize(t, func(_ context.Context, cluster, user string, attrs authorizer.Attributes) error {
+		if attrs.GetVerb() == constants.GetVerb {
+			return nil
+		}
+		if cluster == testCluster && attrs.GetVerb() == constants.UpdateVerb && attrs.GetResource() == "changerequests" && attrs.GetSubresource() == "status" && attrs.GetNamespace() == testNamespace && user != "reader" {
+			return nil
+		}
+		return errString("status update refused")
+	})
+	for _, tc := range []struct {
+		user string
+		want bool
+	}{{"alice", false}, {"prior", false}, {"reader", false}, {"reviewer", true}} {
+		recorder := perform(newManualRouter(), http.MethodGet, "/api/v1/cube/changerequests", tc.user, nil)
+		var response struct{ Items []changeRequestRow }
+		decodeInto(t, recorder, &response)
+		if len(response.Items) != 1 || response.Items[0].Name != testChange || response.Items[0].CanApprove != tc.want {
+			t.Fatalf("unexpected review list for %s: %s", tc.user, recorder.Body.String())
+		}
+	}
+	change.Status.Phase = appv1.ChangeRequestPhaseAccepted
+	if awaitingApproval(change, "reviewer") {
+		t.Fatal("an accepted request cannot take a vote")
+	}
+}

@@ -357,6 +357,25 @@ func changeReceiptOf(change *appv1.ChangeRequest) agentapi.Receipt {
 	}
 }
 
+// A list hint is specific to this caller. The write endpoint still checks
+// the latest authorization and ledger before recording an approval.
+type changeRequestRow struct {
+	appv1.ChangeRequest
+	CanApprove bool `json:"canApprove"`
+}
+
+func awaitingApproval(change *appv1.ChangeRequest, user string) bool {
+	if change.Status.Phase != appv1.ChangeRequestPhasePending || change.Status.Requester == "" || change.Status.Requester == user || user == "" {
+		return false
+	}
+	for _, record := range change.Status.Approvals {
+		if record.User == user {
+			return false
+		}
+	}
+	return true
+}
+
 // listChangeRequests answers the change requests the caller may read. Each
 // record is authorized on its own cluster: a list that answered everything in a
 // namespace would be a list of records from projects the caller may not see.
@@ -383,7 +402,8 @@ func (h *Handler) listChangeRequests(c *gin.Context) {
 		return
 	}
 
-	items := make([]appv1.ChangeRequest, 0, len(list.Items))
+	items := make([]changeRequestRow, 0, len(list.Items))
+	byScope := map[[2]string]bool{}
 	for i := range list.Items {
 		change := &list.Items[i]
 		cluster := change.Spec.GroupRef.Cluster
@@ -393,7 +413,18 @@ func (h *Handler) listChangeRequests(c *gin.Context) {
 		if err := checkReadAuthorized(c.Request.Context(), cluster, user, change.Namespace, "changerequests"); err != nil {
 			continue
 		}
-		items = append(items, *change)
+		row := changeRequestRow{ChangeRequest: *change}
+		if awaitingApproval(change, user) {
+			key := [2]string{cluster, change.Namespace}
+			allowed, known := byScope[key]
+			if !known {
+				attrs := sessionAuthorizerAttributes(user, constants.UpdateVerb, change.Namespace, "changerequests", "status")
+				allowed = checkAuthorize(c.Request.Context(), cluster, user, attrs) == nil
+				byScope[key] = allowed
+			}
+			row.CanApprove = allowed
+		}
+		items = append(items, row)
 	}
 
 	succeed(c, listResult{Total: len(items), Items: items})
