@@ -559,6 +559,34 @@ not carry the tool. Open a new session, or patch the tool into `spec.tools` and
 rotate the token: the MCP process authorizes from the tool list copied into the
 token at issuance, so patching the object alone leaves the old token refused.
 
+### Resetting a workspace
+
+Upgrade `kubecube-agentenv` before publishing this MCP catalogue. Earlier
+backends treated omitted reset flags as enabled and could run hooks or a
+template script implicitly. Refresh the client's tool list after upgrading.
+
+For the resource MCP endpoint, pass `env_id` when the session selects several
+environments. Both reset tools require the reset capability. Review the affected
+data before calling `env_reset`. Every action defaults to off. Select at least
+one action or the request fails.
+
+| Argument | Effect when selected |
+|---|---|
+| `reset_git: true` | Discard uncommitted changes and remove untracked, non-ignored files in every configured checkout. Save any work you need first. |
+| `reset_browser: true` | Clear browser cookies, cache and storage. |
+| `reset_middlewares: true` | Re-run all eligible dedicated SQL seeds. Bindings with reset hooks are excluded. |
+| `reset_hooks: ["cache"]` | Run only the named binding hooks. A shared instance can affect other environments. |
+| `reset_script: true` | Run the template's reset script. Review its contents before opting in. |
+
+If you have a reset preview, pass its revision as `preview_revision` to
+`env_reset`. A stale revision stops the reset. Review the updated targets
+before retrying. A revision alone does not select any actions.
+
+To restore a single dedicated SQL seed, call `middleware_reset_seed` with a
+non-empty binding alias such as `{"env_id":"dev","alias":"orders"}`. This
+leaves other bindings, reset hooks, the template script, Git and browser state
+untouched.
+
 ## Asynchronous results
 
 An agent action can outlive one HTTP call, so the answer is a receipt:

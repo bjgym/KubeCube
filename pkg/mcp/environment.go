@@ -148,11 +148,14 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolReset,
 			Class:       ClassSession,
-			Description: "Restore a selected environment: Git checkout, middleware seed data and browser state. Parts default to true.",
+			Description: "Reset only the selected parts of an environment. Choose at least one action. All actions are off by default.",
 			InputSchema: environmentSchema(map[string]interface{}{
-				"reset_git":         environmentBoolProp("git reset --hard && git clean -fd (default true)"),
-				"reset_middlewares": environmentBoolProp("re-run dedicated seeds and explicit reset hooks (default true)"),
-				"reset_browser":     environmentBoolProp("clear cookies, cache and storage of the browser sidecar (default true)"),
+				"reset_git":         resetFlag("Discard uncommitted changes and remove untracked, non-ignored files in every configured Git checkout."),
+				"reset_middlewares": resetFlag("Re-run all eligible dedicated SQL seeds. This never runs reset hooks."),
+				"reset_browser":     resetFlag("Clear cookies, cache and storage in the browser sidecar."),
+				"reset_hooks":       environmentStringArrayProp("Run reset hooks only for the listed binding aliases. Shared hooks can change data used by other environments."),
+				"reset_script":      resetFlag("Run the environment template's reset script."),
+				"preview_revision":  environmentStringProp("Optional revision from a reset preview. If it changed, review a fresh preview before retrying."),
 			}, nil),
 		},
 		{
@@ -347,10 +350,14 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolMiddlewareReset,
 			Class:       ClassSession,
-			Description: "Reset dedicated middleware (or a shared one with an explicit reset hook) and re-run its seed in the selected environment.",
+			Description: "Re-run the SQL seed for one dedicated middleware binding. For reset hooks, select aliases in env_reset.reset_hooks.",
 			InputSchema: environmentSchema(map[string]interface{}{
-				"alias": environmentStringProp("binding alias; empty resets every binding"),
-			}, nil),
+				"alias": map[string]interface{}{
+					"type":        "string",
+					"pattern":     `\S`,
+					"description": "Non-empty alias of a dedicated binding with a SQL seed.",
+				},
+			}, []string{"alias"}),
 		},
 		{
 			Name:        EnvToolMiddlewareMount,
@@ -821,6 +828,10 @@ func environmentIntegerProp(description string) map[string]interface{} {
 
 func environmentBoolProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "boolean", "description": description}
+}
+
+func resetFlag(description string) map[string]interface{} {
+	return map[string]interface{}{"type": "boolean", "description": description, "default": false}
 }
 
 func environmentStringArrayProp(description string) map[string]interface{} {

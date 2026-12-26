@@ -280,7 +280,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "helm_uninstall", required: []string{"name", "reason", "idempotencyKey"}},
 		{tool: "env_describe", optional: []string{"env_id"}},
 		{tool: "env_endpoints", optional: []string{"env_id"}},
-		{tool: "env_reset", optional: []string{"env_id", "reset_git", "reset_middlewares", "reset_browser"}},
+		{tool: "env_reset", optional: []string{"env_id", "reset_git", "reset_middlewares", "reset_browser", "reset_hooks", "reset_script", "preview_revision"}},
 		{tool: "env_delete", optional: []string{"env_id"}},
 		{tool: "env_expose", required: []string{"target_type", "target"},
 			optional: []string{"env_id", "gateway_type", "node_port", "ingress_host", "ingress_class", "ingress_tls_secret"}},
@@ -302,7 +302,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "browser_eval", required: []string{"expression"}, optional: []string{"env_id"}},
 		{tool: "middleware_status", optional: []string{"env_id"}},
 		{tool: "middleware_query", required: []string{"alias", "query"}, optional: []string{"env_id"}},
-		{tool: "middleware_reset_seed", optional: []string{"env_id", "alias"}},
+		{tool: "middleware_reset_seed", required: []string{"alias"}, optional: []string{"env_id"}},
 		{tool: "middleware_mount", required: []string{"action"}, optional: []string{"env_id", "template", "alias", "shared_instance_id", "spec_override", "wait_ready", "wait_timeout_sec", "reset_hook"}},
 	}
 
@@ -344,6 +344,36 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 					tt.tool, len(properties), len(tt.required)+len(tt.optional))
 			}
 		})
+	}
+}
+
+func TestEnvironmentResetActionsAreOptIn(t *testing.T) {
+	reset, _ := Lookup(EnvToolReset)
+	properties, _ := reset.InputSchema["properties"].(map[string]interface{})
+	for _, name := range []string{"reset_git", "reset_middlewares", "reset_browser", "reset_script"} {
+		prop, _ := properties[name].(map[string]interface{})
+		if prop["type"] != "boolean" || prop["default"] != false {
+			t.Errorf("%s must default to false, got %v", name, prop)
+		}
+	}
+	hooks, _ := properties["reset_hooks"].(map[string]interface{})
+	item, _ := hooks["items"].(map[string]interface{})
+	if hooks["type"] != "array" || item["type"] != "string" {
+		t.Errorf("reset_hooks must select binding aliases, got %v", hooks)
+	}
+	revision, _ := properties["preview_revision"].(map[string]interface{})
+	if revision["type"] != "string" {
+		t.Errorf("preview_revision must accept a revision string, got %v", revision)
+	}
+	if !strings.Contains(reset.Description, "at least one") {
+		t.Errorf("env_reset must explain that an empty selection is invalid: %s", reset.Description)
+	}
+
+	seed, _ := Lookup(EnvToolMiddlewareReset)
+	seedProperties, _ := seed.InputSchema["properties"].(map[string]interface{})
+	alias, _ := seedProperties["alias"].(map[string]interface{})
+	if alias["type"] != "string" || alias["pattern"] != `\S` {
+		t.Errorf("middleware_reset_seed must reject a blank alias, got %v", alias)
 	}
 }
 
