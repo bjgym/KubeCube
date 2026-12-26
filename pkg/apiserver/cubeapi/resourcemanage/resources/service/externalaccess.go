@@ -38,7 +38,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/kubecube-io/kubecube/pkg/clog"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -136,21 +135,34 @@ func (s *ExternalAccess) SetExternalAccess(externalServices []ExternalAccessInfo
 	if err != nil {
 		return err
 	}
-	testService := service.DeepCopy()
-	testService.Name = service.Name + "-test"
-	testService.ResourceVersion = ""
-	testService.UID = ""
+	// Validate a fresh Service. Copying an allocated clusterIP or load balancer
+	// settings can make the dry run fail for reasons unrelated to the port.
+	testService := &v1.Service{}
+	testService.Namespace = service.Namespace
+	testService.GenerateName = "external-port-"
+	seen := make(map[int]struct{})
 	ports := make([]v1.ServicePort, 0)
 	i := 0
 	for _, info := range externalServices {
 		if info.ExternalPort == nil {
 			continue
 		}
-		port := v1.ServicePort{
+		ep := *info.ExternalPort
+		if ep == 80 || ep == 443 {
+			return fmt.Errorf("external port %d is reserved", ep)
+		}
+		if ep < 1 || ep > 65535 {
+			return fmt.Errorf("external port %d is outside the valid range 1-65535", ep)
+		}
+		if _, exists := seen[ep]; exists {
+			return fmt.Errorf("duplicate external port %d", ep)
+		}
+		seen[ep] = struct{}{}
+		port := v1.ServicePort{Protocol: v1.Protocol(info.Protocol),
 			Port:       int32(info.ServicePort),
 			NodePort:   int32(*info.ExternalPort),
 			TargetPort: intstr.FromInt(info.ServicePort),
-			Name:       fmt.Sprintf("%s--%d", service.Name, i),
+			Name:       fmt.Sprintf("mapping-%d", i),
 		}
 		i++
 		ports = append(ports, port)
@@ -159,9 +171,8 @@ func (s *ExternalAccess) SetExternalAccess(externalServices []ExternalAccessInfo
 		testService.Spec.Ports = ports
 		testService.Spec.Type = v1.ServiceTypeNodePort
 		err = s.client.Create(s.ctx, testService, client.DryRunAll)
-		if err != nil && !apierrors.IsAlreadyExists(err) {
-			clog.Error("creaty dry service err: %s", err.Error())
-			return fmt.Errorf("this externalPort is already in use")
+		if err != nil {
+			return fmt.Errorf("external port validation failed: %w", err)
 		}
 	}
 	// get configmap
@@ -213,17 +224,7 @@ func (s *ExternalAccess) SetExternalAccess(externalServices []ExternalAccessInfo
 		if !valid {
 			return fmt.Errorf("the service port is not exist")
 		}
-		dumpTest := make(map[int]int)
 		ep := *es.ExternalPort
-		if ep < 1 || ep > 65535 || ep == 80 || ep == 443 {
-			return fmt.Errorf("the external port is invalid")
-		}
-		// is dump
-		if _, ok := dumpTest[ep]; ok {
-			return fmt.Errorf("dump external ports")
-		} else {
-			dumpTest[ep] = 0
-		}
 		// port conflict
 		if _, ok := tcpcm.Data[strconv.Itoa(ep)]; ok {
 			return fmt.Errorf("the external port conflict")
@@ -243,11 +244,11 @@ func (s *ExternalAccess) SetExternalAccess(externalServices []ExternalAccessInfo
 
 	err = s.client.Update(s.ctx, &tcpcm)
 	if err != nil {
-		return updateErr
+		return fmt.Errorf("update TCP ConfigMap: %w", err)
 	}
 	err = s.client.Update(s.ctx, &udpcm)
 	if err != nil {
-		return updateErr
+		return fmt.Errorf("update UDP ConfigMap: %w", err)
 	}
 	return nil
 }

@@ -30,6 +30,9 @@ SOFTWARE.
 package service
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -46,6 +49,19 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/filter"
 )
+
+type failedDryRun struct {
+	client.Client
+	problem error
+}
+
+func (f failedDryRun) Create(_ context.Context, obj client.Object, options ...client.CreateOption) error {
+	svc := obj.(*corev1.Service)
+	if svc.Spec.ClusterIP != "" || svc.Spec.Ports[0].Protocol != corev1.ProtocolUDP || len(options) == 0 {
+		return fmt.Errorf("invalid validation service")
+	}
+	return f.problem
+}
 
 var _ = Describe("Externalaccess", func() {
 	var (
@@ -209,6 +225,28 @@ var _ = Describe("Externalaccess", func() {
 			default:
 				panic("no match result")
 			}
+		}
+	})
+
+	It("rejects reserved or duplicate ports before dry-run", func() {
+		for _, port := range []int{80, 443, 0, 65536} {
+			err := externalAccess.SetExternalAccess([]ExternalAccessInfo{{ServicePort: 7777, Protocol: TCP, ExternalPort: &port}})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(fmt.Sprint(port)))
+		}
+		ep := 31000
+		err := externalAccess.SetExternalAccess([]ExternalAccessInfo{{ServicePort: 7777, Protocol: TCP, ExternalPort: &ep}, {ServicePort: 8888, Protocol: UDP, ExternalPort: &ep}})
+		Expect(err.Error()).To(ContainSubstring("duplicate external port"))
+	})
+
+	It("preserves the actual dry run failure instead of reporting every error as a conflict", func() {
+		ep := 31000
+		for _, msg := range []string{"forbidden", "port is not in the valid range", "dependency unavailable", "provided port is already allocated"} {
+			expected := errors.New(msg)
+			copy := externalAccess
+			copy.client = failedDryRun{externalAccess.client, expected}
+			err := copy.SetExternalAccess([]ExternalAccessInfo{{ServicePort: 8888, Protocol: UDP, ExternalPort: &ep}})
+			Expect(errors.Is(err, expected)).To(BeTrue(), fmt.Sprint(err))
 		}
 	})
 
