@@ -163,3 +163,31 @@ func TestCollectPullHeartbeatTurnsNormalThenAbnormal(t *testing.T) {
 		return state == clusterv1.ClusterAbnormal
 	})
 }
+
+func TestInitialHeartbeatTimeoutAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	client := scoutTestClient(t, "slow-member")
+	scout := NewScout("slow-member", 10, 20, client, make(chan struct{}))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := scout.nextCheck(now); got != "2026-01-01T00:00:20Z" {
+		t.Fatal(got)
+	}
+	for i := 0; i < 2; i++ {
+		scout.illWarden(ctx)
+	}
+	cluster := &clusterv1.Cluster{}
+	key := types.NamespacedName{Name: "slow-member"}
+	if err := client.Get(ctx, key, cluster); err != nil {
+		t.Fatal(err)
+	}
+	if cluster.Status.State == nil || *cluster.Status.State != clusterv1.ClusterAbnormal {
+		t.Fatal("first missing heartbeat not surfaced")
+	}
+	scout.healthWardenAt(ctx, WardenInfo{}, time.Now())
+	if err := client.Get(ctx, key, cluster); err != nil {
+		t.Fatal(err)
+	}
+	if cluster.Status.State == nil || *cluster.Status.State != clusterv1.ClusterNormal {
+		t.Fatal("heartbeat failed to restore normal state")
+	}
+}

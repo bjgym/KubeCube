@@ -1,5 +1,7 @@
 # KubeCube
 
+[Offline command-line and API v1 quick start](docs/operations.md) · [Postman collection](docs/api-v1.postman_collection.json)
+
 [![License](https://img.shields.io/badge/license-MITC-blue.svg)](https://github.com/kubecube-io/KubeCube/blob/main/LICENSE)  [![build](https://img.shields.io/github/workflow/status/kubecube-io/kubecube/Go)](https://github.com/kubecube-io/KubeCube/actions/workflows/build.yml)  [![Certified Kubernetes](https://img.shields.io/badge/Certified%20Kubernetes-yes-brightgreen)](https://landscape.cncf.io/card-mode?category=certified-kubernetes-distribution&grouping=category&selected=kube-cube)
 
 

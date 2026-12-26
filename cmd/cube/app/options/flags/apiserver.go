@@ -37,62 +37,75 @@ func init() {
 		// Server flags
 		&cli.StringFlag{
 			Name:        "bind-addr",
+			Usage:       "Listen address shared by the API and diagnostics listeners.",
 			Value:       "0.0.0.0",
 			Destination: &CubeOpts.APIServerOpts.BindAddr,
 		},
 		&cli.IntFlag{
 			Name:        "insecure-port",
+			Usage:       "HTTP API port used when --secure-port=0.",
 			Destination: &CubeOpts.APIServerOpts.InsecurePort,
 		},
 		&cli.IntFlag{
 			Name:        "secure-port",
+			Usage:       "HTTPS API port. Set to 0 to use --insecure-port.",
 			Value:       7443,
 			Destination: &CubeOpts.APIServerOpts.SecurePort,
 		},
 		&cli.IntFlag{
 			Name:        "generic-port",
+			Usage:       "HTTP diagnostics port for /healthz, /log/level and optional Swagger.",
 			Value:       7777,
 			Destination: &CubeOpts.APIServerOpts.GenericPort,
 		},
 		&cli.BoolFlag{
 			Name:        "enable-swag",
+			Usage:       "Serve /swagger/index.html on --generic-port.",
 			Value:       false,
 			Destination: &CubeOpts.APIServerOpts.SwagEnable,
 		},
 		&cli.StringFlag{
 			Name:        "tls-cert",
+			Usage:       "TLS serving certificate file (pair with --tls-key).",
 			Destination: &CubeOpts.APIServerOpts.TlsCert,
 		},
 		&cli.StringFlag{
 			Name:        "tls-key",
+			Usage:       "TLS serving private key file.",
 			Destination: &CubeOpts.APIServerOpts.TlsKey,
 		},
 		&cli.StringFlag{
 			Name:        "ca-cert",
+			Usage:       "CA certificate file.",
 			Destination: &CubeOpts.APIServerOpts.CaCert,
 		},
 		&cli.StringFlag{
 			Name:        "ca-key",
+			Usage:       "CA private key file.",
 			Destination: &CubeOpts.APIServerOpts.CaKey,
 		},
 		// todo(weilaaa): move this flag to suitable place
 		&cli.BoolFlag{
 			Name:        "enable-version-conversion",
+			Usage:       "Translate supported Kubernetes API versions for member requests.",
 			Value:       false,
 			Destination: &CubeOpts.APIServerOpts.EnableVersionConversion,
 		},
 		&cli.StringFlag{
 			Name:        "ingress-nginx-namespace",
+			Usage:       "Namespace containing the ingress TCP and UDP ConfigMaps.",
 			Value:       "ingress-nginx",
 			Destination: &CubeOpts.APIServerOpts.NginxNamespace,
 		},
 		&cli.StringFlag{
 			Name:        "ingress-nginx-tcp-configmap",
+			Usage:       "TCP port mapping ConfigMap in --ingress-nginx-namespace.",
 			Value:       "tcp-services",
 			Destination: &CubeOpts.APIServerOpts.NginxTcpServiceConfigMap,
 		},
 		&cli.StringFlag{
 			Name:        "ingress-nginx-udp-configmap",
+			Usage:       "UDP port mapping ConfigMap in --ingress-nginx-namespace.",
 			Value:       "udp-services",
 			Destination: &CubeOpts.APIServerOpts.NginxUdpServiceConfigMap,
 		},

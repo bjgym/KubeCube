@@ -142,7 +142,7 @@ func (s *Scout) ClusterHealth() v1.ClusterState {
 
 // Collect will scout a specified warden of cluster
 func (s *Scout) Collect(ctx context.Context) {
-	clog.Info("watch heartbeat for cluster %v, initial delay: %v, wait timeout: %v", s.Cluster, s.InitialDelaySeconds, s.WaitTimeoutSeconds)
+	clog.Info("cluster %s waiting for heartbeat, next check %s", s.Cluster, s.nextCheck(time.Now()))
 
 	ticker := time.NewTicker(time.Duration(s.WaitTimeoutSeconds) * time.Second)
 	defer ticker.Stop()
@@ -151,12 +151,13 @@ func (s *Scout) Collect(ctx context.Context) {
 		case info := <-s.Receiver:
 			s.healthWardenAt(ctx, info, time.Now())
 
-		case <-ticker.C:
+		case tick := <-ticker.C:
 			if info, ok := s.pullHeartbeat(ctx); ok {
 				s.healthWardenAt(ctx, *info, info.ReportTime)
 				continue
 			}
 			s.illWarden(ctx)
+			clog.Debug("cluster %s heartbeat state %s, next check %s", s.Cluster, s.clusterState, s.nextCheck(tick))
 
 		case <-ctx.Done():
 			clog.Warn("scout of %v warden stopped: %v", s.Cluster, ctx.Err())
@@ -202,7 +203,7 @@ func (s *Scout) healthWardenAt(ctx context.Context, info WardenInfo, at time.Tim
 	}
 
 	if s.clusterState != v1.ClusterNormal {
-		clog.Info("cluster %v connected", cluster.Name)
+		clog.Info("cluster %v connected, monitoring every %ds", cluster.Name, s.WaitTimeoutSeconds)
 	}
 
 	if at.IsZero() {
@@ -278,7 +279,7 @@ func (s *Scout) illWarden(ctx context.Context) {
 		return
 	}
 
-	if s.clusterState == v1.ClusterNormal {
+	if s.clusterState != v1.ClusterAbnormal {
 		reason := fmt.Sprintf("cluster %s disconnected", s.Cluster)
 
 		updateFn := func(obj *v1.Cluster) {
@@ -287,7 +288,7 @@ func (s *Scout) illWarden(ctx context.Context) {
 			obj.Status.Reason = reason
 		}
 
-		clog.Warn("%v, last heartbeat: %v", reason, cluster.Status.LastHeartbeat.Time)
+		clog.Warn("%v, last heartbeat: %v, next check %s", reason, cluster.Status.LastHeartbeat, s.nextCheck(time.Now()))
 
 		err := utils.UpdateClusterStatus(ctx, s.client, cluster, updateFn)
 		if err != nil {
@@ -319,4 +320,8 @@ func isDisconnected(cluster *v1.Cluster, waitTimeoutSecond int) bool {
 	}
 
 	return true
+}
+
+func (s *Scout) nextCheck(from time.Time) string {
+	return from.Add(time.Duration(s.WaitTimeoutSeconds) * time.Second).UTC().Format(time.RFC3339)
 }

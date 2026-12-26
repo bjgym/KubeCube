@@ -46,7 +46,7 @@ var version = "1.0.0"
 func main() {
 	app := cli.NewApp()
 	app.Name = "Warden"
-	app.Usage = "Warden will keep watching in cube member cluster"
+	app.Usage = "Member agent. Run warden --cluster NAME --pivot-cube-host HOST:PORT with cluster credentials. See warden --version and docs/operations.md."
 	app.Version = version
 	app.Compiled = time.Now()
 	app.Copyright = "(c) " + strconv.Itoa(time.Now().Year()) + " KubeCube"

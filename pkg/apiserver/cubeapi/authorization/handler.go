@@ -89,6 +89,7 @@ func (h *handler) AddApisTo(root *gin.Engine) {
 	// 删除一个角色和写它一样，决定的是所有人能做什么，所以用同一道门。服务端
 	// 还会拒绝内置角色，以及仍然有人绑定的角色：见 roledeletion.go。
 	r.DELETE("roles/:name", h.requirePlatformAdmin(), h.deleteRole)
+	r.GET("daemonsets/level", h.getDaemonSetsLevel)
 	r.GET("deamonsets/level", h.getDaemonSetsLevel)
 	r.GET("members", h.getScopeMembers)
 	r.DELETE("members", h.delScopeMembers)

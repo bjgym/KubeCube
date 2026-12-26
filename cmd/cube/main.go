@@ -50,7 +50,7 @@ func main() {
 
 	app := cli.NewApp()
 	app.Name = "KubeCube"
-	app.Usage = "KubCube is foundation of the world upon"
+	app.Usage = "Pivot API and controllers. Run cube --use-config-file with kubecube.yaml or provide flags. See cube --version and docs/operations.md."
 	app.Version = version
 	app.Compiled = time.Now()
 	app.Copyright = "(c) " + strconv.Itoa(time.Now().Year()) + " KubeCube"

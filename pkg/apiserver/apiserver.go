@@ -117,29 +117,7 @@ func registerCubeAPI(cfg *Config) http.Handler {
 	// authZ apis handler
 	authorization.NewHandler().AddApisTo(router)
 
-	router.POST(constants.ApiPathRoot+"/login", user.Login)
-	router.GET(constants.ApiPathRoot+"/oauth/redirect", user.OauthLogin)
-
-	userManage := router.Group(constants.ApiPathRoot + "/user")
-	{
-		userManage.POST("/", user.CreateUser)
-		userManage.PUT("/:username", user.UpdateUser)
-		userManage.GET("", user.ListUsers)
-		userManage.GET("/template", user.DownloadTemplate)
-		userManage.POST("/users", user.BatchCreateUser)
-		userManage.GET("/kubeconfigs", user.GetKubeConfig)
-		userManage.GET("/members", user.GetMembersByNS)
-		userManage.GET("/valid/:username", user.CheckUserValid)
-		userManage.PUT("/pwd", user.UpdatePwd)
-	}
-
-	keyManage := router.Group(constants.ApiPathRoot + "/key")
-	{
-		keyManage.GET("/token", key.GetTokenByKey)
-		keyManage.POST("/create", key.CreateKey)
-		keyManage.DELETE("", key.DeleteKey)
-		keyManage.GET("", key.ListKey)
-	}
+	registerAccountRoutes(router)
 
 	k8sApiProxy := router.Group(constants.ApiPathRoot + "/proxy")
 	{
@@ -199,6 +177,7 @@ func withSimpleServer(s *APIServer) *APIServer {
 	}
 
 	router.GET("/healthz", healthz.HealthyCheck)
+	router.GET("/log/level", gin.WrapH(http.HandlerFunc(clog.GetAtomicLevel().ServeHTTP)))
 	router.PUT("/log/level", gin.WrapH(http.HandlerFunc(clog.GetAtomicLevel().ServeHTTP)))
 
 	s.SimpleServer = &http.Server{
@@ -279,4 +258,30 @@ func (s *APIServer) Run(stop <-chan struct{}) {
 	}
 
 	clog.Info("cube apiserver and simple server exiting")
+}
+
+func registerAccountRoutes(router *gin.Engine) {
+	router.POST(constants.ApiPathRoot+"/login", user.Login)
+	router.GET(constants.ApiPathRoot+"/oauth/redirect", user.OauthLogin)
+
+	userManage := router.Group(constants.ApiPathRoot + "/user")
+	{
+		userManage.POST("/", user.CreateUser)
+		userManage.PUT("/:username", user.UpdateUser)
+		userManage.GET("", user.ListUsers)
+		userManage.GET("/template", user.DownloadTemplate)
+		userManage.POST("/users", user.BatchCreateUser)
+		userManage.GET("/kubeconfigs", user.GetKubeConfig)
+		userManage.GET("/members", user.GetMembersByNS)
+		userManage.GET("/valid/:username", user.CheckUserValid)
+		userManage.PUT("/pwd", user.UpdatePwd)
+	}
+
+	keyManage := router.Group(constants.ApiPathRoot + "/key")
+	{
+		keyManage.GET("/token", key.GetTokenByKey)
+		keyManage.POST("/create", key.CreateKey)
+		keyManage.DELETE("", key.DeleteKey)
+		keyManage.GET("", key.ListKey)
+	}
 }

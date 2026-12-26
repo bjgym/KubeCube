@@ -36,37 +36,42 @@ func init() {
 	Flags = append(Flags, []cli.Flag{
 		&cli.BoolFlag{
 			Name:        "leader-elect",
+			Usage:       "Elect a controller manager leader among replicas.",
 			Value:       false,
 			Destination: &CubeOpts.CtrlMgrOpts.LeaderElect,
 		},
 		&cli.StringFlag{
 			Name:        "webhook-cert",
+			Usage:       "Admission webhook certificate directory.",
 			Destination: &CubeOpts.CtrlMgrOpts.WebhookCert,
 		},
 		&cli.IntFlag{
 			Name:        "webhook-server-port",
+			Usage:       "HTTPS admission webhook port.",
 			Destination: &CubeOpts.CtrlMgrOpts.WebhookServerPort,
 		},
 		&cli.BoolFlag{
 			Name:        "allow-privileged",
+			Usage:       "Allow privileged workloads.",
 			Destination: &CubeOpts.CtrlMgrOpts.AllowPrivileged,
 		},
 		&cli.StringFlag{
 			Name:        "enable-controllers",
+			Usage:       "Controllers separated by semicolons. Use '*' for all or '*;-name' to exclude one.",
 			Value:       "*",
 			Destination: &CubeOpts.CtrlMgrOpts.EnableControllers,
 		},
 		&cli.IntFlag{
 			Name:        "scout-wait-timeout-seconds",
+			Usage:       "Heartbeat check interval and timeout in seconds.",
 			Destination: &CubeOpts.CtrlMgrOpts.ScoutWaitTimeoutSeconds,
 			Value:       20,
-			Usage:       "timeout wait for warden report heartbeat",
 		},
 		&cli.IntFlag{
 			Name:        "scout-initial-delay-seconds",
+			Usage:       "Seconds before the pivot starts checking member heartbeats.",
 			Destination: &CubeOpts.CtrlMgrOpts.ScoutInitialDelaySeconds,
 			Value:       10,
-			Usage:       "the time that wait for warden start",
 		},
 	}...)
 }

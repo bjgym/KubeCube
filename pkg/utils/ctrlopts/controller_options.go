@@ -30,6 +30,8 @@ SOFTWARE.
 package ctrlopts
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
@@ -68,4 +70,27 @@ func ParseControllers(str string) []string {
 		return nil
 	}
 	return strings.Split(str, ";")
+}
+
+// Selected resolves the same include/exclude syntax used during setup.
+func Selected(raw string, names []string) ([]string, error) {
+	sort.Strings(names)
+	parts := ParseControllers(raw)
+	for _, part := range parts {
+		if part == "*" {
+			continue
+		}
+		name := strings.TrimPrefix(part, "-")
+		i := sort.SearchStrings(names, name)
+		if i == len(names) || names[i] != name {
+			return nil, fmt.Errorf("--enable-controllers: unknown %q, use * or names separated by semicolons from %v", part, names)
+		}
+	}
+	var selected []string
+	for _, name := range names {
+		if IsControllerEnabled(name, parts) {
+			selected = append(selected, name)
+		}
+	}
+	return selected, nil
 }

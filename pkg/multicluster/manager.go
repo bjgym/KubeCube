@@ -66,9 +66,19 @@ const (
 	AllCluster
 )
 
-// ManagerImpl instance implement interface,
-// init local cluster at first.
-var ManagerImpl = newMultiClusterMgr()
+// Open the local client after parsing and validating the command line. A
+// help/version request or an invalid configuration must not contact Kubernetes.
+var ManagerImpl *MultiClustersMgr
+
+func InitializeLocalCluster() error {
+	if ManagerImpl == nil {
+		ManagerImpl = newMultiClusterMgr()
+	}
+	if ManagerImpl == nil {
+		return fmt.Errorf("local Kubernetes client unavailable: check KUBECONFIG or the in-cluster service account")
+	}
+	return nil
+}
 
 // newMultiClusterMgr init MultiClustersMgr with local cluster.
 // local cluster has no raw config neither scout.
@@ -114,7 +124,7 @@ func newMultiClusterMgr() *MultiClustersMgr {
 // process in the platform, and hand back no manager in a test binary.
 //
 // The two checks above already say "only allowed when testing" and return nil, but the
-// ones below used to exit unconditionally. This package initialises at import time, so
+// ones below used to exit unconditionally. This package used to initialise at import time, so
 // that exit happened before any test ran: a machine whose ~/.kube/config points at some
 // other cluster turned every suite that reaches this package into a process that dies
 // with a stack trace and no assertion output at all.
@@ -322,7 +332,7 @@ func (m *MultiClustersMgr) ScoutFor(ctx context.Context, cluster string) error {
 	}
 
 	c.Scout.Once.Do(func() {
-		clog.Info("Start scout for cluster %v", c.Scout.Cluster)
+		clog.Info("cluster %s awaiting warden, heartbeat monitoring starts at %s", c.Scout.Cluster, time.Now().Add(time.Duration(c.Scout.InitialDelaySeconds)*time.Second).UTC().Format(time.RFC3339))
 
 		ctx = exit.SetupCtxWithStop(ctx, c.Scout.StopCh)
 

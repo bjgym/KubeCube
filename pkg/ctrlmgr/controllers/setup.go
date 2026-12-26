@@ -93,3 +93,12 @@ func SetupWithManager(m manager.Manager, controllers string, opts *options.Optio
 	}
 	return nil
 }
+
+// Selected returns the configured controllers before manager startup.
+func Selected(raw string) ([]string, error) {
+	names := make([]string, 0, len(setupFns))
+	for name := range setupFns {
+		names = append(names, name)
+	}
+	return ctrlopts.Selected(raw, names)
+}

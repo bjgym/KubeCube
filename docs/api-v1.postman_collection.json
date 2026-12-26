@@ -1,0 +1,360 @@
+{
+  "info": {
+    "name": "KubeCube API v1",
+    "description": "Run individual requests against a test project. POST, PUT and DELETE may change live objects. Keep credentials in private local variables.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base",
+      "value": "https://localhost:7443/api/v1/cube"
+    }
+  ],
+  "item": [
+    {
+      "name": "Login",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/login",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"{{user}}\",\n  \"password\": \"{{password}}\",\n  \"loginType\": \"normal\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Users",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/user"
+      }
+    },
+    {
+      "name": "Create user",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/user/",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"metadata\": {\n    \"name\": \"{{newUser}}\"\n  },\n  \"spec\": {\n    \"loginType\": \"normal\",\n    \"password\": \"{{newPassword}}\"\n  }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Update user",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "PUT",
+        "url": "{{base}}/user/{{newUser}}",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"metadata\": {\n    \"name\": \"{{newUser}}\"\n  },\n  \"spec\": {\n    \"displayName\": \"{{displayName}}\"\n  }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Validate username",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/user/valid/{{newUser}}"
+      }
+    },
+    {
+      "name": "CSV template",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/user/template"
+      }
+    },
+    {
+      "name": "CSV import",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/user/users",
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "userInfoFile",
+              "type": "file",
+              "src": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Password",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "PUT",
+        "url": "{{base}}/user/pwd",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"userName\": \"{{user}}\",\n  \"originPassword\": \"{{password}}\",\n  \"newPassword\": \"{{newPassword}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Namespace members",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/user/members?namespace={{namespace}}"
+      }
+    },
+    {
+      "name": "Kubeconfig",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/user/kubeconfigs?user={{user}}&cluster={{cluster}}"
+      }
+    },
+    {
+      "name": "List keys",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/key"
+      }
+    },
+    {
+      "name": "Create key",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/key/create"
+      }
+    },
+    {
+      "name": "Revoke key",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "DELETE",
+        "url": "{{base}}/key?accessKey={{accessKey}}"
+      }
+    },
+    {
+      "name": "Roles",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/authorization/roles?user={{user}}&namespace={{namespace}}"
+      }
+    },
+    {
+      "name": "Check access",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/authorization/access",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"user\": \"{{user}}\",\n  \"cluster\": \"{{cluster}}\",\n  \"namespace\": \"{{namespace}}\",\n  \"verb\": \"get\",\n  \"apiVersion\": \"v1\",\n  \"resource\": \"pods\",\n  \"resourceRequest\": true\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Bind one user",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/authorization/bindings",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"metadata\": {\n    \"labels\": {\n      \"kubecube.io/project\": \"{{project}}\"\n    }\n  },\n  \"subjects\": [\n    {\n      \"kind\": \"User\",\n      \"name\": \"{{user}}\",\n      \"apiGroup\": \"rbac.authorization.k8s.io\"\n    }\n  ],\n  \"roleRef\": {\n    \"kind\": \"ClusterRole\",\n    \"apiGroup\": \"rbac.authorization.k8s.io\",\n    \"name\": \"{{role}}\"\n  }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Revoke binding",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "DELETE",
+        "url": "{{base}}/authorization/bindings?name={{binding}}&namespace={{bindingNamespace}}"
+      }
+    },
+    {
+      "name": "Member capabilities",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/clusters/capabilities"
+      }
+    },
+    {
+      "name": "Find a cluster",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/clusters/info?cluster={{cluster}}"
+      }
+    },
+    {
+      "name": "Directory",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/resources/catalog"
+      }
+    },
+    {
+      "name": "Pod",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/proxy/clusters/{{cluster}}/api/v1/namespaces/{{namespace}}/pods/{{pod}}"
+      }
+    },
+    {
+      "name": "Pod logs",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "GET",
+        "url": "{{base}}/extend/clusters/{{cluster}}/namespaces/{{namespace}}/logs/{{pod}}?containerName={{container}}"
+      }
+    },
+    {
+      "name": "Server-side dry run",
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      },
+      "request": {
+        "method": "POST",
+        "url": "{{base}}/extend/clusters/{{cluster}}/yaml/deploy?dryRun=true",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"objects\": [\n    {\n      \"apiVersion\": \"v1\",\n      \"kind\": \"ConfigMap\",\n      \"metadata\": {\n        \"namespace\": \"{{namespace}}\",\n        \"name\": \"preview-only\"\n      }\n    }\n  ]\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

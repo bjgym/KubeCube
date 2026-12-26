@@ -38,10 +38,12 @@ var (
 	CubeOpts = options.NewCubeOptions()
 
 	Flags = []cli.Flag{
+		&cli.StringFlag{Name: "config-file", Usage: "Load YAML from this path instead of the default search locations."},
 		// global flags
 		&cli.BoolFlag{
 			Name:    "use-config-file",
-			Aliases: []string{"c,C"},
+			Usage:   "Load kubecube.yaml from /etc/kubecube or current directory. File values override matching flags.",
+			Aliases: []string{"c", "C"},
 			Value:   false,
 		},
 	}

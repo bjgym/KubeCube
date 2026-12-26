@@ -36,15 +36,18 @@ func init() {
 	Flags = append(Flags, []cli.Flag{
 		&cli.BoolFlag{
 			Name:        "enable-pprof",
+			Usage:       "Enable Go profiling on --pprof-addr.",
 			Value:       false,
 			Destination: &CubeOpts.GenericCubeOpts.EnablePprof,
 		},
 		&cli.StringFlag{
 			Name:        "pprof-addr",
+			Usage:       "Go profiling host:port.",
 			Destination: &CubeOpts.GenericCubeOpts.PprofAddr,
 		},
 		&cli.StringFlag{
 			Name:        "klog-level",
+			Usage:       "Kubernetes client verbosity, independent of application logs.",
 			Value:       "3",
 			Destination: &CubeOpts.GenericCubeOpts.KlogLevel,
 		},

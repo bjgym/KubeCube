@@ -29,7 +29,10 @@ SOFTWARE.
 
 package warden
 
-import "fmt"
+import (
+	"fmt"
+	"github.com/kubecube-io/kubecube/pkg/utils/ctrlopts"
+)
 
 type Config struct {
 	// generic
@@ -84,6 +87,17 @@ func (c *Config) Validate() []error {
 	default:
 		errs = append(errs, fmt.Errorf("access-scope must be %q or %q, got %q", ClusterScopeValue, NamespaceScopeValue, c.AccessScope))
 	}
+	if c.PeriodSecond < 0 || c.WaitSecond < 0 {
+		errs = append(errs, fmt.Errorf("--period-second and --wait-second must be nonnegative"))
+	}
+	if !c.NamespaceScope() {
+		if c.Port > 0 && c.Port == c.WebhookServerPort {
+			errs = append(errs, fmt.Errorf("--port and --webhook-server-port conflict on port %d", c.Port))
+		}
+		if _, err := c.SelectedControllers(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errs
 }
 
@@ -99,4 +113,11 @@ const NamespaceScopeValue = "namespace"
 // means cluster — so the default reads as today's behavior, not as a new mode.
 func (c *Config) NamespaceScope() bool {
 	return c.AccessScope == NamespaceScopeValue
+}
+
+func (c *Config) SelectedControllers() ([]string, error) {
+	if c.NamespaceScope() {
+		return nil, nil
+	}
+	return ctrlopts.Selected(c.EnableControllers, []string{"hotplug", "tenant", "project", "namespace", "crd", "alertconfig", "quota", "user"})
 }

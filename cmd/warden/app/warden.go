@@ -30,8 +30,10 @@ SOFTWARE.
 package app
 
 import (
+	"fmt"
 	"github.com/kubecube-io/kubecube/cmd/warden/app/options"
 	"github.com/kubecube-io/kubecube/pkg/clog"
+	"github.com/kubecube-io/kubecube/pkg/multicluster"
 	"github.com/kubecube-io/kubecube/pkg/warden"
 
 	"github.com/urfave/cli/v2"
@@ -47,6 +49,14 @@ var (
 			return utilerrors.NewAggregate(errs)
 		}
 
+		if options.WardenOpts.GenericWardenOpts.PeriodSecond == 0 {
+			return fmt.Errorf("--period-second must be positive")
+		}
+		if !options.WardenOpts.GenericWardenOpts.NamespaceScope() {
+			if err := multicluster.InitializeLocalCluster(); err != nil {
+				return err
+			}
+		}
 		run(options.WardenOpts, signals.SetupSignalHandler())
 
 		return nil
@@ -56,6 +66,16 @@ var (
 func run(s *options.WardenOptions, stop <-chan struct{}) {
 	// init cube logger first
 	clog.InitCubeLoggerWithOpts(s.CubeLoggerOpts)
+
+	c := s.GenericWardenOpts
+	clog.Info("Warden cluster=%s writable=%t heartbeat every %ds", c.Cluster, c.IsWritable, c.PeriodSecond)
+	if c.NamespaceScope() {
+		clog.Info("Namespace scope: heartbeat and capabilities only. No self-registration, auth proxy, webhook, local or sync controllers.")
+	} else {
+		selected, _ := c.SelectedControllers()
+		clog.Info("Cluster scope: selected controllers %v, HTTPS webhook %d, readiness timeout %ds", selected, c.WebhookServerPort, c.WaitSecond)
+		clog.Info("Ingress --ingress-nginx-namespace=%s --ingress-nginx-tcp-configmap=%s --ingress-nginx-udp-configmap=%s", c.NginxNamespace, c.NginxTcpServiceConfigMap, c.NginxUdpServiceConfigMap)
+	}
 
 	// init setting klog level
 	var klogLevel klog.Level

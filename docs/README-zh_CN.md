@@ -1,4 +1,6 @@
 # KubeCube
+
+[命令行与 API v1 离线起步](operations-zh_CN.md) · [Postman 请求集合](api-v1.postman_collection.json)
 [![License](https://img.shields.io/badge/license-MITC-blue.svg)](https://github.com/kubecube-io/kubecube/blob/main/LICENSE)
 
 ![logo](./logo.png)

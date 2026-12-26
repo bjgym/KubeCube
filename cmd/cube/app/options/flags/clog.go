@@ -37,26 +37,31 @@ func init() {
 		// rotate flags
 		&cli.StringFlag{
 			Name:        "log-file",
+			Usage:       "Application log path.",
 			Value:       "/etc/logs/cube.log",
 			Destination: &CubeOpts.CubeLoggerOpts.LogFile,
 		},
 		&cli.IntFlag{
 			Name:        "max-size",
+			Usage:       "Maximum size per log file in MB.",
 			Value:       1000,
 			Destination: &CubeOpts.CubeLoggerOpts.MaxSize,
 		},
 		&cli.IntFlag{
 			Name:        "max-backups",
+			Usage:       "Rotated log files to retain.",
 			Value:       7,
 			Destination: &CubeOpts.CubeLoggerOpts.MaxBackups,
 		},
 		&cli.IntFlag{
 			Name:        "max-age",
+			Usage:       "Days to retain rotated logs.",
 			Value:       1,
 			Destination: &CubeOpts.CubeLoggerOpts.MaxAge,
 		},
 		&cli.BoolFlag{
 			Name:        "compress",
+			Usage:       "Compress rotated log files.",
 			Value:       true,
 			Destination: &CubeOpts.CubeLoggerOpts.Compress,
 		},
@@ -64,16 +69,19 @@ func init() {
 		// logger flags
 		&cli.StringFlag{
 			Name:        "log-level",
+			Usage:       "Application log threshold. Cube GET/PUT /log/level takes effect immediately until restart.",
 			Value:       "info",
 			Destination: &CubeOpts.CubeLoggerOpts.LogLevel,
 		},
 		&cli.BoolFlag{
 			Name:        "json-encode",
+			Usage:       "Write structured JSON log records.",
 			Value:       false,
 			Destination: &CubeOpts.CubeLoggerOpts.JsonEncode,
 		},
 		&cli.StringFlag{
 			Name:        "stacktrace-level",
+			Usage:       "Minimum application log severity for stack traces.",
 			Value:       "error",
 			Destination: &CubeOpts.CubeLoggerOpts.StacktraceLevel,
 		},
