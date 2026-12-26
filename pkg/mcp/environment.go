@@ -136,13 +136,13 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolDescribe,
 			Class:       ClassSession,
-			Description: "Describe a selected agent environment: status, placement, bound middleware (credential-free), runtime health and exposed endpoints.",
+			Description: "Describe status, placement and bindings. Use the same /mcp session for environment tools. Exposed application endpoints are for debugging only.",
 			InputSchema: environmentSchema(nil, nil),
 		},
 		{
 			Name:        EnvToolEndpoints,
 			Class:       ClassSession,
-			Description: "List the external debugging endpoints currently exposed for a selected agent environment.",
+			Description: "List application debugging URLs. Keep calling tools through /mcp with your current session. Do not send a session token to a debugging URL.",
 			InputSchema: environmentSchema(nil, nil),
 		},
 		{
@@ -150,6 +150,7 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Reset only the selected parts of an environment. Choose at least one action. All actions are off by default.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"preview":           environmentBoolProp("Set true to inspect the selected actions, repositories, seed aliases, hooks and revision without running them. Confirm scope before executing."),
 				"reset_git":         resetFlag("Discard uncommitted changes and remove untracked, non-ignored files in every configured Git checkout."),
 				"reset_middlewares": resetFlag("Re-run all eligible dedicated SQL seeds. This never runs reset hooks."),
 				"reset_browser":     resetFlag("Clear cookies, cache and storage in the browser sidecar."),
@@ -161,14 +162,15 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolDelete,
 			Class:       ClassSession,
-			Description: "Delete a selected environment and its runtime resources.",
-			InputSchema: environmentSchema(nil, nil),
+			Description: "Delete the environment, remove runtime resources and revoke scoped credentials. Review preview=true first.",
+			InputSchema: environmentSchema(map[string]interface{}{"preview": environmentBoolProp("Return the target, resource inventory and bindings without deleting them.")}, nil),
 		},
 		{
 			Name:        EnvToolExpose,
 			Class:       ClassSession,
 			Description: "Expose a runtime port or dedicated middleware through a gateway.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"preview":            environmentBoolProp("Review the target, gateway type and requested access before exposing it."),
 				"target_type":        environmentStringProp("runtime_port or middleware"),
 				"target":             environmentStringProp("runtime port or middleware alias"),
 				"gateway_type":       environmentStringProp("nodeport (default) or ingress"),
@@ -184,7 +186,7 @@ func environmentToolCatalogue() []Tool {
 			Description: "Run a shell command in the selected environment's runtime Pod and return exit code, stdout and stderr.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"command": map[string]interface{}{
-					"description": "argv array or shell string",
+					"description": `Use an argv array for both shell_exec and process_start, e.g. ["go","version"]. Only shell_exec also accepts a shell string.`,
 					"oneOf":       []interface{}{environmentStringArrayProp(""), environmentStringProp("")},
 				},
 				"cwd":             environmentStringProp("workspace-relative working directory"),
@@ -195,7 +197,7 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolProcessStart,
 			Class:       ClassSession,
-			Description: "Start a long-running background process in the selected environment's runtime Pod.",
+			Description: `Start a background process, e.g. {"name":"app","command":["npm","start"]}. Copy process_id into service_logs or process_stop. Names can repeat.`,
 			InputSchema: environmentSchema(map[string]interface{}{
 				"name":    environmentStringProp("label for the process"),
 				"command": environmentStringArrayProp("argv array"),
@@ -241,7 +243,7 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolFileRead,
 			Class:       ClassSession,
-			Description: "Read a workspace file from the selected environment (up to 10 MB).",
+			Description: "Read a workspace file. The complete encoded JSON response must fit within 4 MiB, including escaping and metadata. Base64 adds about one third. Read smaller portions using shell_exec for larger files.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"path":     environmentStringProp("workspace-relative file path"),
 				"encoding": map[string]interface{}{"type": "string", "enum": []string{"utf8", "base64"}, "description": "default auto-detect"},
@@ -272,11 +274,11 @@ func environmentToolCatalogue() []Tool {
 			Name:        EnvToolBrowserClick,
 			Class:       ClassSession,
 			Description: "Click an element in the selected environment's browser sidecar by CSS selector or viewport coordinates.",
-			InputSchema: environmentSchema(map[string]interface{}{
+			InputSchema: clickSchema(map[string]interface{}{
 				"selector": environmentStringProp("CSS selector"),
 				"x":        map[string]interface{}{"type": "number", "description": "viewport x"},
 				"y":        map[string]interface{}{"type": "number", "description": "viewport y"},
-			}, nil),
+			}),
 		},
 		{
 			Name:        EnvToolBrowserType,
@@ -285,14 +287,14 @@ func environmentToolCatalogue() []Tool {
 			InputSchema: environmentSchema(map[string]interface{}{
 				"selector":    environmentStringProp("CSS selector of an input or textarea"),
 				"text":        environmentStringProp("text to type"),
-				"clear":       environmentBoolProp("clear the field first (default true)"),
+				"clear":       map[string]interface{}{"type": "boolean", "default": true, "description": "Clear before typing. Pass false to append without clearing the field."},
 				"press_enter": environmentBoolProp("press Enter afterwards"),
 			}, []string{"selector", "text"}),
 		},
 		{
 			Name:        EnvToolBrowserSnapshot,
 			Class:       ClassSession,
-			Description: "Return a compact accessibility-tree outline plus visible interactive elements of the current page.",
+			Description: "Return page URL, title, interactive elements, accessibility tree and truncated flag.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"max_chars": environmentIntegerProp("maximum outline size, default 32000"),
 			}, nil),
@@ -300,7 +302,7 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolBrowserScreenshot,
 			Class:       ClassSession,
-			Description: "Capture a PNG screenshot of the selected environment's browser page.",
+			Description: "Capture a PNG image with its artifact path and page details. Full-page captures may be slower and larger.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"full_page": environmentBoolProp("capture the whole page"),
 				"save_as":   environmentStringProp("file name for the artifact"),
@@ -309,16 +311,16 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolBrowserConsole,
 			Class:       ClassSession,
-			Description: "Return recent console messages from the selected environment's browser sidecar.",
+			Description: "Return recent console messages, page information and truncation state. Set clear=true to discard buffered messages.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"limit": environmentIntegerProp("default 50"),
-				"clear": environmentBoolProp("clear the buffer afterwards"),
+				"clear": environmentBoolProp("Discard buffered messages and return the cleared status."),
 			}, nil),
 		},
 		{
 			Name:        EnvToolBrowserNetwork,
 			Class:       ClassSession,
-			Description: "Return recent network requests from the selected environment's browser sidecar.",
+			Description: "Return recent requests for the browser, the current page and truncation flag. Use only_errors=true for failed requests.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"limit":       environmentIntegerProp("default 50"),
 				"only_errors": environmentBoolProp("only 4xx/5xx and failed requests"),
@@ -327,7 +329,7 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolBrowserEval,
 			Class:       ClassSession,
-			Description: "Evaluate a JavaScript expression in the selected environment's browser page.",
+			Description: "Evaluate a JavaScript expression and return its JSON value, page URL and title.",
 			InputSchema: environmentSchema(map[string]interface{}{
 				"expression": environmentStringProp("JavaScript expression"),
 			}, []string{"expression"}),
@@ -362,15 +364,15 @@ func environmentToolCatalogue() []Tool {
 		{
 			Name:        EnvToolMiddlewareMount,
 			Class:       ClassSession,
-			Description: "Manage the selected environment's middleware bindings: list the catalogue or current bindings, create or attach middleware, or detach one. The resource group's template policy still bounds every mount.",
-			InputSchema: environmentSchema(map[string]interface{}{
+			Description: "Use catalog or list to inspect choices, create with template, attach with shared_instance_id, or detach with alias. A mount can be accepted, ready, or timed out while still provisioned. Check list before retrying.",
+			InputSchema: mountSchema(map[string]interface{}{
 				"action": map[string]interface{}{
 					"type":        "string",
 					"enum":        []string{"catalog", "list", "create", "attach", "detach"},
 					"description": "catalog, list, create, attach or detach",
 				},
 				"template":           environmentStringProp("middleware template name for create"),
-				"alias":              environmentStringProp("optional binding alias"),
+				"alias":              environmentStringProp("Required for detach. Automatically generated when omitted for create or attach."),
 				"shared_instance_id": environmentIntegerProp("shared middleware instance ID for attach"),
 				"spec_override": map[string]interface{}{
 					"type":                 "object",
@@ -380,7 +382,7 @@ func environmentToolCatalogue() []Tool {
 				"wait_ready":       environmentBoolProp("wait for readiness (default true)"),
 				"wait_timeout_sec": environmentIntegerProp("readiness timeout in seconds"),
 				"reset_hook":       environmentStringProp("optional reset hook for attach"),
-			}, []string{"action"}),
+			}),
 		},
 	}
 }
@@ -548,7 +550,7 @@ func DecideEnvironmentCall(session *appv1.AgentSession, group *appv1.ResourceGro
 			return decision, nil
 		case 1:
 		default:
-			refuse("the session selects more than one environment, so env_id is required")
+			refuse("the session selects more than one environment, so env_id is required. " + environmentChoices(allowed, group))
 			return decision, nil
 		}
 	}
@@ -556,15 +558,12 @@ func DecideEnvironmentCall(session *appv1.AgentSession, group *appv1.ResourceGro
 	found := false
 	for _, target := range allowed {
 		if envID == "" || target.EnvironmentID == envID || target.AnchorUID == envID || target.Name == envID {
-			if envID == "" && found {
-				// exactly one allowed target was established above.
-				break
+			if found {
+				refuse("ambiguous environment alias. Use a unique env_id. " + environmentChoices(allowed, group))
+				return decision, nil
 			}
 			chosen = target
 			found = true
-			if envID != "" {
-				break
-			}
 		}
 	}
 	if !found {
@@ -808,6 +807,51 @@ func selectionAllowsEnvironment(selection scope.Selection, target EnvironmentTar
 	default:
 		return false
 	}
+}
+
+func environmentChoices(targets []EnvironmentTarget, group *appv1.ResourceGroup) string {
+	choices := []string{}
+	for _, target := range targets {
+		if target.EnvironmentID == "" || !group.Spec.TemplatePolicy.AllowsEnvironmentTemplate(target.TemplateName) {
+			continue
+		}
+		choices = append(choices, fmt.Sprintf("%s/%s (env_id=%s)", target.Namespace, target.Name, target.EnvironmentID))
+	}
+	if len(choices) == 0 {
+		return "No eligible target is available."
+	}
+	return "Available targets: " + strings.Join(choices, ", ")
+}
+
+func clickSchema(properties map[string]interface{}) map[string]interface{} {
+	s := environmentSchema(properties, nil)
+	s["oneOf"] = []any{
+		map[string]any{"required": []string{"selector"}, "not": map[string]any{"anyOf": []any{map[string]any{"required": []string{"x"}}, map[string]any{"required": []string{"y"}}}}},
+		map[string]any{"required": []string{"x", "y"}, "not": map[string]any{"required": []string{"selector"}}},
+	}
+	return s
+}
+
+func mountSchema(properties map[string]interface{}) map[string]interface{} {
+	s := environmentSchema(properties, []string{"action"})
+	options := []any{}
+	examples := []any{}
+	for _, item := range []struct {
+		action, required string
+		example          any
+	}{{"catalog", "", nil}, {"list", "", nil}, {"create", "template", "mysql"}, {"attach", "shared_instance_id", 42}, {"detach", "alias", "cache"}} {
+		clause := map[string]any{"properties": map[string]any{"action": map[string]any{"const": item.action}}}
+		example := map[string]any{"action": item.action}
+		if item.required != "" {
+			clause["required"] = []string{item.required}
+			example[item.required] = item.example
+		}
+		options = append(options, clause)
+		examples = append(examples, example)
+	}
+	s["oneOf"] = options
+	s["examples"] = examples
+	return s
 }
 
 func environmentSchema(properties map[string]interface{}, required []string) map[string]interface{} {

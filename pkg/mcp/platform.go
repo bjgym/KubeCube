@@ -270,9 +270,12 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 	}
 	defer response.Body.Close()
 
-	answer, err := io.ReadAll(io.LimitReader(response.Body, maxPlatformAnswerBytes))
+	answer, err := io.ReadAll(io.LimitReader(response.Body, maxPlatformAnswerBytes+1))
 	if err != nil {
 		return &PlatformFailure{Status: response.StatusCode, Err: err}
+	}
+	if len(answer) > maxPlatformAnswerBytes {
+		return &PlatformFailure{Status: response.StatusCode, Err: fmt.Errorf("answer exceeds 4 MiB after JSON encoding, including metadata and base64 expansion. Request less output or read a smaller portion")}
 	}
 
 	if response.StatusCode < 200 || response.StatusCode > 299 {

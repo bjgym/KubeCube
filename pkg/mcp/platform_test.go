@@ -50,6 +50,24 @@ func platformFor(t *testing.T, handler http.HandlerFunc) Platform {
 	return Platform{BaseURL: server.URL}
 }
 
+func TestDoReportsEncodedAnswerLimit(t *testing.T) {
+	ctx := WithToken(context.Background(), "session-token")
+	for _, size := range []int{maxPlatformAnswerBytes, maxPlatformAnswerBytes + 1} {
+		p := platformFor(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "\""+strings.Repeat("x", size-2)+"\"")
+		})
+		var out string
+		err := p.Do(ctx, http.MethodGet, "/test", nil, &out)
+		if size == maxPlatformAnswerBytes {
+			if err != nil || len(out) != size-2 {
+				t.Fatalf("limit rejected: %v", err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "exceeds 4 MiB") {
+			t.Fatalf("oversize: %v", err)
+		}
+	}
+}
+
 func TestDoPresentsTheSessionToken(t *testing.T) {
 	var presented string
 	var contentType string

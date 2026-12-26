@@ -30,6 +30,7 @@ SOFTWARE.
 package mcp
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -87,6 +88,42 @@ func environmentTestTargets() []EnvironmentTarget {
 			EnvironmentID: "env-2", EnvironmentName: "Env-02", TemplateName: "python",
 			GroupMember: true,
 		},
+	}
+}
+
+func TestEnvironmentSelectionListsOnlyAvailableTargets(t *testing.T) {
+	session := environmentTestSession()
+	extra := session.Spec.Selection.Resources[0]
+	extra.Name = "env-2"
+	extra.UID = "anchor-2"
+	session.Spec.Selection.Resources = append(session.Spec.Selection.Resources, extra)
+	targets := append(environmentTestTargets(), EnvironmentTarget{GroupMember: true, Name: "other", EnvironmentID: "outside", AnchorUID: "anchor-3", Namespace: "ns"})
+	d, err := DecideEnvironmentCall(session, environmentTestGroup(), EnvToolFileRead, "", targets, time.Now())
+	if err != nil || d.Allowed || !strings.Contains(d.Reason, "env_id=env-1") || !strings.Contains(d.Reason, "env_id=env-2") || strings.Contains(d.Reason, "outside") {
+		t.Fatalf("unexpected choices: %+v %v", d, err)
+	}
+}
+
+func TestEnvironmentActionSchemas(t *testing.T) {
+	for _, tool := range EnvironmentTools() {
+		switch tool.Name {
+		case EnvToolBrowserClick:
+			if len(tool.InputSchema["oneOf"].([]any)) != 2 {
+				t.Fatal("missing selector or coordinate alternatives")
+			}
+		case EnvToolMiddlewareMount:
+			if len(tool.InputSchema["oneOf"].([]any)) != 5 || len(tool.InputSchema["examples"].([]any)) != 5 {
+				t.Fatal("incomplete mount actions")
+			}
+		case EnvToolReset, EnvToolDelete, EnvToolExpose:
+			if tool.InputSchema["properties"].(map[string]any)["preview"] == nil {
+				t.Fatalf("missing preview on %s", tool.Name)
+			}
+		case EnvToolFileRead:
+			if !strings.Contains(tool.Description, "4 MiB") {
+				t.Fatal("stale response limit")
+			}
+		}
 	}
 }
 
