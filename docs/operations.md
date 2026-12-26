@@ -170,3 +170,10 @@ Kustomization. Back up all affected resources before `crd-apply` or
 `crd-delete`. Both require `CONFIRM_CRDS` equal to the reviewed context.
 Legacy `install` and `uninstall` target only CRDs. A CRD deletion destroys
 all its instances.
+
+
+## Alert channel tests
+
+[Approve a saved channel](alert-channel-test.md) before sending a test.
+The default policy disables delivery. Check the current version, named
+operators, destination and Secret references whenever a channel changes.
