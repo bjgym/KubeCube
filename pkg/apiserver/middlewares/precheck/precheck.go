@@ -58,7 +58,12 @@ func PreCheck() gin.HandlerFunc {
 		clog.Debug("request path: %v, request cluster: %v", c.FullPath(), cluster)
 
 		if len(cluster) > 0 {
-			_, err := multicluster.Interface().Get(cluster)
+			manager := multicluster.Interface()
+			if manager == nil {
+				response.FailReturn(c, errcode.CustomReturn(http.StatusServiceUnavailable, "cluster manager is not ready"))
+				return
+			}
+			_, err := manager.Get(cluster)
 			if err != nil {
 				clog.Warn("cluster %v unhealthy, err: %v", cluster, err.Error())
 				response.FailReturn(c, errcode.CustomReturn(http.StatusBadRequest, "cluster %v unhealthy", cluster))

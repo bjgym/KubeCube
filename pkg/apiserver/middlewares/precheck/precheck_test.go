@@ -35,6 +35,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/kubecube-io/kubecube/pkg/multicluster"
 )
 
 // The maintenance endpoints exist for clusters the multicluster manager does
@@ -93,8 +94,12 @@ func TestProxyGateStillGuardsUnknownCluster(t *testing.T) {
 	// manager does not know is still refused there — that is its working form.
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/cube/proxy/clusters/no-such-cluster/api/v1/pods", nil))
-	if w.Code == http.StatusOK {
-		t.Fatal("proxy request for an unknown cluster passed the health gate; the exemption must not leak past the maintenance paths")
+	want := http.StatusBadRequest
+	if multicluster.Interface() == nil {
+		want = http.StatusServiceUnavailable
+	}
+	if w.Code != want {
+		t.Fatalf("proxy health gate returned %d, want %d", w.Code, want)
 	}
 	if *reached != "" {
 		t.Errorf("handler saw %q, want none: the gate should have stopped it", *reached)
