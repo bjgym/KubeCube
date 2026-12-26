@@ -47,6 +47,63 @@ and the class decides how a call is allowed:
 | Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
 | Modification request (4) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload` | A request-only tool: a sandbox session whose allowlist carries it asks for one typed operation on one target; the call records a `ModificationRequest` and normally writes nothing. Normally the session owner consents and target authorities approve; a request matching the session's embedded policy default approval for that group member and tool instead executes once immediately as the owner. The decision uses the session mode, allowlist, applicable policies and the group's kind policy, not an object authorization; a `PermissionRequest` cannot ask for one. |
 
+## Diagnose and follow up on a tool call
+
+`tools/list` shows the session's permitted subset. To diagnose one absent
+tool, use the same request with optional metadata.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"kubecube.io/diagnoseTool":"resource_apply"}}}
+```
+
+Read `result._meta["kubecube.io/diagnosis"]` for the first blocking session
+rule. `kubecube.io/helmTools` lists the Helm subset. A positive result
+still requires the target and live grant checks. Direct apply, delete and
+exec each require selection in the session, an allowed scope and capability,
+and a matching direct execution grant. Request tools submit changes under
+the approval policy. A 401 means reconnect with a new session token. For a
+403 check the selected tools, target and grants. On 429 honor the returned
+`retryAfterSeconds`, release duplicate waits and preserve the idempotency
+key on retry.
+
+Read the original JSON from `result.content[0].text`. Where a follow-up is
+available, `result._meta["kubecube.io/guide"]` and the second text block
+contain a short summary, details and permitted next calls. Review arguments
+before sending them. Follow-ups never run automatically.
+
+- For a pending group read the Ready reason. `NoMembers` calls for the
+  owner to add a member. `InventoryDegraded` calls for checking stripped
+  ownership labels and conflicts with another group.
+- Use `get_resource` for a Pod to obtain container-specific log calls.
+  The returned line count can be lower than the requested tail limit.
+  Pass the manifests array from `render_member` to `validate_change`.
+  Read violations and dry-run errors even when the tool call succeeded.
+- Keep the `name` from `sandbox_apply` as the `changeSet` argument for
+  `sandbox_rollback`. A smoke test returns a different `requestId`. Pass it
+  as `id` to `get_request` or `await_request` until `nextAction` is `done`.
+  Permission and modification requests use that same lookup. If no lookup
+  tool was granted, share the ID with the issuer via the session or approval
+  console. This server cannot widen an existing session.
+- `destroy_sandbox` ends the selected session and permanently discards
+  unsaved sandbox work. Review the session name, UID and sandbox UID in
+  the tool description. Export any work to retain. After explicit user
+  confirmation supply `confirmSessionUID` with the matching UID. Omitting
+  confirmation, sending a different UID or setting `cancel: true` stops the
+  operation before the platform is called.
+- `propose_change` provides examples for all four sources in the input
+  schema. Replace placeholders with actual targets and observed evidence.
+  Approval of a proposal still requires execution and a recorded outcome.
+  By contrast, a typed workload modification may execute immediately under
+  the session policy. Check `phase`, `target`, `approvalMode` and the recorded
+  `executor`. An absent executor means the receipt carries no execution
+  identity. For `Unknown` inspect the audit trail before retrying.
+- Match Helm preview and diff by release, live `baseRevision` and plan
+  digest. Check both changed objects and hooks. Bound values remain
+  redacted. A rollback request carries a separate target revision. A
+  submitted change is pending until the executor confirms application.
+  New installs require a controlled chart source which this platform
+  currently lacks, even if the tool is selected.
+
 ## How a decision is made
 
 For a resource-access call, all of these have to hold:

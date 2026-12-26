@@ -159,7 +159,7 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
-		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{"tools": s.advertised(session)}})}
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: s.discovery(session, req.Params)})}
 
 	case "tools/call":
 		return s.call(ctx, session, req)
@@ -198,6 +198,17 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
+	if tool.Name == "destroy_sandbox" {
+		var confirmation struct {
+			ConfirmSessionUID string `json:"confirmSessionUID"`
+			Cancel            bool   `json:"cancel"`
+		}
+		if err := json.Unmarshal(params.Arguments, &confirmation); err != nil || confirmation.Cancel || confirmation.ConfirmSessionUID != session.UID {
+			err := &ArgumentError{Reason: destructionNotice(session) + " No action was taken."}
+			return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+		}
+	}
+
 	// The limit applies after the scope gate: a refused call costs nothing and
 	// must not spend a token the caller still needs for an allowed one.
 	if s.Limiter != nil {
@@ -222,7 +233,7 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 			return outcome{
 				reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
 					Code:    codeSessionUnauthorized,
-					Message: unauthorized.Error(),
+					Message: unauthorized.Error() + ". Reconnect using a fresh session token.",
 				}}),
 				unauthorized: true,
 			}
@@ -235,7 +246,7 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
-	return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult(string(text), false)})}
+	return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: guidedResult(session, params, text)})}
 }
 
 // errorResult turns a failed call into the tool result §4.4 describes: a JSON
@@ -275,6 +286,14 @@ func errorResult(err error) map[string]interface{} {
 	}
 
 	payload := map[string]interface{}{"code": code, "message": message}
+	switch code {
+	case http.StatusForbidden:
+		payload["nextStep"] = "Check selected tools, scope and capabilities in the session wizard. Direct changes also require the matching direct execution grant. A request tool submits for policy review."
+	case http.StatusTooManyRequests:
+		payload["nextStep"] = "Wait retryAfterSeconds when provided, release any concurrent await, then retry with the original idempotency key."
+	case http.StatusUnauthorized:
+		payload["nextStep"] = "Reconnect using a fresh session token."
+	}
 	if data != nil {
 		payload["data"] = data
 	}
@@ -298,6 +317,10 @@ func (s *Server) advertised(session Session) []map[string]interface{} {
 			if err := session.Authorize(tool); err != nil {
 				continue
 			}
+		}
+		if tool.Name == "destroy_sandbox" && session.UID != "" {
+			tool.Description = destructionNotice(session)
+			tool.InputSchema = destructionSchema(session)
 		}
 		out = append(out, map[string]interface{}{
 			"name":        tool.Name,
@@ -346,13 +369,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.SessionFrom != nil {
 		token, err := BearerToken(r)
 		if err != nil {
-			http.Error(w, "the request carried no bearer token", http.StatusUnauthorized)
+			http.Error(w, "the request carried no bearer token. Reconnect with a session token.", http.StatusUnauthorized)
 			return
 		}
 
 		resolved, err := s.SessionFrom(token)
 		if err != nil {
-			http.Error(w, "the session could not be established", http.StatusUnauthorized)
+			http.Error(w, "the session could not be established. Reconnect with a fresh session token.", http.StatusUnauthorized)
 			return
 		}
 		session = resolved

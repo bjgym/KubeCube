@@ -96,7 +96,7 @@ func HelmTools() []Tool {
 			Name:        agenthelm.ToolInstall,
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Submit a Helm install as a change request. Nothing is installed until a person accepts the change and the executor re-reviews it.",
+			Description: "Request a Helm install. This platform has no controlled chart source and currently refuses new installs. Use the existing deployment channel. A tool grant alone cannot enable installation.",
 			InputSchema: helmChangeSchema(map[string]interface{}{
 				"values": objectPropWithAnyFields("Values to install with."),
 			}),

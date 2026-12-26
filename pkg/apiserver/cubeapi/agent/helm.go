@@ -544,11 +544,12 @@ func renderHelmRelease(c *gin.Context) {
 	}
 	redacted := agenthelm.RedactRelease(target)
 	succeed(c, gin.H{
-		"release":  agenthelm.SummaryOf(target),
-		"plan":     plan,
-		"findings": review.Findings,
-		"objects":  redacted.Objects,
-		"hooks":    redacted.Hooks,
+		"baseRevision": current.Version,
+		"release":      agenthelm.SummaryOf(target),
+		"plan":         plan,
+		"findings":     review.Findings,
+		"objects":      redacted.Objects,
+		"hooks":        redacted.Hooks,
 	})
 }
 
@@ -615,7 +616,7 @@ func diffHelmRelease(c *gin.Context) {
 		fail(c, http.StatusForbidden, "%s", review.Refusal().Error())
 		return
 	}
-	succeed(c, gin.H{"operation": operation, "plan": plan, "findings": review.Findings})
+	succeed(c, gin.H{"baseRevision": current.Version, "operation": operation, "plan": plan, "findings": review.Findings})
 }
 
 func submitHelmChange(c *gin.Context) {

@@ -259,7 +259,7 @@ func Catalogue() []Tool {
 			Name:        "render_member",
 			Class:       ClassResource,
 			Tier:        TierPropose,
-			Description: "Render one member with proposed values, without applying anything.",
+			Description: "Render one member with proposed values, without applying anything. Pass the returned manifests unchanged to validate_change.",
 			InputSchema: schema(map[string]interface{}{
 				"member": stringProp("Member to render."),
 				"values": objectProp("Values to render it with."),
@@ -357,14 +357,14 @@ func Catalogue() []Tool {
 			Name:        "destroy_sandbox",
 			Class:       ClassSandbox,
 			Tier:        TierSandboxWrite,
-			Description: "Delete this session's sandbox. The session ends with it.",
-			InputSchema: schema(nil, nil),
+			Description: "Delete the sandbox and end the session. Export unsaved work first. Cancel by omitting confirmation.",
+			InputSchema: destructionSchema(Session{}),
 		},
 		{
 			Name:        "propose_change",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Hand a validated change to a human. The platform never lands it itself. A sandbox proposal names its change set; a Helm, Session or Manual proposal carries its source, complete target set and validation evidence.",
+			Description: "Hand a validated change to a human. The platform never lands it itself. Sandbox requires changeSet. Helm, Session and Manual require complete targets and validation evidence. Check the receipt before external execution.",
 			InputSchema: schema(map[string]interface{}{
 				"summary":   stringProp("What the change does, for the person reviewing it."),
 				"changeSet": stringProp("The sandbox change set the evidence was gathered for, as returned by sandbox_apply. Sandbox proposals need it; non-sandbox proposals use targets and evidence instead."),
@@ -387,7 +387,7 @@ func Catalogue() []Tool {
 			Name:        "request_scale_workload",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Create a single atomic modification request to scale one Deployment or StatefulSet to the requested replicas, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			Description: "Create a single atomic modification request to scale one Deployment or StatefulSet to the requested replicas, subject to session policy. A human may review it or automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
 			InputSchema: modificationRequestSchema(map[string]interface{}{
 				"replicas": integerProp("Desired replica count for the workload."),
 			}, "replicas"),
@@ -396,7 +396,7 @@ func Catalogue() []Tool {
 			Name:        "request_set_container_image",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Create a single atomic modification request to set one existing container's image on one Deployment, StatefulSet or DaemonSet, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			Description: "Create a single atomic modification request to set one existing container's image on one Deployment, StatefulSet or DaemonSet, subject to session policy. A human may review it or automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
 			InputSchema: modificationRequestSchema(map[string]interface{}{
 				"container": stringProp("Name of an existing container in the workload."),
 				"image":     stringProp("Validated image reference to set on the container."),
@@ -406,14 +406,14 @@ func Catalogue() []Tool {
 			Name:        "request_restart_workload",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Create a single atomic modification request to restart one Deployment, StatefulSet or DaemonSet, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			Description: "Create a single atomic modification request to restart one Deployment, StatefulSet or DaemonSet, subject to session policy. A human may review it or automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
 			InputSchema: modificationRequestSchema(nil),
 		},
 		{
 			Name:        "request_delete_workload",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Create a single atomic modification request to delete one allowlisted workload, for a human to approve and execute. It does not execute the change and does not grant permission for any later call.",
+			Description: "Create a single atomic modification request to delete one allowlisted workload, subject to session policy. A human may review it or automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
 			InputSchema: modificationRequestSchema(nil),
 		},
 		{
@@ -423,6 +423,18 @@ func Catalogue() []Tool {
 			Description: "Describe the isolated AI agent environment attached to this resource group and how to connect to its MCP endpoint with this session's token. The environment's composite record is not a group member; an anchor is created beside it and joins a group only when a person binds it. Its tools run only inside the isolated runtime; using it also needs this tool in the session's allowlist.",
 			InputSchema: schema(nil, nil),
 		},
+	}
+	for i := range tools {
+		switch tools[i].Name {
+		case "propose_change":
+			tools[i].InputSchema["examples"] = proposalExamples()
+		case "resource_apply", "resource_delete", "pod_exec":
+			tools[i].Description += " Select this exact tool in the session wizard and check its scope, capability and direct execution grant first. An approval request alone is insufficient."
+		case "request_permission", "run_smoke_test":
+			tools[i].Description += " Keep requestId for get_request or await_request. If neither is selected, track the record in the session console."
+		case "get_logs":
+			tools[i].Description += " For a multi-container Pod use get_resource to see available container names."
+		}
 	}
 	tools = append(tools, HelmTools()...)
 	tools = append(tools, EnvironmentTools()...)

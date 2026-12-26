@@ -293,3 +293,30 @@ func TestPermissionReceiptWithoutTTLDoesNotExpire(t *testing.T) {
 		t.Errorf("a request with no TTL carries the expiry %v", receipt.ExpiresAt)
 	}
 }
+
+func TestModificationReceiptNamesTheRecordedExecutor(t *testing.T) {
+	request := &appv1.ModificationRequest{}
+	request.Spec.Target = appv1.ModificationTarget{Cluster: "dev", Kind: "Deployment", Namespace: "test", Name: "web"}
+	request.Status.Owner = "owner"
+	request.Status.Phase = "Rejected"
+	request.Status.RejectedByPolicy = &appv1.ObjectRef{}
+	r := ReceiptOfModificationRequest(request)
+	if r.ApprovalMode != "policy-rejected" || r.Executor != "" || r.Target == nil || r.Target.Name != "web" {
+		t.Fatalf("rejection: %+v", r)
+	}
+	request.Status.RejectedByPolicy = nil
+	request.Status.Execution = &appv1.ModificationExecution{Executor: "reviewer"}
+	request.Status.Phase = "Applied"
+	request.Status.Consent = &appv1.ConsentRecord{}
+	r = ReceiptOfModificationRequest(request)
+	if r.ApprovalMode != "manual" || r.Executor != "reviewer" {
+		t.Fatalf("manual: %+v", r)
+	}
+	request.Status.DefaultApproval = &appv1.DefaultApprovalRecord{}
+	request.Status.Consent = nil
+	request.Status.Execution.Executor = "owner"
+	r = ReceiptOfModificationRequest(request)
+	if r.ApprovalMode != "automatic" || r.Executor != "owner" {
+		t.Fatalf("automatic: %+v", r)
+	}
+}

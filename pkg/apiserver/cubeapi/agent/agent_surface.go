@@ -488,6 +488,7 @@ func describeGroup(c *gin.Context) {
 
 	succeed(c, gin.H{
 		"group":          group.Name,
+		"groupNamespace": group.Namespace,
 		"displayName":    group.Spec.DisplayName,
 		"description":    group.Spec.Description,
 		"cluster":        group.Spec.Cluster,
@@ -671,7 +672,7 @@ func getLogs(c *gin.Context) {
 		return
 	}
 
-	_, target, _, gvk, ok := readTarget(c, access, c.Param("namespace"), c.Param("kind"), c.Param("name"))
+	pod, target, _, gvk, ok := readTarget(c, access, c.Param("namespace"), c.Param("kind"), c.Param("name"))
 	if !ok {
 		return
 	}
@@ -684,6 +685,17 @@ func getLogs(c *gin.Context) {
 	}
 
 	container := c.Query("container")
+	if container == "" {
+		// Resolve container choices only after checking the caller's log access.
+		names := logContainers(pod)
+		if len(names) > 1 {
+			fail(c, http.StatusBadRequest, "set container for Pod %s. Choose one of %s", target.Name, strings.Join(names, ", "))
+			return
+		}
+		if len(names) == 1 {
+			container = names[0]
+		}
+	}
 	request := access.clientset.CoreV1().Pods(target.Namespace).GetLogs(target.Name, &corev1.PodLogOptions{
 		Container: container,
 		TailLines: &tailLines,
@@ -701,13 +713,35 @@ func getLogs(c *gin.Context) {
 		return
 	}
 
+	logText := string(logs)
 	succeed(c, gin.H{
-		"namespace": target.Namespace,
-		"pod":       target.Name,
-		"container": container,
-		"tailLines": tailLines,
-		"logs":      string(logs),
+		"namespace":     target.Namespace,
+		"pod":           target.Name,
+		"container":     container,
+		"tailLines":     tailLines,
+		"logs":          logText,
+		"returnedLines": logLineCount(logText),
 	})
+}
+
+func logContainers(pod *unstructured.Unstructured) []string {
+	containers, _, _ := unstructured.NestedSlice(pod.Object, "spec", "containers")
+	var names []string
+	for _, item := range containers {
+		container, _ := item.(map[string]any)
+		if name, _ := container["name"].(string); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func logLineCount(logs string) int {
+	count := strings.Count(logs, "\n")
+	if logs != "" && !strings.HasSuffix(logs, "\n") {
+		count++
+	}
+	return count
 }
 
 // coreEvents is the events resource, which is always the core group's.

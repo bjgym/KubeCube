@@ -252,7 +252,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "sandbox_apply", required: []string{"manifests"}},
 		{tool: "sandbox_rollback", required: []string{"changeSet"}},
 		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},
-		{tool: "destroy_sandbox"},
+		{tool: "destroy_sandbox", required: []string{"confirmSessionUID"}, optional: []string{"cancel"}},
 		{tool: "propose_change", required: []string{"summary", "idempotencyKey"},
 			optional: []string{"changeSet", "source", "targets", "evidence"}},
 		{tool: "request_scale_workload",
@@ -280,10 +280,10 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "helm_uninstall", required: []string{"name", "reason", "idempotencyKey"}},
 		{tool: "env_describe", optional: []string{"env_id"}},
 		{tool: "env_endpoints", optional: []string{"env_id"}},
-		{tool: "env_reset", optional: []string{"env_id", "reset_git", "reset_middlewares", "reset_browser", "reset_hooks", "reset_script", "preview_revision"}},
-		{tool: "env_delete", optional: []string{"env_id"}},
+		{tool: "env_reset", optional: []string{"preview", "env_id", "reset_git", "reset_middlewares", "reset_browser", "reset_hooks", "reset_script", "preview_revision"}},
+		{tool: "env_delete", optional: []string{"preview", "env_id"}},
 		{tool: "env_expose", required: []string{"target_type", "target"},
-			optional: []string{"env_id", "gateway_type", "node_port", "ingress_host", "ingress_class", "ingress_tls_secret"}},
+			optional: []string{"preview", "env_id", "gateway_type", "node_port", "ingress_host", "ingress_class", "ingress_tls_secret"}},
 		{tool: "shell_exec", required: []string{"command"}, optional: []string{"env_id", "cwd", "timeout_seconds", "env"}},
 		{tool: "process_start", required: []string{"name", "command"}, optional: []string{"env_id", "cwd", "env"}},
 		{tool: "process_list", optional: []string{"env_id"}},
@@ -430,7 +430,7 @@ func TestModificationRequestToolsAreTypedSubmissions(t *testing.T) {
 			if tool.Class != ClassSubmit || tool.Tier != TierSubmit {
 				t.Errorf("%s is class %q at tier %q, want a submission at the submit tier", tool.Name, tool.Class, tool.Tier)
 			}
-			for _, phrase := range []string{"single atomic modification request", "human", "does not execute", "does not grant permission"} {
+			for _, phrase := range []string{"single atomic modification request", "human", "automatic approval may execute it immediately", "does not grant permission"} {
 				if !strings.Contains(tool.Description, phrase) {
 					t.Errorf("%s description does not say %q: %s", tool.Name, phrase, tool.Description)
 				}

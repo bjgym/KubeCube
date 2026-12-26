@@ -128,6 +128,20 @@ func ReceiptOfModificationRequest(request *appv1.ModificationRequest) agentapi.R
 		ExpiresAt: deadlineAt,
 		Message:   request.Status.Message,
 	})
+	if target := request.Spec.Target; target.Name != "" {
+		receipt.Target = &agentapi.ReceiptTarget{Cluster: target.Cluster, Namespace: target.Namespace, Kind: target.Kind, Name: target.Name}
+	}
+	if execution := request.Status.Execution; execution != nil {
+		receipt.Executor = execution.Executor
+	}
+	switch {
+	case request.Status.DefaultApproval != nil:
+		receipt.ApprovalMode = "automatic"
+	case request.Status.RejectedByPolicy != nil:
+		receipt.ApprovalMode = "policy-rejected"
+	case request.Status.Consent != nil || len(request.Status.Approvals) > 0:
+		receipt.ApprovalMode = "manual"
+	}
 	// The console detail URL is the same stable `request=namespace/name` deep
 	// link the modification queue reads, so an agent can hand a human the exact
 	// record without composing query state itself.

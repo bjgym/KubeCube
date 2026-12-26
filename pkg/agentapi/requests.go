@@ -113,11 +113,25 @@ type Receipt struct {
 	// agent can tell a human where to look without composing a URL itself.
 	Links map[string]string `json:"links,omitempty"`
 
+	// These fields summarize one modification request. Only the target
+	// locator and the actual recorded executor are safe to include here.
+	Target       *ReceiptTarget `json:"target,omitempty"`
+	Executor     string         `json:"executor,omitempty"`
+	ApprovalMode string         `json:"approvalMode,omitempty"`
+
 	// GrantRef names the authorization an approved permission request produced.
 	// It is beside the receipt rather than inside it because it is about a
 	// different record: the request is finished, and what it produced is a grant
 	// the caller reads with.
 	GrantRef *RequestGrant `json:"grantRef,omitempty"`
+}
+
+// ReceiptTarget intentionally excludes change arguments and live object data.
+type ReceiptTarget struct {
+	Cluster   string `json:"cluster"`
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
 }
 
 // RequestGrant names one authorization a request produced.
