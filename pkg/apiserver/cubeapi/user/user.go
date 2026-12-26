@@ -30,7 +30,6 @@ SOFTWARE.
 package user
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/csv"
 	"fmt"
@@ -497,7 +496,7 @@ func BatchCreateUser(c *gin.Context) {
 		return
 	}
 	// file name must be end with ".csv"
-	if strings.HasSuffix(rFile.Filename, ".csv") != true {
+	if !strings.HasSuffix(strings.ToLower(rFile.Filename), ".csv") {
 		response.FailReturn(c, errcode.InvalidFileType)
 		return
 	}
@@ -509,10 +508,7 @@ func BatchCreateUser(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	reader := csv.NewReader(bufio.NewReader(file))
-	reader.Comma = ';'
-	reader.LazyQuotes = true
-	userList, err := reader.ReadAll()
+	userList, err := readUserImport(file)
 	if err != nil {
 		clog.Error("parse file to get data error: %s", err)
 		response.FailReturn(c, errcode.InvalidBodyFormat)
@@ -520,15 +516,20 @@ func BatchCreateUser(c *gin.Context) {
 	}
 	var failedMessageList []string
 	successCount, failedCount := 0, 0
-	for i := 1; i < len(userList); i++ {
-		userItem := strings.Split(userList[i][0], ",")
+	for _, row := range userList {
+		if reason := row.issue(); reason != "" {
+			failedMessageList = append(failedMessageList, fmt.Sprintf("row %d: %s", row.line, reason))
+			failedCount++
+			continue
+		}
+		userItem := row.columns
 		name, password, displayName, email, phone := userItem[0], userItem[1], userItem[2], userItem[3], userItem[4]
 		user := userv1.User{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec:       userv1.UserSpec{Password: password, DisplayName: displayName, Email: email, Phone: phone, LoginType: userv1.NormalLogin},
 		}
 		if errInfo := CreateUserImpl(c, &user); errInfo != nil {
-			failedMessageList = append(failedMessageList, name+": "+errInfo.Message)
+			failedMessageList = append(failedMessageList, fmt.Sprintf("row %d: %s", row.line, errInfo.Message))
 			failedCount++
 			continue
 		}
