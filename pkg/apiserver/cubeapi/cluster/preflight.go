@@ -41,6 +41,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -150,6 +151,16 @@ func readAnchor(ctx context.Context, config *rest.Config, rawKubeConfig []byte, 
 	return anchor, nil
 }
 
+// The default client-go scheme does not register CRDs. Keep the preflight
+// independent of any scheme registrations made by other components.
+func newClusterPreflightClient(config *rest.Config) (client.Client, error) {
+	scheme := runtime.NewScheme()
+	if err := apiextensionsv1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	return client.New(config, client.Options{Scheme: scheme})
+}
+
 // clusterGrainPreflight verifies that the submitted credential can do what
 // cluster-grain onboarding requires: write at cluster scope. Only the first
 // probe that matters is run — CRD creation — because it is the step the
@@ -160,13 +171,12 @@ func clusterGrainPreflight(ctx context.Context, config *rest.Config) error {
 	// controller-runtime's client carries CRDs where client-go's clientset
 	// does not, and it is the same client the controller uses for the real
 	// deployment — the preflight walks the identical write path.
-	cli, err := client.New(config, client.Options{})
+	cli, err := newClusterPreflightClient(config)
 	if err != nil {
 		return fmt.Errorf("build client for the submitted kubeconfig: %v", err)
 	}
 
 	probe := &apiextensionsv1.CustomResourceDefinition{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubecube-preflight.probes.kubecube.io"},
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
 			Group: "probes.kubecube.io",
 			Names: apiextensionsv1.CustomResourceDefinitionNames{
@@ -190,6 +200,7 @@ func clusterGrainPreflight(ctx context.Context, config *rest.Config) error {
 		},
 	}
 
+	probe.Name = probe.Spec.Names.Plural + "." + probe.Spec.Group
 	dryRun := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
 	err = cli.Create(ctx, probe, &client.CreateOptions{DryRun: dryRun.DryRun})
 	if err != nil {

@@ -34,15 +34,19 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/namespacegrain"
 	"github.com/kubecube-io/kubecube/pkg/utils/kubeconfig"
@@ -236,6 +240,37 @@ func TestNamespaceGrainPreflightProbesMatchTheInstallSet(t *testing.T) {
 	}
 	if _, ok := seen["Deployment"].(*appsv1.Deployment); !ok {
 		t.Errorf("Deployment probe has type %T", seen["Deployment"])
+	}
+}
+
+// Use only an explicitly selected disposable cluster. The real apiserver
+// validates CRD names during dry run, even when the caller has full access.
+func TestClusterGrainPreflightServerDryRun(t *testing.T) {
+	path := os.Getenv("KUBECUBE_PREFLIGHT_TEST_KUBECONFIG")
+	if path == "" {
+		t.Skip("set KUBECUBE_PREFLIGHT_TEST_KUBECONFIG to a disposable cluster with CRD create and get permissions")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := kubeconfig.LoadKubeConfigFromBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Timeout = 15 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := clusterGrainPreflight(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cli, err := newClusterPreflightClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := client.ObjectKey{Name: "kubecubepreflights.probes.kubecube.io"}
+	if err := cli.Get(ctx, key, &apiextensionsv1.CustomResourceDefinition{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no persisted preflight CRD after dry run, got %v", err)
 	}
 }
 
