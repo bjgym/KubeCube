@@ -36,15 +36,18 @@ import (
 	"strings"
 	"testing"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/yaml"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	rg "github.com/kubecube-io/kubecube/pkg/resourcegroup"
@@ -332,22 +335,22 @@ func TestGeneratedRoleCoversTheAgentResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot read %s: %v", path, err)
 	}
-	role := string(payload)
-
-	for _, resource := range []string{
-		"resourcegroups/status", "resourcegroups/finalizers",
-		"agentsessions/status", "agentsessions/finalizers",
-		"agentpermissions/status", "agentpermissions/finalizers",
-	} {
-		if !strings.Contains(role, resource) {
-			t.Errorf("%s carries no rule for %s", path, resource)
+	var role rbacv1.ClusterRole
+	if err := yaml.Unmarshal(payload, &role); err != nil {
+		t.Fatalf("cannot parse %s: %v", path, err)
+	}
+	// Parse exact resource names independently of indentation and line endings.
+	resources := sets.NewString()
+	for _, rule := range role.Rules {
+		if sets.NewString(rule.APIGroups...).Has("app.kubecube.io") && len(rule.Verbs) > 0 {
+			resources.Insert(rule.Resources...)
 		}
 	}
-	// the controller only writes these objects; it must not be able to delete a
-	// group or a session that the API owns
 	for _, resource := range []string{"resourcegroups", "agentsessions", "agentpermissions"} {
-		if !strings.Contains(role, "\n  - "+resource+"\n") {
-			t.Errorf("%s carries no rule for %s", path, resource)
+		for _, suffix := range []string{"", "/status", "/finalizers"} {
+			if !resources.Has(resource + suffix) {
+				t.Errorf("%s carries no rule for %s", path, resource+suffix)
+			}
 		}
 	}
 }
