@@ -141,6 +141,25 @@ var _ = Describe("Externalaccess", func() {
 		externalAccess = NewExternalAccess(cli.Direct(), ns, serviceName, &filter.Condition{Limit: 10, Offset: 1}, nginxNs, tcpCmName, udpCmName)
 	})
 
+	It("identifies the missing ingress mapping by its real namespace and flags", func() {
+		for _, protocol := range []string{"tcp", "udp"} {
+			mapping := externalAccess
+			if protocol == "tcp" {
+				mapping.NginxTcpServiceConfigMap = "unavailable"
+			} else {
+				mapping.NginxUdpServiceConfigMap = "unavailable"
+			}
+			_, _, readErr := mapping.GetExternalAccessConfigMap()
+			writeErr := mapping.SetExternalAccess(nil)
+			for _, err := range []error{readErr, writeErr} {
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(nginxNs + "/unavailable"))
+				Expect(err.Error()).To(ContainSubstring("--ingress-nginx-namespace"))
+				Expect(err.Error()).To(ContainSubstring("--ingress-nginx-" + protocol + "-configmap"))
+			}
+		}
+	})
+
 	It("test get external address", func() {
 		ret, err := externalAccess.getExternalIP()
 		Expect(err).To(BeNil())
