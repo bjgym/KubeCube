@@ -31,6 +31,7 @@ package platformmcp
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -1515,38 +1516,42 @@ func navResourceGroup(call *Call, result interface{}) *Navigation {
 }
 
 func navAgentSessions(call *Call, _ interface{}) *Navigation {
-	var args struct {
-		Namespace string `json:"namespace"`
-		Group     string `json:"group"`
-		Cluster   string `json:"cluster"`
+	var args struct{ Namespace, Group, Cluster string }
+	if err := call.Decode(&args); err != nil {
+		return nil
 	}
-	if err := call.Decode(&args); err == nil && args.Namespace != "" && args.Group != "" {
-		if strings.TrimSpace(args.Cluster) != "" {
-			return &Navigation{Path: withClusterQuery("/control/agent/resource-groups/"+url.PathEscape(args.Namespace)+"/"+url.PathEscape(args.Group), strings.TrimSpace(args.Cluster)), Label: "资源组详情"}
-		}
-		return groupNavigation(args.Namespace, args.Group, "")
-	}
-	return &Navigation{Path: "/control/agent/resource-groups", Label: "资源组列表"}
+	return sessionNavigation(args.Namespace, args.Group, args.Cluster, "", "")
 }
 
 func navAgentSession(call *Call, result interface{}) *Navigation {
-	var args struct {
-		Namespace string `json:"namespace"`
+	var args struct{ Namespace, Name string }
+	if err := call.Decode(&args); err != nil {
+		return nil
 	}
-	if err := call.Decode(&args); err != nil || args.Namespace == "" {
-		return &Navigation{Path: "/control/agent/resource-groups", Label: "资源组列表"}
-	}
-	if session, ok := result.(AgentSessionSummary); ok && session.GroupName != "" {
-		if session.Grain {
-			return &Navigation{
-				Path:     groupDetailPath(args.Namespace, session.GroupName, session.Cluster),
-				Label:    "资源组详情",
-				Resource: &NavigationResource{Kind: "ResourceGroup", Namespace: args.Namespace, Name: session.GroupName, Cluster: session.Cluster},
-			}
+	session, _ := result.(AgentSessionSummary)
+	if session.Grain && session.GroupName != "" {
+		path := groupDetailPath(args.Namespace, session.GroupName, session.Cluster)
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
 		}
-		return groupNavigation(args.Namespace, session.GroupName, session.Cluster)
+		return &Navigation{Path: path + sep + "focus=sessions", Label: "资源组只读会话", Resource: &NavigationResource{Kind: "ResourceGroup", Name: session.GroupName, Namespace: args.Namespace, Cluster: session.Cluster}}
 	}
-	return &Navigation{Path: "/control/agent/resource-groups", Label: "资源组列表"}
+	return sessionNavigation(args.Namespace, session.GroupName, session.Cluster, args.Name, session.UID)
+}
+
+func sessionNavigation(namespace, group, cluster, name, uid string) *Navigation {
+	q := url.Values{}
+	for key, val := range map[string]string{"namespace": namespace, "group": group, "cluster": cluster, "session": name, "sessionUID": uid} {
+		if strings.TrimSpace(val) != "" {
+			q.Set(key, strings.TrimSpace(val))
+		}
+	}
+	path := "/control/agent/sessions"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	return &Navigation{Path: path, Label: "会话管理"}
 }
 
 func navAgentPermissions(call *Call, _ interface{}) *Navigation {
@@ -1580,8 +1585,31 @@ func navAgentPermission(call *Call, result interface{}) *Navigation {
 	return &Navigation{Path: "/control/agent/resource-groups", Label: "资源组列表"}
 }
 
-func navAudit(_ *Call, _ interface{}) *Navigation {
-	return &Navigation{Path: "/platform/audit", Label: "操作审计"}
+func navAudit(call *Call, _ interface{}) *Navigation {
+	var args map[string]interface{}
+	if err := call.Decode(&args); err != nil {
+		return nil
+	}
+	q := url.Values{}
+	for _, k := range []string{"userName", "eventName", "tool", "sessionUID", "groupUID", "requestID", "responseStatus", "startTime", "endTime"} {
+		if val, ok := args[k]; ok && val != nil {
+			target := k
+			if k == "requestID" {
+				target = "requestId"
+			}
+			if s, ok := val.(string); ok && s != "" {
+				q.Set(target, s)
+			}
+			if n, ok := val.(float64); ok {
+				q.Set(target, fmt.Sprintf("%.0f", n))
+			}
+		}
+	}
+	path := "/platform/audit"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	return &Navigation{Path: path, Label: "操作审计"}
 }
 
 func navConfirmation(_ *Call, result interface{}) *Navigation {
