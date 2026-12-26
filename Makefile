@@ -48,6 +48,7 @@ endif
 
 GOFILES=$(shell find . -name "*.go" -type f -not -path "./vendor/*")
 
+.PHONY: all build build-cube build-warden build-mcp install-bundle clean-install-bundle
 all: build ## Build Linux binaries using the current architecture by default.
 
 build: build-cube build-warden build-mcp ## Build cube, warden and mcp from vendor.
@@ -133,24 +134,24 @@ run-warden: runtime-files ## Run local warden with deploy/tls and kubeconfig.
 
 build-cube: ## Build the pivot binary. MULTI_ARCH=false selects Linux amd64.
 ifeq ($(MULTI_ARCH),true)
-	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -a -o cube cmd/cube/main.go
+	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -o cube cmd/cube/main.go
 else
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -a -o cube cmd/cube/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -o cube cmd/cube/main.go
 endif
 
 build-warden: ## Build the member binary.
 ifeq ($(MULTI_ARCH),true)
-	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -a -o warden cmd/warden/main.go
+	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -o warden cmd/warden/main.go
 else
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -a -o warden cmd/warden/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -o warden cmd/warden/main.go
 endif
 # The MCP endpoint is a separate binary: it talks to clients and to cube, and it
 # must not share the console's process.
 build-mcp: ## Build the MCP endpoint.
 ifeq ($(MULTI_ARCH),true)
-	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -a -o kubecube-mcp cmd/kubecube-mcp/main.go
+	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -o kubecube-mcp cmd/kubecube-mcp/main.go
 else
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -a -o kubecube-mcp cmd/kubecube-mcp/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GO111MODULE=on go build -mod=vendor -o kubecube-mcp cmd/kubecube-mcp/main.go
 endif
 
 ## onboarding bundle
@@ -176,9 +177,9 @@ install-bundle: ## Package INSTALLER_DIR and CHART_DIR into the onboarding bundl
 	@cp -a "$(INSTALLER_DIR)/cni" "$(INSTALL_BUNDLE_STAGE)/manifests/"
 	@cp "$(INSTALLER_DIR)/member-bootstrap.sh" "$(INSTALL_BUNDLE_STAGE)/member-bootstrap.sh"
 	@$(TAR_NO_MACOS_METADATA) -C "$(INSTALL_BUNDLE_STAGE)/manifests" -czf "$(INSTALL_BUNDLE_STAGE)/manifests.tar.gz" .
-	@$(TAR_NO_MACOS_METADATA) -C "$(CHART_DIR)/.." -czf "$(INSTALL_BUNDLE_STAGE)/kubecube-chart.tar.gz" "$(notdir $(CHART_DIR))"
+	@$(TAR_NO_MACOS_METADATA) --exclude=.git --exclude='.env*' -C "$(CHART_DIR)/.." -czf "$(INSTALL_BUNDLE_STAGE)/kubecube-chart.tar.gz" "$(notdir $(CHART_DIR))"
 	@rm -rf "$(INSTALL_BUNDLE_STAGE)/manifests"
-	@echo "onboarding bundle: $$(ls -la $(INSTALL_BUNDLE_STAGE) | tail -n +2 | wc -l) files"
+	@echo "onboarding bundle: $$(find "$(INSTALL_BUNDLE_STAGE)" -maxdepth 1 -type f | wc -l) files"
 
 clean-install-bundle: ## Remove the staging directory only.
 	@rm -rf "$(INSTALL_BUNDLE_STAGE)"
@@ -189,6 +190,14 @@ image-plan: ## Print component references without contacting Docker or a registr
 	@printf '%s\n' 'cube=$(IMAGE_CUBE)' 'warden=$(IMAGE_WARDEN)' 'warden-init=$(IMAGE_WARDEN_INIT)' 'mcp=$(IMAGE_MCP)'
 	@echo "Multi-arch publication targets push linux/arm,linux/arm64,linux/amd64."
 
+
+# Keep local image assembly separate from the buildx publication targets.
+.PHONY: local-images
+local-images: image-plan ## Cross-build all four images for one ARCH from local dependencies, without pushing.
+	IMAGE_CUBE="$(IMAGE_CUBE)" IMAGE_WARDEN="$(IMAGE_WARDEN)" \
+	IMAGE_WARDEN_INIT="$(IMAGE_WARDEN_INIT)" IMAGE_MCP="$(IMAGE_MCP)" \
+	INSTALLER_DIR="$(INSTALLER_DIR)" CHART_DIR="$(CHART_DIR)" \
+	bash hack/build-local-images.sh
 
 docker-build-cube: vendor install-bundle ## Build local cube image.
 	MULTI_ARCH=false

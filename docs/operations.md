@@ -165,6 +165,25 @@ check the separate references before any `-multi-arch` target, which pushes
 to the registry. Override IMAGE_CUBE, IMAGE_WARDEN, IMAGE_WARDEN_INIT and
 IMAGE_MCP independently.
 
+To build all four images locally, provide a local Alpine image of the
+requested architecture, vendored Go dependencies, Helm, and the installer,
+chart and hotplugs checkouts as siblings. Set `HOTPLUGS_DIR` for a different
+checkout. The init image uses those packaged charts by default. Compile on
+the build host and assemble without registry publication or target emulation.
+
+```sh
+arch=arm64
+make local-images ARCH="$arch" ENGINE=podman BASE_IMAGE="localhost/alpine:$arch" \
+  IMAGE_CUBE="localhost/cube:test-$arch" IMAGE_WARDEN="localhost/warden:test-$arch" \
+  IMAGE_WARDEN_INIT="localhost/warden-init:test-$arch" IMAGE_MCP="localhost/mcp:test-$arch"
+```
+
+Use `amd64`, `arm64` or `arm` (v7), with distinct local tags for each
+architecture. Duplicate component tags are rejected before compilation.
+Verify the output locally with `podman image inspect` before deployment.
+The temporary build context includes just the binaries, onboarding bundle,
+local chart archive, install script and Dockerfile.
+
 `make crd-plan` reads the context and instance counts for the checked-in
 Kustomization. Back up all affected resources before `crd-apply` or
 `crd-delete`. Both require `CONFIRM_CRDS` equal to the reviewed context.
