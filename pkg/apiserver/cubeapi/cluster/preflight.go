@@ -31,6 +31,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -248,9 +249,8 @@ func namespaceGrainPreflight(ctx context.Context, rawKubeConfig []byte, namespac
 
 // dryRunCreate creates one probe object with DryRun=all: the apiserver runs
 // admission and authorization, then discards the object. The probe names are
-// fixed and preflight-flavored so a leftover from an interrupted run can never
-// collide with a real workload; a NotFound for the namespace is reported as
-// such because it is the one answer that is about the namespace, not the verbs.
+// fixed and preflight-specific. A dry-run Role is never persisted, so a
+// RoleBinding may also report a missing Role during its bind check.
 func dryRunCreate(ctx context.Context, client kubernetes.Interface, obj interface{}, namespace string) error {
 	dryRun := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
 
@@ -281,7 +281,20 @@ func classifyPreflightErr(kind string, err error) error {
 		return nil
 	}
 	if apierrors.IsNotFound(err) {
-		return fmt.Errorf("namespace not found")
+		var status apierrors.APIStatus
+		if errors.As(err, &status) {
+			if details := status.Status().Details; details != nil {
+				switch strings.ToLower(details.Kind) {
+				case "namespaces", "namespace":
+					return fmt.Errorf("namespace not found")
+				case "roles", "role":
+					if kind == "RoleBinding" {
+						return fmt.Errorf("cannot validate RoleBinding against the dry-run Role: check bind permission for the referenced Role in the target namespace")
+					}
+				}
+			}
+		}
+		return fmt.Errorf("create %s failed: referenced resource not found", kind)
 	}
 	if apierrors.IsForbidden(err) {
 		return fmt.Errorf("create %s is forbidden for this credential", kind)

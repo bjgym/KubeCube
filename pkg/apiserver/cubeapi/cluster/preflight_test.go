@@ -238,3 +238,17 @@ func TestNamespaceGrainPreflightProbesMatchTheInstallSet(t *testing.T) {
 		t.Errorf("Deployment probe has type %T", seen["Deployment"])
 	}
 }
+
+func TestClassifyPreflightMissingRoleAndNamespace(t *testing.T) {
+	for _, tc := range []struct{ resource, want string }{
+		{"namespaces", "namespace not found"},
+		{"roles", "check bind permission"},
+		{"other", "referenced resource not found"},
+	} {
+		err := apierrors.NewNotFound(schema.GroupResource{Resource: tc.resource}, "dry-run")
+		got := classifyPreflightErr("RoleBinding", fmt.Errorf("preflight: %w", err))
+		if got == nil || !strings.Contains(got.Error(), tc.want) {
+			t.Errorf("%s: got %v, want %s", tc.resource, got, tc.want)
+		}
+	}
+}
