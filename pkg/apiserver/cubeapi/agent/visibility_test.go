@@ -50,10 +50,7 @@ import (
 // the scope it reaches into, so the fixtures carry that scope.
 const testTenant = "digital-retail"
 
-// platformAdminUser is a User with the platform-admin status bit and no tenant
-// membership. It is the identity this change exists for: it used to be refused
-// the whole page, and it should instead see requests without being able to decide
-// them.
+// platformAdminUser has no tenant membership.
 func platformAdminUser() *userv1.User {
 	return &userv1.User{
 		ObjectMeta: metav1.ObjectMeta{Name: "platform-admin"},
@@ -125,7 +122,7 @@ func denyGrantExcept(t *testing.T, namespace string) {
 // page depends on them being distinguishable.
 func TestVisibilityGrantsWhatItCanDecide(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		tenantAdminUser("tenant-admin-a", testTenant),
@@ -133,8 +130,9 @@ func TestVisibilityGrantsWhatItCanDecide(t *testing.T) {
 	}, nil)
 	allowAllAuthorize(t)
 
-	access, why := visibilityOf(context.Background(), "tenant-admin-a", request)
-	if access != VisibilityDecide {
+	view := readRequestView(context.Background(), "tenant-admin-a", request)
+	access, why := view.Access, view.Why
+	if access != VisibilityDecide.String() {
 		t.Fatalf("access = %v (%q), want decide", access, why)
 	}
 }
@@ -153,7 +151,7 @@ func TestVisibilityFollowsAProjectBinding(t *testing.T) {
 			},
 		},
 	}
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		admin,
@@ -161,22 +159,23 @@ func TestVisibilityFollowsAProjectBinding(t *testing.T) {
 	}, nil)
 	allowAllAuthorize(t)
 
-	access, why := visibilityOf(context.Background(), "project-admin-a", request)
-	if access != VisibilityDecide {
+	view := readRequestView(context.Background(), "project-admin-a", request)
+	access, why := view.Access, view.Why
+	if access != VisibilityDecide.String() {
 		t.Fatalf("access = %v (%q), want decide for the project's administrator", access, why)
 	}
 
 	// Same caller, a namespace belonging to another project.
 	elsewhere := pendingRequestForReview(testUser)
 	elsewhere.Spec.Namespaces = []string{"other-staging"}
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		elsewhere,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		admin,
 		ownerNamespace("other-staging", testTenant, "other"),
 	}, nil)
 	allowAllAuthorize(t)
-	if access, _ := visibilityOf(context.Background(), "project-admin-a", elsewhere); access == VisibilityDecide {
+	if view := readRequestView(context.Background(), "project-admin-a", elsewhere); view.Access == VisibilityDecide.String() {
 		t.Errorf("access = decide for another project's space, want a weaker answer")
 	}
 }
@@ -187,7 +186,7 @@ func TestVisibilityFollowsAProjectBinding(t *testing.T) {
 func TestVisibilityPlatformReviewerDecides(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	reviewer := reviewerOf("reviewer-a", userv1.PlatformScope, "platform")
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		reviewer,
@@ -195,8 +194,9 @@ func TestVisibilityPlatformReviewerDecides(t *testing.T) {
 	}, nil)
 	allowAllAuthorize(t)
 
-	access, why := visibilityOf(context.Background(), "reviewer-a", request)
-	if access != VisibilityDecide {
+	view := readRequestView(context.Background(), "reviewer-a", request)
+	access, why := view.Access, view.Why
+	if access != VisibilityDecide.String() {
 		t.Fatalf("access = %v (%q), want decide for a reviewer", access, why)
 	}
 }
@@ -207,29 +207,29 @@ func TestVisibilityReviewerIsScopedToItsBinding(t *testing.T) {
 	own := pendingRequestForReview(testUser)
 	own.Spec.Namespaces = []string{testNamespace}
 	reviewer := reviewerOf("reviewer-a", userv1.TenantScope, testTenant)
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		own,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		reviewer,
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
 	allowAllAuthorize(t)
-	if access, why := visibilityOf(context.Background(), "reviewer-a", own); access != VisibilityDecide {
-		t.Fatalf("access = %v (%q), want decide inside the bound tenant", access, why)
+	if view := readRequestView(context.Background(), "reviewer-a", own); view.Access != VisibilityDecide.String() {
+		t.Fatalf("access = %v (%q), want decide inside the bound tenant", view.Access, view.Why)
 	}
 
 	// The same reviewer, a request reaching another tenant's namespace.
 	foreign := pendingRequestForReview(testUser)
 	foreign.Spec.Namespaces = []string{"other-space"}
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		foreign,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		reviewer,
 		tenantNamespace("other-space", "somebody-else"),
 	}, nil)
 	allowAllAuthorize(t)
-	if access, why := visibilityOf(context.Background(), "reviewer-a", foreign); access == VisibilityDecide {
-		t.Fatalf("access = decide for another tenant's request, want a weaker answer: %q", why)
+	if view := readRequestView(context.Background(), "reviewer-a", foreign); view.Access == VisibilityDecide.String() {
+		t.Fatalf("access = decide for another tenant's request, want a weaker answer: %q", view.Why)
 	}
 }
 
@@ -251,7 +251,7 @@ func reviewerOf(name string, scope userv1.BindingScopeType, scopeName string) *u
 // collapse into "whoever can write anything may approve anything".
 func TestVisibilityPlatformAdminCannotDecideDespiteItsClusterWideVerbs(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		platformAdminUser(),
@@ -261,18 +261,19 @@ func TestVisibilityPlatformAdminCannotDecideDespiteItsClusterWideVerbs(t *testin
 	// exactly the fixture that used to read as "decidable".
 	allowAllAuthorize(t)
 
-	access, why := visibilityOf(context.Background(), "platform-admin", request)
-	if access != VisibilityReadOnly {
-		t.Fatalf("access = %v (%q), want readonly: a platform-wide grant is not authority over a tenant", access, why)
+	view := readRequestView(context.Background(), "platform-admin", request)
+	access, why := view.Access, view.Why
+	if access != VisibilityNone.String() {
+		t.Fatalf("access = %v (%q), want no access: a platform-wide grant is not authority over a tenant", access, why)
 	}
 	if why == "" {
 		t.Errorf("why is empty, want the reason the platform administrator cannot decide")
 	}
 }
 
-func TestVisibilityPlatformAdminSeesWithoutDeciding(t *testing.T) {
+func TestVisibilityPlatformAdminHasNoEscalatedQueue(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		platformAdminUser(),
@@ -280,12 +281,11 @@ func TestVisibilityPlatformAdminSeesWithoutDeciding(t *testing.T) {
 	}, nil)
 	denyGrant(t)
 
-	access, why := visibilityOf(context.Background(), "platform-admin", request)
-	if access != VisibilityReadOnly {
-		t.Fatalf("access = %v, want readonly for a platform administrator", access)
+	view := readRequestView(context.Background(), "platform-admin", request)
+	access, why := view.Access, view.Why
+	if access != VisibilityNone.String() {
+		t.Fatalf("access = %v, want no access for a platform administrator", access)
 	}
-	// The reason travels with the row: an administrator needs to know why they
-	// cannot act, and the tenant is what tells them who can.
 	if why == "" {
 		t.Errorf("why is empty, want the reason the platform administrator cannot decide")
 	}
@@ -296,30 +296,32 @@ func TestVisibilityPlatformAdminSeesWithoutDeciding(t *testing.T) {
 
 func TestVisibilityOwnerSeesTheirOwnRequest(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
 	denyGrant(t)
 
-	access, _ := visibilityOf(context.Background(), testUser, request)
-	if access != VisibilityReadOnly {
+	view := readRequestView(context.Background(), testUser, request)
+	access := view.Access
+	if access != VisibilityReadOnly.String() {
 		t.Fatalf("access = %v, want readonly for the session's owner", access)
 	}
 }
 
 func TestVisibilityRefusesAnUnrelatedCaller(t *testing.T) {
 	request := pendingRequestForReview(testUser)
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
 	denyGrant(t)
 
-	access, _ := visibilityOf(context.Background(), "somebody-else", request)
-	if access != VisibilityNone {
+	view := readRequestView(context.Background(), "somebody-else", request)
+	access := view.Access
+	if access != VisibilityNone.String() {
 		t.Fatalf("access = %v, want none for a caller with no relation to the request", access)
 	}
 }
@@ -330,7 +332,7 @@ func TestVisibilityRefusesAnUnrelatedCaller(t *testing.T) {
 func TestVisibilityIsUndecidableWhenNoToolCouldBeGranted(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	request.Spec.Tools = []appv1.ToolName{appv1.ToolSandboxApply}
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		tenantAdminUser("tenant-admin-a", testTenant),
@@ -338,8 +340,9 @@ func TestVisibilityIsUndecidableWhenNoToolCouldBeGranted(t *testing.T) {
 	}, nil)
 	allowAllAuthorize(t)
 
-	access, why := visibilityOf(context.Background(), "tenant-admin-a", request)
-	if access == VisibilityDecide {
+	view := readRequestView(context.Background(), "tenant-admin-a", request)
+	access, why := view.Access, view.Why
+	if access == VisibilityDecide.String() {
 		t.Fatalf("access = decide, want a weaker answer: %q", why)
 	}
 	if why == "" {
@@ -352,7 +355,7 @@ func TestVisibilityIsUndecidableWhenNoToolCouldBeGranted(t *testing.T) {
 func TestVisibilityIsScopedToEveryRequestedNamespace(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	request.Spec.Namespaces = []string{testNamespace, "other-space"}
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		tenantAdminUser("tenant-admin-a", testTenant),
@@ -363,8 +366,9 @@ func TestVisibilityIsScopedToEveryRequestedNamespace(t *testing.T) {
 	// which is the per-namespace question the rule has to ask.
 	denyGrantExcept(t, testNamespace)
 
-	access, why := visibilityOf(context.Background(), "tenant-admin-a", request)
-	if access == VisibilityDecide {
+	view := readRequestView(context.Background(), "tenant-admin-a", request)
+	access, why := view.Access, view.Why
+	if access == VisibilityDecide.String() {
 		t.Fatalf("access = decide, want a weaker answer: %q", why)
 	}
 }
@@ -375,7 +379,7 @@ func TestVisibilityIsScopedToEveryRequestedNamespace(t *testing.T) {
 // anywhere could otherwise approve a request reaching a tenant they have no
 // authority in.
 func TestDecidingARequestRequiresGrantingItsScope(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
 		sessionObject("uid-1", appv1.SessionPhaseReady, ""),
 		tenantNamespace(testNamespace, testTenant),
@@ -391,8 +395,8 @@ func TestDecidingARequestRequiresGrantingItsScope(t *testing.T) {
 
 	path := "/api/v1/cube/permissionrequests/" + testNamespace + "/pr-review/approve"
 	recorder := perform(router, http.MethodPost, path, "reviewer-anywhere", []byte(`{}`))
-	if recorder.Code != http.StatusForbidden {
-		t.Fatalf("approve = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("approve = %d, want 404: %s", recorder.Code, recorder.Body.String())
 	}
 	stored := readPermissionRequestObject(t, testNamespace, "pr-review")
 	if len(stored.Status.Approvals) != 0 {
@@ -406,4 +410,28 @@ func TestDecidingARequestRequiresGrantingItsScope(t *testing.T) {
 func allowAllAuthorize(t *testing.T) {
 	t.Helper()
 	withAuthorize(t, allowAll)
+}
+
+func startReadPlatform(t *testing.T, objects, members []client.Object) {
+	t.Helper()
+	for _, obj := range objects {
+		if ns, ok := obj.(*corev1.Namespace); ok {
+			members = append(members, ns.DeepCopy())
+		}
+	}
+	startPlatform(t, objects, members)
+}
+
+func TestReviewUsesNamespaceOnTargetMember(t *testing.T) {
+	request := pendingRequestForReview(testUser)
+	startPlatform(t, []client.Object{request, reviewSession(), tenantNamespace(testNamespace, "pivot"),
+		tenantAdminUser("pivot-admin", "pivot"), tenantAdminUser("member-admin", "member")},
+		[]client.Object{tenantNamespace(testNamespace, "member")})
+	withAuthorize(t, allowAll)
+	if got := readRequestView(context.Background(), "pivot-admin", request); got.Access != VisibilityNone.String() {
+		t.Fatalf("pivot-only administrator saw the member request: %+v", got)
+	}
+	if got := readRequestView(context.Background(), "member-admin", request); got.DecisionAction != readReview {
+		t.Fatalf("member administrator could not review: %+v", got)
+	}
 }

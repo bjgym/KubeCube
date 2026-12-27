@@ -37,6 +37,10 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
 
+// OwnerRequested distinguishes an owner's explicit decision to share a request
+// with target administrators from legacy, automatic escalation records.
+const OwnerRequested = "OwnerRequested"
+
 // ApprovalTarget is the identity a session or group approval rule matches.
 type ApprovalTarget struct {
 	Cluster    string

@@ -80,7 +80,7 @@ func tenantDeploymentBody(key, name string, create bool) string {
 func TestTenantDeploymentManualApproval(t *testing.T) {
 	for _, method := range []string{"create", "delete"} {
 		t.Run(method, func(t *testing.T) {
-			recorder, session := setupTenantDeployment(t, appv1.EnvironmentDev)
+			recorder, session := setupTenantDeployment(t, appv1.EnvironmentProd)
 			withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 				return user == testUser && verb == method && resource == "deployments" && namespace == "mesh-runtime"
 			})
@@ -149,10 +149,12 @@ func TestTenantDeploymentProductionApprovals(t *testing.T) {
 		actor, action, body string
 		code                int
 	}{
-		{testUser, "consent", `{"decision":"approve"}`, 200},
+		{testUser, "consent", `{"decision":"approve"}`, 409},
+		{"bob", "approve", "", 403},
+		{testUser, "consent", `{"decision":"approve","escalate":true}`, 200},
 		{"bob", "approve", "", 200},
 		{"bob", "approve", "", 409},
-		{"dave", "approve", "", 200},
+		{"dave", "approve", "", 409},
 	} {
 		resp := perform(human, http.MethodPost, modificationPath(id, step.action), step.actor, []byte(step.body))
 		if resp.Code != step.code || (i < 3 && len(r.calls) != 0) {

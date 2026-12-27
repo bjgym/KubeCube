@@ -44,7 +44,7 @@ The core resource tools use the authorization classes below. Environment and gat
 | Operation (3) | `resource_apply`, `resource_delete`, `pod_exec` | An `allow` authorization naming that operation on the target and the `direct` execution mode. The tools exist only in a sandbox session; a readonly session has no write path, and a grain workspace rejects them. Apply returns object identity rather than a manifest, and exec never returns the Pod manifest. |
 | Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, the write lands in the session's own sandbox namespace, and the group's kind policy bounds the manifest kinds. |
 | Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
-| Modification request (4) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload` | A request-only tool: a sandbox session whose allowlist carries it asks for one typed operation on one target; the call records a `ModificationRequest` and normally writes nothing. Normally the session owner consents and target authorities approve; a request matching the session's embedded policy default approval for that group member and tool instead executes once immediately as the owner. The decision uses the session mode, allowlist, applicable policies and the group's kind policy, not an object authorization; a `PermissionRequest` cannot ask for one. |
+| Modification request (5) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload`, `request_create_deployment` | Request one operation for review. Tenant sessions support Deployment creation and deletion with explicit consent. |
 
 ## Session lifetime
 
@@ -180,16 +180,12 @@ command in one Pod and never returns the Pod manifest.
 
 ## Modification requests
 
-A sandbox session holding one of the four request tools can ask to make one
-atomic change to one workload. The call records an immutable
-`ModificationRequest` and grants nothing. Normally a person decides it, and the
-approval that reaches the required quorum performs the single write once as that
-same person; when the requesting session's embedded policy
-(`AgentSession.spec.modificationApproval`) has pre-approved the target's group
-membership and tool, the request is created `Executing` and executes once as
-the owner before the submission returns. The request tools are the whole
-modification family; `validate_change` and `list_chart_versions` remain
-resource-access tools, and the direct operations are unchanged.
+Each request pins one operation and grants no standing write permission.
+Sandbox sessions can submit supported workload changes. Tenant sessions
+with the selected Kubernetes capability and tools can request an apps/v1
+Deployment creation or deletion. Both tenant actions require a human decision.
+A create is conditional on absence in the original namespace. A delete pins
+the existing object's UID and resource version.
 
 A `ModificationRequest` is not an authorization and does not use the
 `PermissionRequest` ledger or thresholds
@@ -287,9 +283,8 @@ same-name rebuild inherits it by default unless explicitly changed or cleared,
 revoke leaves it inert on the retained record, and deleting the session object
 removes it. There is no standalone session-policy object.
 
-A matching request skips owner consent and authority approval, including in
-`prod` where the normal quorum is two. The standing approval is still the session
-owner's: the one typed write is executed once as that owner, with the target UID,
+A matching session policy can authorize one execution in advance if the
+owner still has live access. The write runs as the owner, with the target UID,
 live group membership and owner live RBAC checked at submission and again at
 execution. `status.defaultApproval` records the session reference as its
 `policy`, the tool, owner, time and digest; there is no consent, approval ledger
@@ -297,35 +292,26 @@ or escalation. Applicable guardrails still win: a `Reject` policy records a
 policy rejection and an excluded tool is refused at submission. An unmatched
 request stays on the normal path.
 
-- Owner consent comes first. While the request is `PendingUser`, only the session
-  owner may consent (approve) or reject it, and an authority approval before
-  consent is refused. An owner rejection is terminal (`Rejected`). An owner
-  approval records the consent and counts as one authority approval only when
-  the owner holds live member RBAC for the exact operation on the target
-  namespace; otherwise the request moves to `PendingAuthority` with escalation
-  reason `InsufficientAuthority`. When the owner's live-RBAC consent counts but
-  does not yet reach the quorum, the escalation reason is `QuorumNotMet`.
-- Authority approval follows. While the request is `PendingAuthority`, an
-  eligible target authority may approve or reject it. An eligible authority is a
-  tenant administrator governing the target's tenant, a project administrator
-  governing the target's project, or a platform administrator for a
-  platform-owned target only, and they must hold live member RBAC for the exact
-  operation. The environment derived for the target namespace (namespace, then
-  project, then cluster, defaulting to prod) sets the quorum: one approval in
-  dev and staging, two in prod. An owner consent that counts fills one place;
-  otherwise all places are filled by distinct eligible authorities. Approvals are
-  distinct people: one person cannot approve twice, and a reviewer binding
-  carries no modification decision right. Platform administrators can read other
-  users' tenant-targeted requests but cannot decide them. The approval that
-  reaches the quorum is final.
+- Only the owner sees a new `PendingUser` request. The server checks live
+  member permissions for the exact operation. When the owner has access,
+  consent authorizes one execution in any environment. Rejection ends the request.
+- When access is missing, only the owner can ask the target authority for
+  help. The consent body must include both `"decision":"approve"` and
+  `"escalate":true`. A missing permission never shares the request automatically.
+  An unknown access check blocks both approval and transfer.
+- After explicit transfer, the owner can follow progress. A qualified
+  administrator with both target governance and live operation permissions
+  can approve or reject. Approval executes the bound operation once under
+  that administrator's identity. A read reviewer role alone cannot decide it.
+- A request with an obsolete approval count or an old automatic escalation
+  must be withdrawn and submitted again. No old vote implies owner consent.
 
 On the normal path the final approval first claims `Executing` with one execution
 attempt in the same status update that completes the quorum. In the same call
 the platform performs the single member API call as that same approver through
-Kubernetes impersonation, with no agent session group: a non-delete operation is
-one JSON patch that tests the pinned UID, resourceVersion and old field values,
-and a delete is one conditional delete with UID and resourceVersion
-preconditions. On the default-approved path the request already starts with that
+Kubernetes impersonation. Updates test the pinned UID, resource version and
+old field values. Creation uses a single Create and deletion uses UID and
+resource version preconditions. On the default-approved path the request already starts with that
 claim and the submission performs the same call as the session owner. If the
 target's UID or resourceVersion no longer matches, or the executor no longer
 holds live modification RBAC (and, for a default-approved request, the target is
@@ -467,10 +453,10 @@ recycle-bin records, and copies the chosen policy into an editable draft;
 source, while `重建会话` on an owned terminal session replaces the same-name
 record with a new UID, warns that the old record is deleted and its token
 invalid, and preselects the old policy for editing or clearing. Clearing in any
-dialog sends an explicit empty policy. A session owner reaches 资源组 and 审批 (their queue and
-session configuration, with resource-group and session views remaining
-RBAC-gated); tenant, project and platform administrators reach their queues and
-the `策略` tab; a reviewer-only account sees only the permission queue.
+dialog sends an explicit empty policy. Owners can reach their personal
+queues in 审批. Resource group and session views remain subject to RBAC.
+Reviewers see other users' read or modification requests only after an
+explicit transfer within their authority. The `策略` tab requires management access.
 The modification queue serves the owner and authority roles: the server-derived
 relation filters the rows and decides each row's actions. A default-approved
 request carries a distinct 默认审批通过 badge with the session policy reference
@@ -516,75 +502,45 @@ without asking anybody (the approval points at the authorization that covers it)
 Removing the wider authorization makes the narrower one matter again, because the
 relation is computed from whatever is in force.
 
-Approval thresholds for a `PermissionRequest` come from the group's environment:
-`dev` needs nobody, `staging` one approver, `prod` two. The requester never
-counts, and one person approving twice is still one approval. An approval writes
-the ledger and answers 202; the controller advances the phase, so a caller polls
-rather than waiting for the HTTP call to settle.
+A new temporary read grant requires one decision in every environment. A
+formal change request keeps its independent quorum and separation rules.
 
-A `ModificationRequest` is not an authorization and does not use this ledger or
-these thresholds; its normal two-stage decision and its embedded session-policy
-default approval are described under
-[Modification requests](#modification-requests).
+Temporary requests support `get_resource`, `list_resources`, `get_logs`,
+`get_events` and `render_member`. The server declines requests for tools whose
+underlying permissions it cannot verify, including `validate_change` and
+`list_chart_versions`. Existing authorizations keep their normal checks.
 
 ## Who may see and who may decide
 
-This section covers `PermissionRequest`. A `ModificationRequest` uses its own
-derived visibility and authority rule, described under
-[Modification requests](#modification-requests): the session owner sees their
-own request; eligible target administrators (tenant or project administrators
-governing the target's scope, and platform administrators only for
-platform-owned targets) see and decide; platform administrators stay read-only
-for other users' tenant-targeted requests; and a reviewer has no modification
-decision right. A session's embedded policy is visible to and managed only by
-the owner of its session, carried as part of the session; default-approved
-requests are read-only for their owner and the normal target authorities, with
-no human decision actions.
+The permission and modification queues are private to the session owner
+until the owner explicitly requests help. This includes detail, preview and
+decision endpoints. A platform administrator has no general inbox for
+personal requests. Platform MCP returns only personal summaries within its
+existing RBAC scope. The session's MCP client can follow its own receipts.
+Audit access is governed separately.
 
-Who can decide a `PermissionRequest` is derived from the scope it asks for rather
-than from the level the console happens to be looking at. Two things together
-make a caller able to decide one:
+For a `PermissionRequest`, list and detail return `decisionAction` and
+`escalated` alongside `request`, `access`, `tenant`, `decidable` and `why`.
 
-- they hold a binding that makes them the scope's decider — a `tenant-admin` or
-  `project-admin` binding on the namespace's tenant or project, or a `reviewer`
-  binding on that scope. A reviewer bound at *platform* scope decides the platform's
-  queue, which is how the platform binds a person who reviews for every tenant; a
-  reviewer bound to one tenant decides only that tenant's requests, because the
-  binding is a statement about where, not a licence for every tenant. The reviewer
-  is named separately from the administrators because the role carries the request
-  queue and nothing else;
-- they pass the RBAC boundary of the operation a decision performs — writing the
-  request's status. That is the permission a reviewer holds and an unrelated caller
-  does not, so it is the one the ledger write needs; the ability to create
-  authorizations by hand is a different, wider permission that a reviewer
-  deliberately does not carry.
+| Action | Meaning |
+|---|---|
+| `approve` | The owner has all required target permissions and can approve or reject. |
+| `escalate` | The owner lacks at least one permission and may decline or explicitly request administrator review. |
+| `review` | The owner requested help and the caller governs every target and may update the request status. |
+| `none` | The visible record cannot be decided by this caller. |
 
-The first condition is what keeps a platform administrator read-only. A platform
-administrator holds every verb on every agent object — that is how a break-glass
-operator runs the platform at all — so asking RBAC alone would answer "may
-decide" everywhere and the approval would collapse back into "whoever can write
-anything may approve anything". The decision endpoint re-checks both before
-writing the ledger, so holding `permissionrequests/status` update is not by
-itself enough to approve.
+To transfer a read request, the owner submits `{"escalate":true}` to the
+approval endpoint. An ordinary approval never transfers the request. The
+server checks current permissions again on every decision. A reviewer must
+arrange any missing underlying access through existing access management
+before confirming the request. The read still runs as the session owner.
+Neither consent nor escalation writes Kubernetes role bindings.
 
-`GET /api/v1/cube/permissionrequests` answers that verdict per row instead of
-refusing the page, and it does not require a namespace. Each item is
-`{request, access, tenant, decidable, why}` where `access` is one of:
-
-| `access` | Who | The console |
-|---|---|---|
-| `decide` | A caller who may grant the requested scope | Shows 同意 and 驳回 |
-| `readonly` | A platform administrator, or the owner of the session that filed it | Shows the row, the tenant and `why`, and no decision buttons |
-| — | Everybody else | The row is not in the list at all |
-
-`why` carries the reason a weaker answer was given — which namespace the caller
-cannot grant in, or which requested tool an authorization may never carry — so an
-administrator who sees a stuck request knows who to route it to without reading
-the server log. `GET /api/v1/cube/permissionrequests/:namespace/:name` answers the
-same shape, and
-`GET /api/v1/cube/permissionrequests/:namespace/:name/resolved` (the preview
-sub-resource) follows the same rule: reading a request includes previewing it,
-because the size of what it asks for is how it gets routed.
+An approval returns HTTP 202. Poll for the controller's grant reference.
+The pending receipt waits on `owner`, then `reviewer` only after explicit
+transfer, and `platform` while the controller issues the grant. A transfer
+preserves the original deadline. Old reviewer votes cannot open a private
+request or create a grant without fresh owner consent.
 
 ## Agent environment
 
@@ -707,7 +663,7 @@ An agent action can outlive one HTTP call, so the answer is a receipt:
 
 ```json
 {"requestId":"pr-3d91c4a0b7f18e22","kind":"PermissionRequest","phase":"Pending",
- "waitingOn":["reviewer"],"nextAction":"await","retryAfterSeconds":5}
+ "waitingOn":["owner"],"nextAction":"await","retryAfterSeconds":5}
 ```
 
 `nextAction` is `await` or `done`; an accepted change is `await` until somebody

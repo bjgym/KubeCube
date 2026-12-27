@@ -39,14 +39,14 @@ import (
 )
 
 func TestSeparatedApprovalBaselines(t *testing.T) {
-	if got := PermissionApprovalFor(appv1.EnvironmentDev); got.Approvers != 0 {
-		t.Errorf("permission dev = %d, want 0", got.Approvers)
+	if got := PermissionApprovalFor(appv1.EnvironmentDev); got.Approvers != 1 {
+		t.Errorf("permission dev = %d, want 1", got.Approvers)
 	}
 	if got := ModificationApprovalFor(appv1.EnvironmentDev); got.Approvers != 1 || got.Separated {
 		t.Errorf("modification dev = %+v, want 1 and the owner's consent counted", got)
 	}
-	if got := ModificationApprovalFor(appv1.EnvironmentProd); got.Approvers != 2 {
-		t.Errorf("modification prod = %d, want 2", got.Approvers)
+	if got := ModificationApprovalFor(appv1.EnvironmentProd); got.Approvers != 1 {
+		t.Errorf("modification prod = %d, want 1", got.Approvers)
 	}
 	policy := &appv1.ChangeApprovalPolicy{Spec: appv1.ChangeApprovalPolicySpec{RequiredApprovers: map[appv1.Environment]int{
 		appv1.EnvironmentDev:     0,

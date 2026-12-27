@@ -131,22 +131,19 @@ func reconcileScopedRequest(t *testing.T, r *Reconciler) *appv1.PermissionReques
 	return stored
 }
 
-// A tenant session carries no groupRef, and that is not a reason to hold its
-// request forever: the bar comes from the tenant's environment, so a dev tenant
-// needs nobody and its grant is created on the first pass.
-func TestTenantRequestWithoutAGroupIsApprovedUnderItsOwnEnvironment(t *testing.T) {
+func TestTenantOwnerCanApproveWithoutGroup(t *testing.T) {
 	session := scopedSessionObject(appv1.SessionScopeKindTenant, scopeTenantName, scopeTenantUID, time.Hour)
 	r, fakeClient := scopedReconciler(t,
 		ScopeFacts{Namespaces: []string{scopeNamespace}, Environment: appv1.EnvironmentDev},
-		session, scopedRequestObject(scopeNamespace))
+		session, withReadConsent(scopedRequestObject(scopeNamespace), testRequester, false))
 
 	stored := reconcileScopedRequest(t, r)
 
 	if stored.Status.Phase != appv1.PermissionRequestPhaseApproved {
 		t.Fatalf("phase = %q, want Approved for a dev tenant with no group: %s", stored.Status.Phase, stored.Status.Message)
 	}
-	if stored.Status.RequiredApprovers != 0 {
-		t.Errorf("requiredApprovers = %d, want dev's zero", stored.Status.RequiredApprovers)
+	if stored.Status.RequiredApprovers != 1 {
+		t.Errorf("requiredApprovers = %d, want one", stored.Status.RequiredApprovers)
 	}
 	if stored.Status.GrantRef == nil || stored.Status.GrantRef.Name != GrantName(scopeRequestName) {
 		t.Fatalf("grantRef = %+v, want the authorization the approval produced", stored.Status.GrantRef)
@@ -170,12 +167,10 @@ func TestTenantRequestWithoutAGroupIsApprovedUnderItsOwnEnvironment(t *testing.T
 	}
 }
 
-// A staging tenant asks for one person other than the requester, and the
-// requester's own approval is not that person.
-func TestTenantRequestAtStagingNeedsOneOtherApprover(t *testing.T) {
+func TestEscalatedTenantRequestNeedsAdministrator(t *testing.T) {
 	session := scopedSessionObject(appv1.SessionScopeKindTenant, scopeTenantName, scopeTenantUID, time.Hour)
 	request := scopedRequestObject(scopeNamespace)
-	request.Status.Approvals = []appv1.ApprovalRecord{{User: testRequester, At: metav1.Now()}}
+	withReadConsent(request, testRequester, true)
 	r, fakeClient := scopedReconciler(t,
 		ScopeFacts{Namespaces: []string{scopeNamespace}, Environment: appv1.EnvironmentStaging},
 		session, request)
@@ -354,7 +349,7 @@ func TestGroupScopeStillReadsTheGroupsEnvironment(t *testing.T) {
 	if stored.Status.Requester != testRequester {
 		t.Errorf("requester = %q, want %q", stored.Status.Requester, testRequester)
 	}
-	if stored.Status.RequiredApprovers != 2 {
-		t.Errorf("requiredApprovers = %d, want the group's production two", stored.Status.RequiredApprovers)
+	if stored.Status.RequiredApprovers != 1 {
+		t.Errorf("requiredApprovers = %d, want one owner decision", stored.Status.RequiredApprovers)
 	}
 }

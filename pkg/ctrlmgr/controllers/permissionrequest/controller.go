@@ -212,15 +212,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		})
 	}
 
-	// The requester is the session's owner, read from the session rather than
-	// from the record. The record's own field is written by this pass, so on a
-	// first reconcile it is still empty; counting against an empty requester
-	// would let the requester's own approval count as somebody else's, which
-	// silently lowers every staging and production bar by one.
-	requester := requesterOf(request, session)
-
-	approvers := countedApprovers(request.Status.Approvals, requester, approval.Separated)
-	if len(approvers) < approval.Approvers {
+	// Only a consent bound to this session owner can activate a new grant.
+	// Votes submitted under the previous workflow require a fresh decision.
+	if !requestregistry.ReadApproved(request, session.Spec.Owner.User) {
 		// Still under review: the identity fields are still worth recording, so a
 		// reviewer can see who asked and how many people the request needs.
 		if err := r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
@@ -243,13 +237,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		status.RequiredApprovers = approval.Approvers
 		status.Phase = appv1.PermissionRequestPhaseApproved
 		status.GrantRef = objectRefOf(grant)
-		if approval.Approvers == 0 {
-			status.Message = "this environment needs no approval, and the authorization was created"
-			return
-		}
-		status.Message = fmt.Sprintf("approved by %d reviewer(s) other than the requester", len(approvers))
-		// TODO(audit): send audit.ApprovePermissionRequest here once the controller
-		// has an audit handler.
+		status.Message = "Temporary read access was granted to this session."
 	})
 }
 
@@ -894,40 +882,6 @@ func (r *Reconciler) expire(ctx context.Context, request *appv1.PermissionReques
 		status.Phase = appv1.PermissionRequestPhaseExpired
 		status.Message = expiredMessage
 	})
-}
-
-// requesterOf is who asked: the session's owner.
-//
-// The session is the authority, not the recorded status field. The status field
-// is written by this controller, so a request that has not yet been through a
-// pass carries none, and a controller that counted against it would read "the
-// requester approved their own request" as an approval by somebody else. The
-// recorded value is used only when the session somehow names no owner, because
-// then it is the only identity left.
-func requesterOf(request *appv1.PermissionRequest, session *appv1.AgentSession) string {
-	if session != nil && session.Spec.Owner.User != "" {
-		return session.Spec.Owner.User
-	}
-	return request.Status.Requester
-}
-
-// countedApprovers is the people whose approval counts, which is not the same as
-// the approvals recorded: one person deciding twice is one decision, and in an
-// environment that separates duties the requester is not an approver at all.
-func countedApprovers(records []appv1.ApprovalRecord, requester string, separated bool) []string {
-	seen := make(map[string]bool, len(records))
-	out := make([]string, 0, len(records))
-	for _, record := range records {
-		if record.User == "" || seen[record.User] {
-			continue
-		}
-		if separated && record.User == requester {
-			continue
-		}
-		seen[record.User] = true
-		out = append(out, record.User)
-	}
-	return out
 }
 
 // objectRefOf is one authorization as the request records it.

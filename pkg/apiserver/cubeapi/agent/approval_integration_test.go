@@ -34,7 +34,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -139,9 +138,8 @@ func TestModificationApprovalKindAndObjectPriorityIntegration(t *testing.T) {
 	})
 }
 
-// Case 12: an automatic kind rule is not a standing substitute for the
-// owner's live RBAC. Losing target RBAC refuses the submission before a
-// request or member write exists.
+// Case 12: losing target RBAC blocks automatic execution. Only the owner
+// may decide whether to ask an administrator to perform the exact operation.
 func TestModificationApprovalRechecksOwnerRBAC(t *testing.T) {
 	session := approvalTestSession()
 	session.Spec.Approval = &appv1.SessionApproval{
@@ -153,11 +151,13 @@ func TestModificationApprovalRechecksOwnerRBAC(t *testing.T) {
 	router := newModificationAgentRouter(session)
 
 	submitted := submitModification(t, router, agentapi.ModificationActionScale, scaleBody("owner-rbac-lost", 3))
-	if submitted.Code != http.StatusForbidden {
-		t.Fatalf("owner RBAC loss = %d, want 403: %s", submitted.Code, submitted.Body.String())
+	if submitted.Code != http.StatusAccepted || decodeReceipt(t, submitted).Phase != "PendingUser" {
+		t.Fatalf("owner RBAC loss = %d, want private review: %s", submitted.Code, submitted.Body.String())
 	}
-	if !strings.Contains(submitted.Body.String(), "no longer holds live modification RBAC") {
-		t.Fatalf("owner RBAC refusal = %s", submitted.Body.String())
+	owner := listModifications(t, testUser)
+	if len(owner) != 1 || !hasModificationAction(&owner[0], "escalate") || owner[0].WillExecute ||
+		len(listModifications(t, "bob")) != 0 {
+		t.Fatalf("owner-directed review required: %+v", owner)
 	}
 	if len(recorder.calls) != 0 {
 		t.Fatalf("the refused automatic rule wrote to the member: %+v", recorder.calls)

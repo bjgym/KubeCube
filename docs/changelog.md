@@ -1,6 +1,12 @@
 # v1.9.3
 
 ## Fix
+- Keep AI read and single-operation requests private until their owner
+  explicitly asks for help. One live, authorized decision suffices. Formal
+  change policies are unchanged. Upgrade Cube and the console together.
+  Confirm an ordinary owner can see a private request and another account
+  cannot. Withdraw and resubmit older modifications with incompatible approval
+  counts or automatic escalation. See [MCP approval](mcp.md#who-may-see-and-who-may-decide).
 - Exclude Secrets from resource group counts using the same discovery rules as
   the member list. Existing groups refresh on the next controller reconciliation.
 - Report tenant and project session boundaries and the metadata baseline in

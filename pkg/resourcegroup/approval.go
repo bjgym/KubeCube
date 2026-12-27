@@ -109,15 +109,7 @@ type Approval struct {
 	Separated bool
 }
 
-// ApprovalFor is the original environment baseline. It is retained for the
-// permission-request flow, whose fixed 0/1/2 requirement must not move when the
-// platform change policy changes. Modification requests use
-// ModificationApprovalFor and change requests use ChangeApprovalFor.
-//
-// The environment is a threshold and only a threshold: it can ask for more
-// people, and it never decides who may write. A value this rule does not know
-// is answered with production's requirement, because the alternative is a typo
-// in a label quietly removing two reviewers.
+// ApprovalFor is the environment fallback for formal change requests.
 func ApprovalFor(environment appv1.Environment) Approval {
 	switch environment {
 	case appv1.EnvironmentDev:
@@ -129,25 +121,16 @@ func ApprovalFor(environment appv1.Environment) Approval {
 	}
 }
 
-// PermissionApprovalFor is the baseline for a temporary read grant. It is the
-// environment rule and is deliberately independent from the change-request
-// policy: configuring how many people approve a change never widens or narrows
-// who has to approve a permission request.
-func PermissionApprovalFor(environment appv1.Environment) Approval {
-	return ApprovalFor(environment)
+// PermissionApprovalFor requires one explicit read decision, by the owner
+// or by an authorized reviewer after the owner asks for help.
+func PermissionApprovalFor(_ appv1.Environment) Approval {
+	return Approval{Approvers: 1}
 }
 
-// ModificationApprovalFor is the baseline for a one-shot modification request.
-// Development still requires one person: the session owner's consent counts
-// when the owner holds live target RBAC, but the operation never runs without a
-// person taking responsibility for it.
-func ModificationApprovalFor(environment appv1.Environment) Approval {
-	switch environment {
-	case appv1.EnvironmentDev, appv1.EnvironmentStaging:
-		return Approval{Approvers: 1, Separated: false}
-	default:
-		return Approval{Approvers: 2, Separated: false}
-	}
+// ModificationApprovalFor applies to a single bounded operation. Formal
+// changes continue to use ChangeApprovalFor and their own frozen quorum.
+func ModificationApprovalFor(_ appv1.Environment) Approval {
+	return Approval{Approvers: 1}
 }
 
 // ValidateChangeApprovalPolicy refuses a platform policy outside the documented

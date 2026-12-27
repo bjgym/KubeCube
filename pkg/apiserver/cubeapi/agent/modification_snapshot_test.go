@@ -39,6 +39,7 @@ import (
 	"strings"
 	"testing"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,11 +70,11 @@ func scaleBodyFor(name, key string, replicas int) string {
 // modification_test.go for decision flows.
 func withModificationRBACDecision(t *testing.T, decide func(user, verb, resource, namespace string) (bool, error)) {
 	t.Helper()
-	previous := authorizeModificationRBAC
-	authorizeModificationRBAC = func(_ context.Context, _ string, user, verb, _, _, resource, _, namespace string) (bool, error) {
-		return decide(user, verb, resource, namespace)
+	previous := reviewModificationAction
+	reviewModificationAction = func(_ context.Context, _, user string, attrs authorizationv1.ResourceAttributes) (bool, error) {
+		return decide(user, attrs.Verb, attrs.Resource, attrs.Namespace)
 	}
-	t.Cleanup(func() { authorizeModificationRBAC = previous })
+	t.Cleanup(func() { reviewModificationAction = previous })
 }
 
 func allowModificationReads(t *testing.T, user string) {
@@ -292,12 +293,11 @@ func TestModificationTechnicalRequiresReadRBACAndVisibility(t *testing.T) {
 		t.Errorf("a foreign caller reached the read RBAC check: %v", readUsers)
 	}
 
-	// A governed target administrator and a platform administrator have the
-	// same read relation; live read RBAC still applies to each.
+	// Target and platform administrators cannot open a private snapshot.
 	for _, caller := range []string{"bob", "carol"} {
-		allowed := perform(human, http.MethodGet, modificationTechnicalPath(name), caller, nil)
-		if allowed.Code != http.StatusOK {
-			t.Fatalf("visible caller %s = %d, want 200: %s", caller, allowed.Code, allowed.Body.String())
+		denied := perform(human, http.MethodGet, modificationTechnicalPath(name), caller, nil)
+		if denied.Code != http.StatusForbidden || len(readUsers) > 0 {
+			t.Fatalf("private snapshot leaked to %s: %d", caller, denied.Code)
 		}
 	}
 
@@ -813,11 +813,11 @@ func TestModificationSnapshotBindAddsRequestOwnershipWhenUIDKnown(t *testing.T) 
 }
 
 func TestTargetReadRBACUsesGetOnExactTargetKind(t *testing.T) {
-	previous := authorizeModificationRBAC
-	t.Cleanup(func() { authorizeModificationRBAC = previous })
+	previous := reviewModificationAction
+	t.Cleanup(func() { reviewModificationAction = previous })
 	var calls []string
-	authorizeModificationRBAC = func(_ context.Context, cluster, user, verb, group, version, resource, subresource, namespace string) (bool, error) {
-		calls = append(calls, fmt.Sprintf("%s/%s/%s/%s/%s/%s/%s/%s", cluster, user, verb, group, version, resource, subresource, namespace))
+	reviewModificationAction = func(_ context.Context, cluster, user string, a authorizationv1.ResourceAttributes) (bool, error) {
+		calls = append(calls, fmt.Sprintf("%s/%s/%s/%s/%s/%s/%s/%s/%s", cluster, user, a.Verb, a.Group, a.Version, a.Resource, a.Subresource, a.Namespace, a.Name))
 		return true, nil
 	}
 	for _, tc := range []struct {
@@ -827,16 +827,16 @@ func TestTargetReadRBACUsesGetOnExactTargetKind(t *testing.T) {
 		{"StatefulSet", "statefulsets"},
 		{"DaemonSet", "daemonsets"},
 	} {
-		allowed, err := targetReadRBAC(context.Background(), testCluster, "alice", tc.kind, "shop")
+		allowed, err := targetReadRBAC(context.Background(), testCluster, "alice", tc.kind, "shop", "web")
 		if err != nil || !allowed {
 			t.Fatalf("targetReadRBAC(%s) = %v, %v; want true, nil", tc.kind, allowed, err)
 		}
-		want := fmt.Sprintf("%s/alice/get/apps/v1/%s//shop", testCluster, tc.resource)
+		want := fmt.Sprintf("%s/alice/get/apps/v1/%s//shop/web", testCluster, tc.resource)
 		if got := calls[len(calls)-1]; got != want {
 			t.Errorf("targetReadRBAC(%s) call = %q, want %q", tc.kind, got, want)
 		}
 	}
-	if _, err := targetReadRBAC(context.Background(), testCluster, "alice", "Secret", "shop"); err == nil {
+	if _, err := targetReadRBAC(context.Background(), testCluster, "alice", "Secret", "shop", "web"); err == nil {
 		t.Error("targetReadRBAC(Secret) must refuse an unlisted kind")
 	}
 }

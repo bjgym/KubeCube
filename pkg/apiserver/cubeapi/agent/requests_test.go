@@ -795,14 +795,14 @@ func resetAwaitGuard(t *testing.T) {
 
 func pendingRequestForReview(requester string) *appv1.PermissionRequest {
 	request := permissionRequestObject("uid-1", "pr-review", appv1.PermissionRequestPhasePending)
-	request.Status.Requester = requester
-	request.Status.RequiredApprovers = 2
+	requestregistry.RecordReadConsent(request, requester, true, metav1.Now())
 	return request
 }
 
 func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser("tenant-admin-a", testTenant),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
@@ -830,8 +830,8 @@ func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
 	if !list.Items[0].Decidable {
 		t.Errorf("decidable = false, want true for a caller who may grant the scope")
 	}
-	if list.Items[0].Request.Status.RequiredApprovers != 2 {
-		t.Errorf("required approvers = %d, want 2", list.Items[0].Request.Status.RequiredApprovers)
+	if list.Items[0].Request.Status.RequiredApprovers != 1 {
+		t.Errorf("required approvers = %d, want 1", list.Items[0].Request.Status.RequiredApprovers)
 	}
 
 	other := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace+"&phase=Approved", "tenant-admin-a", nil)
@@ -849,8 +849,9 @@ func TestListPermissionRequestsIsAuthorizedAndFiltered(t *testing.T) {
 // answering 403 instead is what used to make a platform administrator's page fail
 // to load at all.
 func TestListPermissionRequestsWithoutAnyRelationIsEmpty(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
 	withAuthorize(t, func(context.Context, string, string, authorizer.Attributes) error {
@@ -858,7 +859,7 @@ func TestListPermissionRequestsWithoutAnyRelationIsEmpty(t *testing.T) {
 	})
 	router := newManualRouter()
 
-	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace, testUser, nil)
+	recorder := perform(router, http.MethodGet, "/api/v1/cube/permissionrequests?namespace="+testNamespace, "stranger", nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("GET permission requests = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}
@@ -871,11 +872,26 @@ func TestListPermissionRequestsWithoutAnyRelationIsEmpty(t *testing.T) {
 	}
 }
 
+func reviewSession() *appv1.AgentSession {
+	return agentSessionWithTools(appv1.ToolRequestPermission, appv1.ToolGetResource)
+}
+
+func withReadAccess(t *testing.T, allowed bool, err error) {
+	t.Helper()
+	old := checkReadAccess
+	checkReadAccess = func(context.Context, *appv1.AgentSession, *appv1.PermissionRequest) (bool, error) {
+		return allowed, err
+	}
+	t.Cleanup(func() { checkReadAccess = old })
+}
+
 func TestApprovePermissionRequestRecordsTheLedger(t *testing.T) {
+	withReadAccess(t, true, nil)
 	// The requester is a tenant administrator too, so the only thing left to
 	// refuse their own approval is the ledger's rule rather than a grant check.
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser(testUser, testTenant),
 		tenantAdminUser("reviewer-a", testTenant),
 		tenantNamespace(testNamespace, testTenant),
@@ -911,8 +927,9 @@ func TestExpiredPermissionRequestRefusesLateDecision(t *testing.T) {
 	request := pendingRequestForReview(testUser)
 	request.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
 	request.Spec.TTL = &metav1.Duration{Duration: 10 * time.Minute}
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		request,
+		reviewSession(),
 		tenantAdminUser("reviewer-a", testTenant),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
@@ -932,8 +949,9 @@ func TestExpiredPermissionRequestRefusesLateDecision(t *testing.T) {
 }
 
 func TestRejectPermissionRequestEndsIt(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser("reviewer-b", testTenant),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
@@ -955,8 +973,9 @@ func TestRejectPermissionRequestEndsIt(t *testing.T) {
 }
 
 func TestRejectPermissionRequestPersistsTheReason(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser("reviewer-b", testTenant),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
@@ -979,8 +998,9 @@ func TestRejectPermissionRequestPersistsTheReason(t *testing.T) {
 }
 
 func TestRejectPermissionRequestWithoutBodyKeepsTheLegacyMessage(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser("reviewer-b", testTenant),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
@@ -1010,8 +1030,9 @@ func TestRejectPermissionRequestRefusesAnInvalidOrOverlongReason(t *testing.T) {
 		{name: "overlong reason", body: bodyOf(t, map[string]string{"message": strings.Repeat("证", 501)})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			startPlatform(t, []client.Object{
+			startReadPlatform(t, []client.Object{
 				pendingRequestForReview(testUser),
+				reviewSession(),
 				tenantAdminUser("reviewer-b", testTenant),
 				tenantNamespace(testNamespace, testTenant),
 			}, nil)
@@ -1034,8 +1055,9 @@ func TestRejectPermissionRequestRefusesAnInvalidOrOverlongReason(t *testing.T) {
 }
 
 func TestRejectPermissionRequestAcceptsAReasonAtTheUnicodeLimit(t *testing.T) {
-	startPlatform(t, []client.Object{
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser("reviewer-b", testTenant),
 		tenantNamespace(testNamespace, testTenant),
 	}, nil)
@@ -1056,8 +1078,10 @@ func TestRejectPermissionRequestAcceptsAReasonAtTheUnicodeLimit(t *testing.T) {
 }
 
 func TestApprovePermissionRequestIgnoresARejectionMessage(t *testing.T) {
-	startPlatform(t, []client.Object{
+	withReadAccess(t, true, nil)
+	startReadPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),
+		reviewSession(),
 		tenantAdminUser(testUser, testTenant),
 		tenantAdminUser("reviewer-a", testTenant),
 		tenantNamespace(testNamespace, testTenant),
@@ -1075,7 +1099,7 @@ func TestApprovePermissionRequestIgnoresARejectionMessage(t *testing.T) {
 	if stored.Status.Phase != appv1.PermissionRequestPhasePending {
 		t.Errorf("phase = %q, want Pending", stored.Status.Phase)
 	}
-	if stored.Status.Message != "" {
+	if strings.Contains(stored.Status.Message, "evidence expired") {
 		t.Errorf("message = %q, want it unchanged by an approval body", stored.Status.Message)
 	}
 }
@@ -1086,7 +1110,7 @@ func TestResolvePermissionRequestPreviewsTheScope(t *testing.T) {
 	request.Spec.Namespaces = []string{testNamespace}
 	request.Spec.Target = appv1.PermissionTarget{Kinds: []string{"apps/v1/Deployment"}, MatchLabels: map[string]string{"app": "shop-web"}}
 
-	startPlatform(t, []client.Object{session, request, tenantAdminUser("tenant-admin-a", testTenant), tenantNamespace(testNamespace, testTenant)}, nil)
+	startReadPlatform(t, []client.Object{session, request, tenantAdminUser("tenant-admin-a", testTenant), tenantNamespace(testNamespace, testTenant)}, nil)
 	withAuthorize(t, allowAll)
 	withMemberMapper(t, memberMapper())
 	withMemberReads(t, newFakeDynamic(
@@ -1121,5 +1145,27 @@ func TestResolvePermissionRequestPreviewsTheScope(t *testing.T) {
 	}
 	if preview.Source != string(appv1.PermissionSourceRequest) {
 		t.Errorf("source = %q, want %q", preview.Source, appv1.PermissionSourceRequest)
+	}
+}
+
+func TestCancelReadDuringGrantIssuance(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolCancelRequest)
+	r := permissionRequestObject("uid-1", "pr-cancel", appv1.PermissionRequestPhasePending)
+	requestregistry.RecordReadConsent(r, testUser, false, metav1.Now())
+	startPlatform(t, []client.Object{session, r}, nil)
+	got := perform(newAgentRouter(session), http.MethodPost, agentapi.Prefix+"/requests/pr-cancel/cancel", "", nil)
+	if got.Code != 409 {
+		t.Fatalf("cancel during issuance = %d, want 409", got.Code)
+	}
+}
+
+func TestUnsupportedReadRefusedBeforeCreatingARequest(t *testing.T) {
+	session := agentSessionWithTools(appv1.ToolRequestPermission, appv1.ToolGetResource, appv1.ToolValidateChange)
+	err := validatePermissionRequest(context.Background(), *session, &permissionRequestSubmission{
+		Namespaces: []string{testNamespace}, Tools: []appv1.ToolName{appv1.ToolGetResource, appv1.ToolValidateChange},
+		IdempotencyKey: "mixed-read", Reason: "validate the scope",
+	})
+	if err == nil || !strings.Contains(err.Error(), "validate_change") {
+		t.Fatalf("unsupported mixed read: %v", err)
 	}
 }

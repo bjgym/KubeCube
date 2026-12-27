@@ -343,7 +343,7 @@ func (h *Handler) getModificationRequestTechnical(c *gin.Context) {
 	}
 
 	target := request.Spec.Target
-	allowed, err := targetReadRBAC(ctx, target.Cluster, caller, target.Kind, target.Namespace)
+	allowed, err := targetReadRBAC(ctx, target.Cluster, caller, target.Kind, target.Namespace, target.Name)
 	if err != nil {
 		sendModificationDeny(c, request, caller, "target-read-rbac-check", "the target read RBAC could not be checked: "+err.Error(), http.StatusServiceUnavailable)
 		fail(c, http.StatusServiceUnavailable, "the target read RBAC could not be checked: %s", err.Error())

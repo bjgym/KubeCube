@@ -134,7 +134,7 @@ func TestGrainPermissionRequestDecidedInStorageNamespace(t *testing.T) {
 	r, fakeClient := testReconciler(t,
 		grainPRGroupObject(storage, appv1.EnvironmentDev),
 		grainPRSessionObject(storage, time.Hour),
-		grainPRRequestObject(storage))
+		withReadConsent(grainPRRequestObject(storage), "root", false))
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{
 		NamespacedName: types.NamespacedName{Namespace: storage, Name: grainPRRequestName},

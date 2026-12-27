@@ -79,6 +79,14 @@ func ReceiptOfPermissionRequest(request *appv1.PermissionRequest) agentapi.Recei
 		ExpiresAt: PermissionRequestDeadline(request),
 		Message:   request.Status.Message,
 	})
+	if phase == PendingPhase {
+		switch {
+		case ReadApproved(request, request.Status.Requester):
+			receipt.WaitingOn = []string{"platform"}
+		case ReadEscalated(request):
+			receipt.WaitingOn = []string{"reviewer"}
+		}
+	}
 	if grant := request.Status.GrantRef; grant != nil {
 		receipt.GrantRef = &agentapi.RequestGrant{
 			Namespace: grant.Namespace,

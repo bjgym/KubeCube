@@ -53,10 +53,9 @@ type defaultApprovalMatch struct {
 // resolveDefaultApproval decides whether a submission is covered by its
 // session policy's standing approval. It returns (nil, nil) when no grant names
 // this tool and target identity, or when another applicable policy rejects the
-// request (the normal policy rejection path owns that outcome). A matched grant
-// whose target UID, declared group membership or owner live RBAC no longer
-// holds is a refusal, never a silent fallback: the owner's stored intent and
-// the live facts disagree, so the caller must update the session policy.
+// whose target identity or membership has changed is always refused. Loss of
+// owner RBAC also prevents automatic execution. Only an explicit request can
+// fall back to private owner review.
 func resolveDefaultApproval(
 	ctx context.Context,
 	session *appv1.AgentSession,
@@ -64,6 +63,7 @@ func resolveDefaultApproval(
 	target *appv1.ModificationTarget,
 	object *unstructured.Unstructured,
 	resolution modification.PolicyResolution,
+	reviewRequest bool,
 ) (*defaultApprovalMatch, error) {
 	if session == nil || target == nil {
 		return nil, nil
@@ -95,11 +95,14 @@ func resolveDefaultApproval(
 	if owner == "" {
 		return nil, modFail(http.StatusForbidden, "the session has no owner to execute the default-approved modification")
 	}
-	allowed, err := targetRBAC(ctx, target.Cluster, owner, tool, target.Kind, target.Namespace)
+	allowed, err := namedTargetRBAC(ctx, target.Cluster, owner, tool, target.Kind, target.Namespace, target.Name)
 	if err != nil {
 		return nil, modFail(http.StatusServiceUnavailable, "checking the session owner's live RBAC for the default approval: %s", err.Error())
 	}
 	if !allowed {
+		if reviewRequest {
+			return nil, nil
+		}
 		return nil, modFail(http.StatusForbidden, "the session owner %s no longer holds live modification RBAC for this operation; update the session's approval policy or use normal approval", owner)
 	}
 	return &defaultApprovalMatch{Policy: candidate.Policy, Member: candidate.Member}, nil

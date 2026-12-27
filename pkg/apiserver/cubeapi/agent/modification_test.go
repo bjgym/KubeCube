@@ -41,6 +41,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -271,11 +272,9 @@ func installModificationWrites(t *testing.T, recorder *writeRecorder) {
 
 func withModificationRBAC(t *testing.T, allow func(user, verb, resource, namespace string) bool) {
 	t.Helper()
-	previous := authorizeModificationRBAC
-	authorizeModificationRBAC = func(_ context.Context, _ string, user, verb, _, _, resource, _, namespace string) (bool, error) {
+	withModificationRBACDecision(t, func(user, verb, resource, namespace string) (bool, error) {
 		return allow(user, verb, resource, namespace), nil
-	}
-	t.Cleanup(func() { authorizeModificationRBAC = previous })
+	})
 }
 
 func newModificationAgentRouter(session *appv1.AgentSession) *gin.Engine {
@@ -464,7 +463,7 @@ func TestModificationSubmissionOwnerConsentExecutesOnce(t *testing.T) {
 	}
 }
 
-func TestModificationProdEscalatesAndPlatformAdminIsReadOnly(t *testing.T) {
+func TestModificationProdEscalationNeedsExplicitOwnerConsent(t *testing.T) {
 	recorder, session := modTestPlatform(t, appv1.EnvironmentProd, nil, nil)
 	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 		return (user == "bob" || user == "dave" || user == "carol") && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
@@ -478,7 +477,29 @@ func TestModificationProdEscalatesAndPlatformAdminIsReadOnly(t *testing.T) {
 	name := receipt.RequestID
 
 	human := newManualRouter()
-	consented := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve"}`))
+	owner := listModifications(t, "alice")
+	if len(owner) != 1 || !hasModificationAction(&owner[0], "escalate") ||
+		hasModificationAction(&owner[0], "consent") || owner[0].WillExecute {
+		t.Fatalf("missing explicit escalation option: %+v", owner)
+	}
+	for _, viewer := range []string{"bob", "carol", "erin"} {
+		if len(listModifications(t, viewer)) != 0 {
+			t.Fatalf("private request visible to %s", viewer)
+		}
+		for _, suffix := range []string{"", "/technical"} {
+			got := perform(human, http.MethodGet, strings.TrimSuffix(modificationPath(name, ""), "/")+suffix, viewer, nil)
+			if got.Code != http.StatusForbidden {
+				t.Fatalf("private request as %s, detail %s: %d", viewer, suffix, got.Code)
+			}
+		}
+	}
+	if got := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve"}`)); got.Code != http.StatusConflict {
+		t.Fatalf("implicit escalation got %d", got.Code)
+	}
+	if got := getModification(t, session.Namespace, name); got.Status.Consent != nil || got.Status.Escalation != nil {
+		t.Fatalf("silent escalation: %+v", got.Status)
+	}
+	consented := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve","escalate":true}`))
 	if consented.Code != http.StatusOK {
 		t.Fatalf("owner consent = %d: %s", consented.Code, consented.Body.String())
 	}
@@ -493,18 +514,19 @@ func TestModificationProdEscalatesAndPlatformAdminIsReadOnly(t *testing.T) {
 		t.Fatal("owner consent executed without quorum")
 	}
 	escalated := getModification(t, session.Namespace, name)
-	if escalated.Status.Escalation == nil || escalated.Status.Escalation.Reason != "InsufficientAuthority" {
-		t.Fatalf("escalation = %+v, want InsufficientAuthority", escalated.Status.Escalation)
+	if escalated.Status.Escalation == nil || escalated.Status.Escalation.Reason != "OwnerRequested" {
+		t.Fatalf("escalation = %+v, want OwnerRequested", escalated.Status.Escalation)
 	}
 	if len(escalated.Status.Approvals) != 0 {
 		t.Fatalf("owner approval was counted without live RBAC: %+v", escalated.Status.Approvals)
 	}
 
-	// The platform administrator can see a tenant-targeted request but cannot
-	// decide it.
-	carolItems := listModifications(t, "carol")
-	if len(carolItems) != 1 || carolItems[0].Access != "readonly" || carolItems[0].Decidable || len(carolItems[0].Actions) != 0 {
-		t.Fatalf("platform admin view = %+v, want read-only", carolItems)
+	// An unrelated platform administrator still cannot inspect a tenant request.
+	if len(listModifications(t, "carol")) != 0 {
+		t.Fatal("platform administrator saw another tenant's request")
+	}
+	if items := listModifications(t, "bob"); len(items) != 1 || !items[0].WillExecute || !hasModificationAction(&items[0], "approve") {
+		t.Fatalf("target administrator view = %+v", items)
 	}
 	if len(recorder.calls) != 0 {
 		t.Fatal("platform admin view changed the target")
@@ -514,28 +536,14 @@ func TestModificationProdEscalatesAndPlatformAdminIsReadOnly(t *testing.T) {
 		t.Fatalf("platform admin approve = %d, want 403: %s", carolApprove.Code, carolApprove.Body.String())
 	}
 
-	// One authority approval is recorded but does not execute.
-	bobApprove := perform(human, http.MethodPost, modificationPath(name, "approve"), "bob", nil)
-	if bobApprove.Code != http.StatusOK {
-		t.Fatalf("bob approve = %d: %s", bobApprove.Code, bobApprove.Body.String())
-	}
-	afterBob := decodeModificationView(t, bobApprove)
-	if afterBob.Request.Status.Phase != appv1.ModificationRequestPhasePendingAuthority || len(recorder.calls) != 0 {
-		t.Fatalf("after first authority approval: phase=%s calls=%d", afterBob.Request.Status.Phase, len(recorder.calls))
-	}
-	if afterBob.Decidable || afterBob.Access != "readonly" {
-		t.Fatalf("bob's view after approving = %+v, want read-only", afterBob)
-	}
-
-	// The second distinct authority approval reaches quorum and executes as that
-	// approver.
+	// One qualified administrator can execute the explicitly forwarded operation.
 	daveApprove := perform(human, http.MethodPost, modificationPath(name, "approve"), "dave", nil)
 	if daveApprove.Code != http.StatusOK {
 		t.Fatalf("dave approve = %d: %s", daveApprove.Code, daveApprove.Body.String())
 	}
 	finalView := decodeModificationView(t, daveApprove)
 	if finalView.Request.Status.Phase != appv1.ModificationRequestPhaseApplied {
-		t.Fatalf("phase after second approval = %s, want Applied", finalView.Request.Status.Phase)
+		t.Fatalf("phase after administrator approval = %s, want Applied", finalView.Request.Status.Phase)
 	}
 	if len(recorder.calls) != 1 || len(recorder.impersonations) != 1 || recorder.impersonations[0].UserName != "dave" {
 		t.Fatalf("member writes = %+v, impersonations = %+v, want one write as dave", recorder.calls, recorder.impersonations)
@@ -544,7 +552,7 @@ func TestModificationProdEscalatesAndPlatformAdminIsReadOnly(t *testing.T) {
 		t.Fatalf("executor impersonation carried groups: %+v", recorder.impersonations[0].Groups)
 	}
 	final := getModification(t, session.Namespace, name)
-	if final.Status.Execution == nil || final.Status.Execution.Executor != "dave" || len(final.Status.Approvals) != 2 {
+	if final.Status.Execution == nil || final.Status.Execution.Executor != "dave" || len(final.Status.Approvals) != 1 {
 		t.Fatalf("final execution/approvals = %+v / %+v", final.Status.Execution, final.Status.Approvals)
 	}
 
@@ -554,6 +562,92 @@ func TestModificationProdEscalatesAndPlatformAdminIsReadOnly(t *testing.T) {
 	}
 	if len(recorder.calls) != 1 {
 		t.Fatalf("late approval retry produced another member write: %+v", recorder.calls)
+	}
+}
+
+func TestOwnerApprovalRequiresCurrentRBACAndExplicitIntent(t *testing.T) {
+	recorder, session := modTestPlatform(t, appv1.EnvironmentProd, nil, nil)
+	allowed := false
+	var unavailable bool
+	previous := reviewModificationAction
+	reviewModificationAction = func(_ context.Context, cluster, user string, attrs authorizationv1.ResourceAttributes) (bool, error) {
+		if cluster != testCluster || attrs.Verb != "patch" || attrs.Name != "web" ||
+			attrs.Namespace != modTestNamespace || attrs.Resource != "deployments" {
+			t.Fatalf("unexpected check on %s: %+v", cluster, attrs)
+		}
+		if unavailable {
+			return false, fmt.Errorf("member authorizer is unavailable")
+		}
+		return allowed, nil
+	}
+	t.Cleanup(func() { reviewModificationAction = previous })
+
+	got := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale, scaleBody("owner-intent", 3))
+	if got.Code != http.StatusAccepted {
+		t.Fatalf("submit = %d: %s", got.Code, got.Body)
+	}
+	id := decodeReceipt(t, got).RequestID
+	human := newManualRouter()
+	decide := func(escalate bool, code int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"decision":"approve","escalate":%t}`, escalate)
+		reply := perform(human, http.MethodPost, modificationPath(id, "consent"), "alice", []byte(body))
+		if reply.Code != code {
+			t.Fatalf("consent (escalate=%v) = %d: %s", escalate, reply.Code, reply.Body)
+		}
+		if code != http.StatusOK {
+			r := getModification(t, session.Namespace, id)
+			if r.Status.Phase != appv1.ModificationRequestPhasePendingUser || r.Status.Consent != nil ||
+				r.Status.Escalation != nil || len(recorder.calls) > 0 || len(listModifications(t, "bob")) > 0 {
+				t.Fatalf("an unconfirmed action must remain private and pending: %+v", r.Status)
+			}
+		}
+	}
+	unavailable = true
+	views := listModifications(t, testUser)
+	if len(views) != 1 || hasModificationAction(&views[0], "escalate") || hasModificationAction(&views[0], "consent") {
+		t.Fatalf("an unavailable authorizer must offer no grant path: %+v", views)
+	}
+	decide(true, http.StatusServiceUnavailable)
+	decide(false, http.StatusServiceUnavailable)
+	unavailable = false
+	decide(false, http.StatusConflict)
+	allowed = true
+	decide(true, http.StatusConflict)
+	decide(false, http.StatusOK)
+	if len(recorder.calls) != 1 || len(listModifications(t, "bob")) > 0 || len(listModifications(t, "carol")) > 0 {
+		t.Fatalf("production request must execute once privately as the owner: %+v", recorder.calls)
+	}
+}
+
+func TestLegacyAutoEscalationCannotExposeOrExecute(t *testing.T) {
+	recorder, session := modTestPlatform(t, appv1.EnvironmentProd, nil, nil)
+	withModificationRBAC(t, func(string, string, string, string) bool { return true })
+	got := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale, scaleBody("legacy-escalation", 3))
+	if got.Code != http.StatusAccepted {
+		t.Fatalf("submit = %d: %s", got.Code, got.Body)
+	}
+	id := decodeReceipt(t, got).RequestID
+	req := getModification(t, session.Namespace, id)
+	req.Status.Phase = appv1.ModificationRequestPhasePendingAuthority
+	req.Status.Consent = &appv1.ConsentRecord{User: testUser, Decision: appv1.ConsentDecisionApprove, At: metav1.Now(), Digest: req.Spec.RequestDigest}
+	req.Status.Escalation = &appv1.EscalationRecord{Reason: "InsufficientAuthority", At: metav1.Now()}
+	cli, err := pivot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Direct().Status().Update(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(listModifications(t, "bob")) != 0 {
+		t.Fatal("a legacy automatic escalation was treated as explicit consent")
+	}
+	human := newManualRouter()
+	if r := perform(human, http.MethodPost, modificationPath(id, "approve"), "bob", nil); r.Code != 403 || len(recorder.calls) != 0 {
+		t.Fatalf("legacy request was executable: %d", r.Code)
+	}
+	if r := perform(human, http.MethodPost, modificationPath(id, "cancel"), testUser, nil); r.Code != 200 {
+		t.Fatalf("owner could not withdraw a legacy request: %d", r.Code)
 	}
 }
 

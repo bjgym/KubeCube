@@ -692,7 +692,7 @@ func TestModificationDefaultApprovalRejectGuardrailWins(t *testing.T) {
 		record.RejectedByPolicy == nil || record.RejectedByPolicy.Name != deny.Name ||
 		record.DefaultApproval != nil || record.Execution != nil ||
 		record.Action == nil || record.Action.Action != "policy-reject" ||
-		record.RemainingApprovals != 2 {
+		record.RemainingApprovals != 1 {
 		t.Fatalf("guardrail rejection record = %+v", record)
 	}
 }
@@ -943,16 +943,10 @@ func TestModificationDefaultApprovalStaleLiveFactsRefused(t *testing.T) {
 			asked = append(asked, fmt.Sprintf("%s:%s:%s:%s", user, verb, resource, namespace))
 			return false
 		})
-		events := captureDetachedModificationEvents(t)
-		captured := &capturedModificationAudit{}
-		router := newModificationAgentAuditRouter(session, captured)
-
+		router := newModificationAgentRouter(session)
 		got := submitModification(t, router, agentapi.ModificationActionScale, scaleBody("lost-rbac", 3))
-		if got.Code != http.StatusForbidden {
-			t.Fatalf("default approval without owner RBAC = %d, want 403: %s", got.Code, got.Body.String())
-		}
-		if msg := decodeAPIError(t, got).Message; !strings.Contains(msg, "no longer holds live modification RBAC") {
-			t.Fatalf("missing owner RBAC message = %q", msg)
+		if got.Code != http.StatusAccepted || decodeReceipt(t, got).Phase != "PendingUser" {
+			t.Fatalf("default without owner RBAC must stay private for a human: %d %s", got.Code, got.Body)
 		}
 		if len(asked) != 1 || asked[0] != testUser+":patch:deployments:"+modTestNamespace {
 			t.Fatalf("owner RBAC checks = %+v, want one check as alice", asked)
@@ -960,16 +954,10 @@ func TestModificationDefaultApprovalStaleLiveFactsRefused(t *testing.T) {
 		if len(recorder.calls) != 0 || len(recorder.impersonations) != 0 {
 			t.Fatalf("default approval without owner RBAC wrote to the member: %+v", recorder.calls)
 		}
-		if len(*events) != 0 {
-			t.Fatalf("default approval without owner RBAC emitted an event: %+v", *events)
-		}
-		if items := listModifications(t, testUser); len(items) != 0 {
-			t.Fatalf("default approval without owner RBAC stored a request: %+v", items)
-		}
-		details, ok := captured.chain.Details.(map[string]interface{})
-		if !ok || details["stage"] != "default-approval" || details["outcome"] != "refused" ||
-			!strings.Contains(fmt.Sprint(details["reason"]), "RBAC") {
-			t.Fatalf("missing owner RBAC chain details = %#v", captured.chain.Details)
+		items := listModifications(t, testUser)
+		if len(items) != 1 || !hasModificationAction(&items[0], "escalate") ||
+			items[0].Request.Status.DefaultApproval != nil || len(listModifications(t, "bob")) != 0 {
+			t.Fatalf("missing owner-directed escalation: %+v", items)
 		}
 	})
 }
@@ -1220,6 +1208,10 @@ func TestExecuteModificationRequestRechecksDefaultApprovalMembership(t *testing.
 	// the declaration re-check belongs only to the standing grant.
 	control := request.DeepCopy()
 	control.Status.DefaultApproval = nil
+	control.Status.RequiredAuthorityApprovers = 1
+	control.Spec.RequestDigest = "sha256:req"
+	control.Status.Consent = &appv1.ConsentRecord{User: testUser, Decision: appv1.ConsentDecisionApprove, At: started, Digest: control.Spec.RequestDigest}
+	control.Status.Approvals = []appv1.ApprovalRecord{{User: testUser, At: started, Digest: control.Spec.RequestDigest}}
 	controlResult := executeModificationRequest(control)
 	if controlResult.Phase != appv1.ModificationRequestPhaseApplied || controlResult.Outcome != appv1.ModificationExecutionOutcomeApplied {
 		t.Fatalf("non-default execution after label drift = %+v, want Applied", controlResult)

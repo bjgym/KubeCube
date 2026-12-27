@@ -146,7 +146,7 @@ func defaultApprovedRequest(environment appv1.Environment, required int) *appv1.
 }
 
 func TestValidateModificationRequestCreate(t *testing.T) {
-	valid := validModificationRequest(appv1.EnvironmentProd, 2)
+	valid := validModificationRequest(appv1.EnvironmentProd, 1)
 	if err := ValidateModificationRequest(valid); err != nil {
 		t.Fatalf("valid request refused: %v", err)
 	}
@@ -189,9 +189,9 @@ func TestValidateModificationRequestCreate(t *testing.T) {
 	}
 
 	wrongQuorum := valid.DeepCopy()
-	wrongQuorum.Status.RequiredAuthorityApprovers = 1
+	wrongQuorum.Status.RequiredAuthorityApprovers = 2
 	if err := ValidateModificationRequest(wrongQuorum); err == nil {
-		t.Fatal("a prod request with one required approver must be refused")
+		t.Fatal("a new production request must use the owner-first approval rule")
 	}
 
 	forgedPreview := valid.DeepCopy()
@@ -229,7 +229,7 @@ func TestScopedDeploymentApproval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	create := validModificationRequest(appv1.EnvironmentProd, 2)
+	create := validModificationRequest(appv1.EnvironmentProd, 1)
 	create.Spec.GroupRef = appv1.GroupRef{}
 	if err := ValidateModificationRequest(create); err == nil {
 		t.Fatal("a group-less request must not authorize scaling")
@@ -249,7 +249,7 @@ func TestScopedDeploymentApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	updateDigest(create)
-	remove := validModificationRequest(appv1.EnvironmentProd, 2)
+	remove := validModificationRequest(appv1.EnvironmentProd, 1)
 	remove.Spec.GroupRef = appv1.GroupRef{}
 	remove.Spec.Operation = appv1.ModificationOperation{Tool: appv1.ToolRequestDeleteWorkload, Version: "v1"}
 	remove.Spec.Preview = appv1.ModificationPreview{Summary: "删除 shop/Deployment web"}
@@ -292,19 +292,31 @@ func TestScopedDeploymentApproval(t *testing.T) {
 }
 
 func TestOwnerConsentEscalatesAndAuthorityExecutes(t *testing.T) {
-	initial := validModificationRequest(appv1.EnvironmentProd, 2)
+	initial := validModificationRequest(appv1.EnvironmentProd, 1)
 	if err := ValidateModificationRequest(initial); err != nil {
 		t.Fatalf("initial request refused: %v", err)
 	}
 
 	escalated := initial.DeepCopy()
 	consentApprove(escalated, "alice")
-	appendApproval(escalated, "alice")
 	now := metav1.Now()
-	escalated.Status.Escalation = &appv1.EscalationRecord{Reason: "QuorumNotMet", At: now}
+	escalated.Status.Escalation = &appv1.EscalationRecord{Reason: modification.OwnerRequested, At: now}
 	escalated.Status.Phase = appv1.ModificationRequestPhasePendingAuthority
 	if err := ValidateModificationRequestUpdate(initial, escalated); err != nil {
 		t.Fatalf("owner escalation refused: %v", err)
+	}
+
+	silent := escalated.DeepCopy()
+	silent.Status.Escalation.Reason = "InsufficientAuthority"
+	if err := ValidateModificationRequestUpdate(initial, silent); err == nil {
+		t.Fatal("automatic escalation must not disclose a private request")
+	}
+
+	owner := escalated.DeepCopy()
+	appendApproval(owner, "alice")
+	claim(owner, "alice")
+	if err := ValidateModificationRequestUpdate(escalated, owner); err == nil {
+		t.Fatal("an escalated request cannot execute as its owner")
 	}
 
 	executing := escalated.DeepCopy()
@@ -344,7 +356,7 @@ func TestOwnerConsentEscalatesAndAuthorityExecutes(t *testing.T) {
 }
 
 func TestOwnerWithLiveRBACExecutesDirectly(t *testing.T) {
-	initial := validModificationRequest(appv1.EnvironmentDev, 1)
+	initial := validModificationRequest(appv1.EnvironmentProd, 1)
 	if err := ValidateModificationRequest(initial); err != nil {
 		t.Fatalf("initial request refused: %v", err)
 	}
@@ -352,13 +364,20 @@ func TestOwnerWithLiveRBACExecutesDirectly(t *testing.T) {
 	consentApprove(executing, "alice")
 	appendApproval(executing, "alice")
 	claim(executing, "alice")
+	forged := initial.DeepCopy()
+	consentApprove(forged, "alice")
+	appendApproval(forged, "bob")
+	claim(forged, "bob")
+	if err := ValidateModificationRequestUpdate(initial, forged); err == nil {
+		t.Fatal("administrator execution requires a separate owner escalation")
+	}
 	if err := ValidateModificationRequestUpdate(initial, executing); err != nil {
 		t.Fatalf("direct owner execution claim refused: %v", err)
 	}
 }
 
 func TestAuthorityCannotApproveBeforeOwnerConsent(t *testing.T) {
-	initial := validModificationRequest(appv1.EnvironmentProd, 2)
+	initial := validModificationRequest(appv1.EnvironmentProd, 1)
 	beforeConsent := initial.DeepCopy()
 	appendApproval(beforeConsent, "bob")
 	claim(beforeConsent, "bob")
@@ -368,7 +387,7 @@ func TestAuthorityCannotApproveBeforeOwnerConsent(t *testing.T) {
 }
 
 func TestOwnerRejectionAndTimeout(t *testing.T) {
-	initial := validModificationRequest(appv1.EnvironmentProd, 2)
+	initial := validModificationRequest(appv1.EnvironmentProd, 1)
 
 	rejected := initial.DeepCopy()
 	rejected.Status.Phase = appv1.ModificationRequestPhaseRejected
@@ -445,7 +464,7 @@ func TestValidateModificationRequestAcceptsInitialDefaultApproval(t *testing.T) 
 		required    int
 	}{
 		{"dev", appv1.EnvironmentDev, 1},
-		{"prod", appv1.EnvironmentProd, 2},
+		{"prod", appv1.EnvironmentProd, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := defaultApprovedRequest(tc.environment, tc.required)

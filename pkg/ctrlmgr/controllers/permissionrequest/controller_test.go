@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
 )
 
 const (
@@ -155,25 +156,24 @@ func TestPendingRequestCarriesItsIdentityAndBar(t *testing.T) {
 	if stored.Status.Requester != testRequester {
 		t.Errorf("requester = %q, want %q", stored.Status.Requester, testRequester)
 	}
-	if stored.Status.RequiredApprovers != 2 {
-		t.Errorf("requiredApprovers = %d, want production's two", stored.Status.RequiredApprovers)
+	if stored.Status.RequiredApprovers != 1 {
+		t.Errorf("requiredApprovers = %d, want one owner decision", stored.Status.RequiredApprovers)
 	}
 }
 
-// Production asks for two people, and the requester's own approval is not one of
-// them: the second reviewer is what makes the authorization exist.
-func TestProductionNeedsTwoDistinctApprovers(t *testing.T) {
+// Even a complete legacy ledger cannot substitute for owner consent.
+func TestProductionWaitsForOwnerConsent(t *testing.T) {
 	request := testRequestObject("pr-2")
 	request.Status.Requester = testRequester
 	request.Status.Approvals = []appv1.ApprovalRecord{
-		{User: testRequester, At: metav1.Now()},
+		{User: "reviewer-b", At: metav1.Now()},
 		{User: "reviewer-a", At: metav1.Now()},
 	}
 	r, fakeClient := testReconciler(t, testGroupObject(appv1.EnvironmentProd), testSessionObject(time.Hour), request)
 
 	stillPending := reconcileRequest(t, r, "pr-2")
 	if stillPending.Status.Phase != appv1.PermissionRequestPhasePending {
-		t.Fatalf("phase = %q, want Pending: the requester's own approval counted", stillPending.Status.Phase)
+		t.Fatalf("phase = %q, want Pending: legacy votes counted", stillPending.Status.Phase)
 	}
 	if err := fakeClient.Get(context.Background(), client.ObjectKey{
 		Namespace: testNamespace, Name: GrantName("pr-2"),
@@ -181,12 +181,14 @@ func TestProductionNeedsTwoDistinctApprovers(t *testing.T) {
 		t.Fatal("an authorization was created before the bar was met")
 	}
 
-	// A second person other than the requester is what tips it.
-	addApproval(t, fakeClient, stillPending, "reviewer-b")
+	requestregistry.RecordReadConsent(stillPending, testRequester, false, metav1.Now())
+	if err := fakeClient.Status().Update(context.Background(), stillPending); err != nil {
+		t.Fatal(err)
+	}
 
 	approved := reconcileRequest(t, r, "pr-2")
 	if approved.Status.Phase != appv1.PermissionRequestPhaseApproved {
-		t.Fatalf("phase = %q, want Approved after two distinct approvers", approved.Status.Phase)
+		t.Fatalf("phase = %q, want Approved after owner approval", approved.Status.Phase)
 	}
 	if approved.Status.GrantRef == nil || approved.Status.GrantRef.Name != GrantName("pr-2") {
 		t.Fatalf("grantRef = %+v, want the authorization the approval produced", approved.Status.GrantRef)
@@ -212,11 +214,9 @@ func addApproval(t *testing.T, c client.Client, request *appv1.PermissionRequest
 	}
 }
 
-// Staging needs one approver, and that person may not be the requester.
-func TestStagingNeedsOneApproverOtherThanTheRequester(t *testing.T) {
+func TestEscalationAloneDoesNotGrantReadAccess(t *testing.T) {
 	request := testRequestObject("pr-3")
-	request.Status.Requester = testRequester
-	request.Status.Approvals = []appv1.ApprovalRecord{{User: testRequester, At: metav1.Now()}}
+	requestregistry.RecordReadConsent(request, testRequester, true, metav1.Now())
 	r, fakeClient := testReconciler(t, testGroupObject(appv1.EnvironmentStaging), testSessionObject(time.Hour), request)
 
 	pending := reconcileRequest(t, r, "pr-3")
@@ -236,11 +236,7 @@ func TestStagingNeedsOneApproverOtherThanTheRequester(t *testing.T) {
 func TestApprovalCreatesARequestAuthorization(t *testing.T) {
 	request := testRequestObject("pr-4")
 	request.Spec.Tools = []appv1.ToolName{appv1.ToolGetResource, appv1.ToolSandboxApply}
-	request.Status.Requester = testRequester
-	request.Status.Approvals = []appv1.ApprovalRecord{
-		{User: "reviewer-a", At: metav1.Now()},
-		{User: "reviewer-b", At: metav1.Now()},
-	}
+	requestregistry.RecordReadConsent(request, testRequester, false, metav1.Now())
 	r, fakeClient := testReconciler(t, testGroupObject(appv1.EnvironmentProd), testSessionObject(10*time.Minute), request)
 
 	reconcileRequest(t, r, "pr-4")
@@ -429,11 +425,7 @@ func TestRequestExpiresWithItsSession(t *testing.T) {
 // is derived from the request, so the same approval produces one grant.
 func TestApprovalIsIdempotent(t *testing.T) {
 	request := testRequestObject("pr-8")
-	request.Status.Requester = testRequester
-	request.Status.Approvals = []appv1.ApprovalRecord{
-		{User: "reviewer-a", At: metav1.Now()},
-		{User: "reviewer-b", At: metav1.Now()},
-	}
+	requestregistry.RecordReadConsent(request, testRequester, false, metav1.Now())
 	r, fakeClient := testReconciler(t, testGroupObject(appv1.EnvironmentProd), testSessionObject(time.Hour), request)
 
 	first := reconcileRequest(t, r, "pr-8")
@@ -490,9 +482,7 @@ func TestRequestOverAnUnobservedGroupIsReconsidered(t *testing.T) {
 	}
 }
 
-// Once the group records dev, the request is approved with nobody having to
-// approve it: that is what the requeue above exists for.
-func TestRequestIsApprovedOnceItsGroupRecordsDev(t *testing.T) {
+func TestDevStillRequiresConsentOnceGroupIsObserved(t *testing.T) {
 	group := testGroupObject("")
 	r, fakeClient := testReconciler(t, group, testSessionObject(time.Hour), testRequestObject("pr-1"))
 
@@ -508,17 +498,19 @@ func TestRequestIsApprovedOnceItsGroupRecordsDev(t *testing.T) {
 	}
 
 	after := reconcileRequest(t, r, "pr-1")
-	if after.Status.Phase != appv1.PermissionRequestPhaseApproved {
-		t.Fatalf("phase = %q, want Approved: a dev request needs nobody", after.Status.Phase)
+	if after.Status.Phase != appv1.PermissionRequestPhasePending || after.Status.RequiredApprovers != 1 || after.Status.GrantRef != nil {
+		t.Fatalf("dev granted access without owner consent: %+v", after.Status)
 	}
-	if after.Status.GrantRef.Name == "" {
-		t.Errorf("the approved request names no authorization")
-	}
+}
+
+func withReadConsent(r *appv1.PermissionRequest, owner string, escalation bool) *appv1.PermissionRequest {
+	requestregistry.RecordReadConsent(r, owner, escalation, metav1.Now())
+	return r
 }
 
 // A group that exists but has no environment yet must not be answered as
 // production by the request path either. The number a reviewer reads on the
-// request is what the platform will ask of them, so writing production's two
+// request is what the platform will ask of them, so writing any approval count
 // there would tell them to find two people for a change that needs nobody.
 func TestPendingRequestOverAnUnobservedGroupClaimsNoBar(t *testing.T) {
 	group := testGroupObject("")

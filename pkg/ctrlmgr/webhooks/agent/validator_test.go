@@ -268,6 +268,17 @@ func TestValidatePermissionRequest(t *testing.T) {
 		t.Fatalf("ValidatePermissionRequest: %v", err)
 	}
 
+	changed := valid.DeepCopy()
+	changed.Spec.Namespaces = []string{"another"}
+	if err := ValidatePermissionRequestUpdate(valid, changed); err == nil {
+		t.Error("a permission request changed its scope after submission")
+	}
+	changed = valid.DeepCopy()
+	changed.Status.Phase = appv1.PermissionRequestPhasePending
+	if err := ValidatePermissionRequestUpdate(valid, changed); err != nil {
+		t.Errorf("status-only update: %v", err)
+	}
+
 	noReason := *valid
 	noReason.Spec = valid.Spec
 	noReason.Spec.Reason = ""

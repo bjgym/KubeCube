@@ -285,7 +285,7 @@ func TestModificationPolicyRejectionAuditCarriesPolicyIdentity(t *testing.T) {
 		!strings.Contains(record.Reason, "map-platform-deny") {
 		t.Fatalf("policy rejection action = %+v reason=%q", record.Action, record.Reason)
 	}
-	if record.RequiredAuthorityApprovers != 2 || record.RemainingApprovals != 2 {
+	if record.RequiredAuthorityApprovers != 1 || record.RemainingApprovals != 1 {
 		t.Fatalf("policy rejection quorum = %d required, %d remaining", record.RequiredAuthorityApprovers, record.RemainingApprovals)
 	}
 	if record.Consent != nil || len(record.Approvals) != 0 || record.Execution != nil {
@@ -406,8 +406,8 @@ func TestModificationProdApprovalAndRefusalAudit(t *testing.T) {
 	captured := &capturedModificationAudit{}
 	human := newManualAuditRouter(captured)
 
-	// Owner consent escalates to two authority approvals.
-	consent := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve"}`))
+	// Only the explicit owner action shares this request with an administrator.
+	consent := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve","escalate":true}`))
 	if consent.Code != http.StatusOK {
 		t.Fatalf("owner consent = %d: %s", consent.Code, consent.Body.String())
 	}
@@ -422,10 +422,10 @@ func TestModificationProdApprovalAndRefusalAudit(t *testing.T) {
 		t.Fatalf("escalation consent = %+v", escalation.Consent)
 	}
 	if escalation.Action == nil || escalation.Action.Action != "consent-approve" || escalation.Action.Recorded ||
-		escalation.Action.Order != 0 || escalation.Action.RemainingApprovals != 2 {
+		escalation.Action.Order != 0 || escalation.Action.RemainingApprovals != 1 {
 		t.Fatalf("escalation action = %+v", escalation.Action)
 	}
-	if escalation.Escalation == nil || escalation.Escalation.Reason != "InsufficientAuthority" ||
+	if escalation.Escalation == nil || escalation.Escalation.Reason != "OwnerRequested" ||
 		escalation.Escalation.At == "" || len(escalation.Approvals) != 0 {
 		t.Fatalf("escalation details = %+v approvals=%+v", escalation.Escalation, escalation.Approvals)
 	}
@@ -446,33 +446,14 @@ func TestModificationProdApprovalAndRefusalAudit(t *testing.T) {
 	if refusal.Action == nil || refusal.Action.Action != "deny" || refusal.Action.Actor != "carol" {
 		t.Fatalf("approval refusal action = %+v", refusal.Action)
 	}
-	if refusal.Target.UID != modTestTargetUID || refusal.RemainingApprovals != 2 {
+	if refusal.Target.UID != modTestTargetUID || refusal.RemainingApprovals != 1 {
 		t.Fatalf("approval refusal target/quorum = %+v / %d", refusal.Target, refusal.RemainingApprovals)
 	}
 	if captured.chain.Decision != "deny" || captured.chain.RequestID != name || captured.chain.Result != "refused" {
 		t.Fatalf("approval refusal chain = %+v", captured.chain)
 	}
 
-	// First authority approval: recorded at ledger position 1, one still needed.
-	bob := perform(human, http.MethodPost, modificationPath(name, "approve"), "bob", nil)
-	if bob.Code != http.StatusOK {
-		t.Fatalf("bob approve = %d: %s", bob.Code, bob.Body.String())
-	}
-	if captured.eventName != auditutils.ApproveModificationRequest.EventName {
-		t.Fatalf("first approval event name = %q", captured.eventName)
-	}
-	first := decodeModificationAuditRecord(t, captured.eventBody)
-	if first.Actor != "bob" || first.Outcome != "pending" || first.RemainingApprovals != 1 || len(first.Approvals) != 1 {
-		t.Fatalf("first approval record = %+v", first)
-	}
-	if first.Action == nil || first.Action.Action != "approve" || first.Action.Actor != "bob" ||
-		!first.Action.Recorded || first.Action.Order != 1 || first.Action.RemainingApprovals != 1 ||
-		first.Action.Digest != first.RequestDigest || first.Action.At == "" {
-		t.Fatalf("first approval action = %+v", first.Action)
-	}
-
-	// Second authority approval executes once as that approver; the execution
-	// and the final approval share one record.
+	// The administrator's approval and the single execution share one record.
 	dave := perform(human, http.MethodPost, modificationPath(name, "approve"), "dave", nil)
 	if dave.Code != http.StatusOK {
 		t.Fatalf("dave approve = %d: %s", dave.Code, dave.Body.String())
@@ -485,12 +466,12 @@ func TestModificationProdApprovalAndRefusalAudit(t *testing.T) {
 		executed.Phase != "Applied" || executed.RemainingApprovals != 0 {
 		t.Fatalf("execution record = %+v", executed)
 	}
-	if len(executed.Approvals) != 2 || executed.Approvals[0].User != "bob" || executed.Approvals[1].Order != 2 ||
-		executed.Approvals[1].User != "dave" || executed.Approvals[1].Digest != executed.RequestDigest {
+	if len(executed.Approvals) != 1 || executed.Approvals[0].Order != 1 ||
+		executed.Approvals[0].User != "dave" || executed.Approvals[0].Digest != executed.RequestDigest {
 		t.Fatalf("execution ledger = %+v", executed.Approvals)
 	}
 	if executed.Action == nil || executed.Action.Action != "approve" || executed.Action.Actor != "dave" ||
-		!executed.Action.Recorded || executed.Action.Order != 2 || executed.Action.RemainingApprovals != 0 ||
+		!executed.Action.Recorded || executed.Action.Order != 1 || executed.Action.RemainingApprovals != 0 ||
 		executed.Action.Digest == "" {
 		t.Fatalf("execution action = %+v", executed.Action)
 	}
@@ -499,7 +480,7 @@ func TestModificationProdApprovalAndRefusalAudit(t *testing.T) {
 		t.Fatalf("execution attempt = %+v", executed.Execution)
 	}
 	if executed.Consent == nil || executed.Consent.User != "alice" ||
-		executed.Escalation == nil || executed.Escalation.Reason != "InsufficientAuthority" {
+		executed.Escalation == nil || executed.Escalation.Reason != "OwnerRequested" {
 		t.Fatalf("execution lost consent/escalation: %+v", executed)
 	}
 	if captured.chain.Decision != "approve" || captured.chain.Result != "Applied" || captured.chain.Owner != "alice" {
@@ -519,7 +500,7 @@ func TestModificationProdApprovalAndRefusalAudit(t *testing.T) {
 		lateRecord.RefusalStage != "decision" || !strings.Contains(lateRecord.Reason, "Applied") {
 		t.Fatalf("late refusal record = %+v", lateRecord)
 	}
-	if len(lateRecord.Approvals) != 2 || lateRecord.Execution == nil || lateRecord.Execution.Executor != "dave" {
+	if len(lateRecord.Approvals) != 1 || lateRecord.Execution == nil || lateRecord.Execution.Executor != "dave" {
 		t.Fatalf("late refusal lost the terminal ledger/execution: %+v", lateRecord)
 	}
 }
@@ -624,15 +605,11 @@ func TestModificationRejectAndCancelAudit(t *testing.T) {
 	name := decodeReceipt(t, submitted).RequestID
 	captured := &capturedModificationAudit{}
 	human := newManualAuditRouter(captured)
-	if got := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve"}`)); got.Code != http.StatusOK {
+	if got := perform(human, http.MethodPost, modificationPath(name, "consent"), "alice", []byte(`{"decision":"approve","escalate":true}`)); got.Code != http.StatusOK {
 		t.Fatalf("consent = %d: %s", got.Code, got.Body.String())
 	}
-	if got := perform(human, http.MethodPost, modificationPath(name, "approve"), "bob", nil); got.Code != http.StatusOK {
-		t.Fatalf("bob approve = %d: %s", got.Code, got.Body.String())
-	}
 
-	// An authority rejects after one approval: actor, the next ledger position,
-	// the digest and the one still-missing approval are recorded on the reject.
+	// Rejection records the administrator, digest and outstanding approval.
 	rejected := perform(human, http.MethodPost, modificationPath(name, "reject"), "dave", []byte(`{"message":"not during the freeze"}`))
 	if rejected.Code != http.StatusOK {
 		t.Fatalf("dave reject = %d: %s", rejected.Code, rejected.Body.String())
@@ -646,11 +623,11 @@ func TestModificationRejectAndCancelAudit(t *testing.T) {
 		t.Fatalf("reject record = %+v", rejectRecord)
 	}
 	if rejectRecord.Action == nil || rejectRecord.Action.Action != "reject" || rejectRecord.Action.Actor != "dave" ||
-		rejectRecord.Action.Order != 2 || rejectRecord.Action.Recorded || rejectRecord.Action.RemainingApprovals != 1 ||
+		rejectRecord.Action.Order != 1 || rejectRecord.Action.Recorded || rejectRecord.Action.RemainingApprovals != 1 ||
 		rejectRecord.Action.Digest != rejectRecord.RequestDigest || rejectRecord.Action.At == "" {
 		t.Fatalf("reject action = %+v", rejectRecord.Action)
 	}
-	if len(rejectRecord.Approvals) != 1 || rejectRecord.Approvals[0].User != "bob" || rejectRecord.Approvals[0].Order != 1 ||
+	if len(rejectRecord.Approvals) != 0 ||
 		rejectRecord.Execution != nil || rejectRecord.Consent == nil || rejectRecord.Escalation == nil {
 		t.Fatalf("reject ledger = approvals %+v execution %+v", rejectRecord.Approvals, rejectRecord.Execution)
 	}
@@ -678,7 +655,7 @@ func TestModificationRejectAndCancelAudit(t *testing.T) {
 		t.Fatalf("cancel record = %+v", cancelRecord)
 	}
 	if cancelRecord.Action == nil || cancelRecord.Action.Action != "cancel" || cancelRecord.Action.Actor != "alice" ||
-		cancelRecord.Action.Order != 0 || cancelRecord.Action.Recorded || cancelRecord.Action.RemainingApprovals != 2 ||
+		cancelRecord.Action.Order != 0 || cancelRecord.Action.Recorded || cancelRecord.Action.RemainingApprovals != 1 ||
 		cancelRecord.Action.Digest != cancelRecord.RequestDigest {
 		t.Fatalf("cancel action = %+v", cancelRecord.Action)
 	}

@@ -794,6 +794,18 @@ func (h *Handler) toolGetAgentSession(ctx context.Context, call *Call) (interfac
 	return session, nil
 }
 
+// Platform MCP exposes personal summaries only. The human review queue
+// separately resolves explicit escalations against live target authority.
+func ownerRequests(items []RequestSummary, owner string) []RequestSummary {
+	out := make([]RequestSummary, 0, len(items))
+	for _, item := range items {
+		if owner != "" && item.Requester == owner {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func (h *Handler) toolListPermissionRequests(ctx context.Context, call *Call) (interface{}, error) {
 	var args struct {
 		Phase string `json:"phase"`
@@ -814,6 +826,7 @@ func (h *Handler) toolListPermissionRequests(ctx context.Context, call *Call) (i
 			return nil, err
 		}
 	}
+	items = ownerRequests(items, call.Identity.User)
 	items = filterRequestsByPhase(items, args.Phase)
 	return map[string]interface{}{"items": items, "total": len(items)}, nil
 }
@@ -838,6 +851,7 @@ func (h *Handler) toolListModificationRequests(ctx context.Context, call *Call) 
 			return nil, err
 		}
 	}
+	items = ownerRequests(items, call.Identity.User)
 	items = filterRequestsByPhase(items, args.Phase)
 	return map[string]interface{}{"items": items, "total": len(items)}, nil
 }

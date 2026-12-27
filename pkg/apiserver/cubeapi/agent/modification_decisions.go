@@ -90,7 +90,7 @@ func writeModificationError(c *gin.Context, err error) {
 // mutateModificationRequest performs one server-owned status transition with
 // optimistic concurrency. A final approval and its Executing claim are one
 // status update, so two final approvers can never both claim the execution.
-func mutateModificationRequest(ctx context.Context, namespace, name string, mutate func(*appv1.ModificationRequest) (bool, error)) (*appv1.ModificationRequest, bool, error) {
+func mutateModificationRequest(ctx context.Context, caller, namespace, name string, mutate func(*appv1.ModificationRequest) (bool, error)) (*appv1.ModificationRequest, bool, error) {
 	cli, err := pivot()
 	if err != nil {
 		return nil, false, err
@@ -101,6 +101,9 @@ func mutateModificationRequest(ctx context.Context, namespace, name string, muta
 		current := &appv1.ModificationRequest{}
 		if err := cli.Direct().Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, current); err != nil {
 			return err
+		}
+		if !modificationCanView(ctx, caller, current) {
+			return modFail(http.StatusForbidden, "the modification request is private")
 		}
 		claim, err := mutate(current)
 		if err != nil {
@@ -183,6 +186,7 @@ func validateDecisionMessage(message string) error {
 type consentBody struct {
 	Decision appv1.ConsentDecision `json:"decision"`
 	Message  string                `json:"message"`
+	Escalate bool                  `json:"escalate"`
 }
 
 func (h *Handler) consentModificationRequest(c *gin.Context) {
@@ -195,6 +199,10 @@ func (h *Handler) consentModificationRequest(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the consent decision could not be read: %s", err.Error())
 		return
 	}
+	if body.Escalate && body.Decision != appv1.ConsentDecisionApprove {
+		fail(c, http.StatusBadRequest, "only an approving owner may request administrator review")
+		return
+	}
 	if body.Decision != appv1.ConsentDecisionApprove && body.Decision != appv1.ConsentDecisionReject {
 		fail(c, http.StatusBadRequest, "decision must be approve or reject")
 		return
@@ -205,7 +213,7 @@ func (h *Handler) consentModificationRequest(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 	ctx := c.Request.Context()
-	request, claimed, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+	request, claimed, err := mutateModificationRequest(ctx, caller, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
 		if expireModificationIfDue(req) {
 			return false, nil
 		}
@@ -228,25 +236,30 @@ func (h *Handler) consentModificationRequest(c *gin.Context) {
 			}
 			return false, nil
 		}
-		req.Status.Consent = &appv1.ConsentRecord{User: caller, Decision: appv1.ConsentDecisionApprove, At: now, Digest: req.Spec.RequestDigest, Message: body.Message}
-		eligible, why := ownerCanExecute(ctx, req, caller)
-		if eligible {
-			req.Status.Approvals = append(req.Status.Approvals, appv1.ApprovalRecord{User: caller, At: now, Digest: req.Spec.RequestDigest})
+		// A stale browser must never turn a private consent into disclosure or
+		// turn a request to ask an administrator into an immediate write.
+		if req.Status.RequiredAuthorityApprovers != 1 {
+			return false, modFail(http.StatusConflict, "withdraw and resubmit this request under the current approval policy")
 		}
-		if eligible && len(req.Status.Approvals) >= req.Status.RequiredAuthorityApprovers {
+		allowed, err := requestTargetRBAC(ctx, req, caller)
+		if err != nil {
+			return false, modFail(http.StatusServiceUnavailable, "the target RBAC could not be checked: %s", err.Error())
+		}
+		if allowed == body.Escalate {
+			return false, modFail(http.StatusConflict, "refresh the request and explicitly choose the action matching your current target permissions")
+		}
+		req.Status.Consent = &appv1.ConsentRecord{User: caller, Decision: appv1.ConsentDecisionApprove, At: now, Digest: req.Spec.RequestDigest, Message: body.Message}
+		if allowed {
+			req.Status.Approvals = append(req.Status.Approvals, appv1.ApprovalRecord{User: caller, At: now, Digest: req.Spec.RequestDigest})
 			claimModificationExecution(req, caller, now)
 			return true, nil
 		}
-		req.Status.Phase = appv1.ModificationRequestPhasePendingAuthority
-		reason := "InsufficientAuthority"
-		req.Status.Message = "the session owner lacks live target modification RBAC; authority approval is required"
-		if eligible {
-			reason = "QuorumNotMet"
-			req.Status.Message = "the session owner's approval counts; another distinct target authority is required"
-		} else if why != "" {
-			req.Status.Message = why
+		if _, err := reviewedModificationObject(ctx, req); err != nil {
+			return false, modFail(http.StatusConflict, "the operation cannot be sent for review: %s", err.Error())
 		}
-		req.Status.Escalation = &appv1.EscalationRecord{Reason: reason, At: now}
+		req.Status.Phase = appv1.ModificationRequestPhasePendingAuthority
+		req.Status.Message = "the session owner requested approval by a target administrator"
+		req.Status.Escalation = &appv1.EscalationRecord{Reason: modification.OwnerRequested, At: now}
 		return false, nil
 	})
 	if err != nil {
@@ -264,7 +277,7 @@ func (h *Handler) approveModificationRequest(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 	ctx := c.Request.Context()
-	request, claimed, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+	request, claimed, err := mutateModificationRequest(ctx, caller, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
 		if expireModificationIfDue(req) {
 			return false, nil
 		}
@@ -274,20 +287,8 @@ func (h *Handler) approveModificationRequest(c *gin.Context) {
 			}
 			return false, modFail(http.StatusConflict, "the request is %s and cannot be approved", req.Status.Phase)
 		}
-		if req.Status.Consent == nil || req.Status.Consent.Decision != appv1.ConsentDecisionApprove {
-			return false, modFail(http.StatusConflict, "the session owner has not approved this request")
-		}
-		user := callerUser(ctx, caller)
-		if user == nil {
-			return false, modFail(http.StatusForbidden, "the caller is not a platform user")
-		}
-		scope, err := targetScopeOfRequest(ctx, req)
-		if err != nil {
-			return false, modFail(http.StatusServiceUnavailable, "the target scope could not be read: %s", err.Error())
-		}
-		eligible, why := authorityForRequest(ctx, user, req, scope)
-		if !eligible {
-			return false, modFail(http.StatusForbidden, "%s", why)
+		if req.Status.Owner == caller || !ownerRequestedAuthority(req) {
+			return false, modFail(http.StatusForbidden, "a separate target administrator must be explicitly requested by the owner")
 		}
 		for _, approval := range req.Status.Approvals {
 			if approval.User == caller {
@@ -330,7 +331,7 @@ func (h *Handler) rejectModificationRequest(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 	ctx := c.Request.Context()
-	request, claimed, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+	request, claimed, err := mutateModificationRequest(ctx, caller, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
 		if expireModificationIfDue(req) {
 			return false, nil
 		}
@@ -350,17 +351,8 @@ func (h *Handler) rejectModificationRequest(c *gin.Context) {
 		if req.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
 			return false, modFail(http.StatusConflict, "the request is %s and cannot be rejected now", req.Status.Phase)
 		}
-		user := callerUser(ctx, caller)
-		if user == nil {
-			return false, modFail(http.StatusForbidden, "the caller is not a platform user")
-		}
-		scope, err := targetScopeOfRequest(ctx, req)
-		if err != nil {
-			return false, modFail(http.StatusServiceUnavailable, "the target scope could not be read: %s", err.Error())
-		}
-		eligible, why := authorityForRequest(ctx, user, req, scope)
-		if !eligible {
-			return false, modFail(http.StatusForbidden, "%s", why)
+		if req.Status.Owner == caller || !ownerRequestedAuthority(req) {
+			return false, modFail(http.StatusForbidden, "only the requested target administrator may reject an escalated request")
 		}
 		if userAlreadyInApprovals(req, caller) {
 			return false, modFail(http.StatusConflict, "you have already approved this request and cannot now reject it")
@@ -394,23 +386,15 @@ func (h *Handler) cancelModificationRequest(c *gin.Context) {
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
 	ctx := c.Request.Context()
-	request, _, err := mutateModificationRequest(ctx, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
+	request, _, err := mutateModificationRequest(ctx, caller, namespace, name, func(req *appv1.ModificationRequest) (bool, error) {
 		if expireModificationIfDue(req) {
 			return false, nil
 		}
 		if req.Status.Phase != appv1.ModificationRequestPhasePendingUser && req.Status.Phase != appv1.ModificationRequestPhasePendingAuthority {
 			return false, modFail(http.StatusConflict, "the request is %s and cannot be cancelled", req.Status.Phase)
 		}
-		allowed := req.Status.Owner == caller
-		if !allowed && req.Status.Phase == appv1.ModificationRequestPhasePendingAuthority {
-			user := callerUser(ctx, caller)
-			if user != nil {
-				if scope, err := targetScopeOfRequest(ctx, req); err == nil {
-					eligible, _ := authorityForRequest(ctx, user, req, scope)
-					allowed = eligible && !userAlreadyInApprovals(req, caller)
-				}
-			}
-		}
+		allowed := req.Status.Owner == caller || (req.Status.Phase == appv1.ModificationRequestPhasePendingAuthority &&
+			ownerRequestedAuthority(req) && !userAlreadyInApprovals(req, caller))
 		if !allowed {
 			return false, modFail(http.StatusForbidden, "only the session owner or an eligible target authority may cancel this request")
 		}
@@ -520,8 +504,18 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 	target := request.Spec.Target
 	var object *unstructured.Unstructured
 	var err error
-	if request.Spec.Operation.Tool == appv1.ToolRequestCreateDeployment || (request.Spec.GroupRef == (appv1.GroupRef{}) && request.Spec.Operation.Tool == appv1.ToolRequestDeleteWorkload) {
-		object, err = reviewedTenantObject(ctx, request)
+	if request.Status.DefaultApproval == nil {
+		if executor != request.Status.Owner {
+			scope, err := targetScopeOfRequest(ctx, request)
+			if err != nil || !ownerRequestedAuthority(request) || !governsModificationTarget(callerUser(ctx, executor), scope) {
+				result.Message = "the requested administrator no longer governs this target"
+				return result
+			}
+		} else if request.Status.Escalation != nil {
+			result.Message = "the owner cannot act as the requested administrator"
+			return result
+		}
+		object, err = reviewedModificationObject(ctx, request)
 		if err != nil {
 			result.Message = "TARGET_CHANGED: " + err.Error()
 			return result
@@ -559,7 +553,7 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 		result.Message = "TARGET_CHANGED: the group's kind policy no longer allows " + kind
 		return result
 	}
-	allowed, err := targetRBAC(ctx, target.Cluster, executor, request.Spec.Operation.Tool, target.Kind, target.Namespace)
+	allowed, err := requestTargetRBAC(ctx, request, executor)
 	if err != nil {
 		result.Message = "live executor RBAC could not be checked: " + err.Error()
 		return result

@@ -264,6 +264,9 @@ func validatePermissionRequest(ctx context.Context, session appv1.AgentSession, 
 			return fmt.Errorf("the tool %s is never granted by a permission request: this path widens what a session reads, never what it writes",
 				tool)
 		}
+		if !ownerReviewableRead(tool) {
+			return fmt.Errorf("tool %s has no supported temporary Kubernetes read review", tool)
+		}
 		if !sessionHasTool(session, tool) {
 			return fmt.Errorf("the requested tool %s is not one this session may call, so granting it would grant nothing", tool)
 		}
@@ -694,6 +697,9 @@ func cancelPermissionRequest(c *gin.Context, cli interface {
 		return agentapi.Receipt{}, &cancelConflict{reason: fmt.Sprintf("the request is %s, and only a pending request is withdrawn", latest.Status.Phase)}
 	}
 
+	if requestregistry.ReadApproved(latest, latest.Status.Requester) {
+		return agentapi.Receipt{}, &cancelConflict{reason: "the authorization is already being issued"}
+	}
 	latest.Status.Phase = appv1.PermissionRequestPhaseCancelled
 	latest.Status.Message = "withdrawn by the session"
 	if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
@@ -947,20 +953,7 @@ func sessionHasTool(session appv1.AgentSession, tool appv1.ToolName) bool {
 	return false
 }
 
-// listPermissionRequests answers the requests one caller has a relation to.
-//
-// It is a reverse lookup rather than a namespace query: the question a reviewer
-// asks is "what may I decide?", and the question a platform administrator asks is
-// "what is stuck?", and neither of them is "give me a namespace's queue". The old
-// shape required the console to name a namespace and then answered 403 for
-// anybody without a queue of their own, which is how a platform administrator ended
-// up staring at a page that refused to load.
-//
-// Three answers come back per request (see visibilityOf): decide, readonly, or
-// nothing at all. A caller who may grant the requested scope decides it; a
-// platform administrator sees it and is told which tenant it belongs to, so it can
-// be routed to somebody who can decide it; the session's owner watches their own
-// request. Nothing else is listed.
+// listPermissionRequests and the detail routes use the same audience check.
 func (h *Handler) listPermissionRequests(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -1010,17 +1003,10 @@ func (h *Handler) listPermissionRequests(c *gin.Context) {
 		if !phaseMatches(phase, string(request.Status.Phase)) {
 			continue
 		}
-		access, why := visibilityOf(c.Request.Context(), user, request)
-		if access == VisibilityNone {
-			continue
+		view := readRequestView(c.Request.Context(), user, request)
+		if view.Access != VisibilityNone.String() {
+			views = append(views, view)
 		}
-		views = append(views, requestView{
-			Request:   *request,
-			Access:    access.String(),
-			Tenant:    tenantOfRequest(c.Request.Context(), request),
-			Decidable: access == VisibilityDecide,
-			Why:       why,
-		})
 	}
 
 	succeed(c, listResult{Total: len(views), Items: views})
@@ -1040,37 +1026,16 @@ func (h *Handler) getPermissionRequest(c *gin.Context) {
 		return
 	}
 
-	// Reading one request is answered by the same rule as listing them: whoever
-	// may see it in the list may open it, and nobody else may. Asking only "may
-	// this person read permissionrequests" would let a platform administrator of
-	// one cluster open a tenant's queue while the list showed them nothing.
-	access, why := visibilityOf(c.Request.Context(), user, request)
-	if access == VisibilityNone {
-		if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
-			return
-		}
+	view := readRequestView(c.Request.Context(), user, request)
+	if view.Access == VisibilityNone.String() {
+		fail(c, http.StatusNotFound, "the permission request was not found")
+		return
 	}
-
-	// The object is the answer, not a wrapper around it, but the caller still
-	// needs to know whether they may decide it and which tenant it belongs to:
-	// the console renders that as the presence or absence of its approval
-	// buttons and as the routing hint an administrator reads.
-	succeed(c, requestView{
-		Request:   *request,
-		Access:    access.String(),
-		Tenant:    tenantOfRequest(c.Request.Context(), request),
-		Decidable: access == VisibilityDecide,
-		Why:       why,
-	})
+	succeed(c, view)
 }
 
-// approvePermissionRequest records one person's approval.
-//
-// The API writes the ledger and nothing else: whether the request is now approved
-// is the controller's decision, because the rule that counts approvals is the
-// platform's and the console is not the place to reimplement it. The same person
-// approving twice is refused, and so is the requester: a request signed off by
-// the session that asked for it is not a second opinion.
+var errHiddenReadRequest = errors.New("the permission request was not found")
+
 func (h *Handler) approvePermissionRequest(c *gin.Context) {
 	h.decidePermissionRequest(c, true)
 }
@@ -1086,26 +1051,18 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 		return
 	}
 	namespace, name := c.Param("namespace"), c.Param("name")
-
-	if !authorizeNow(c, constants.LocalCluster, user, constants.UpdateVerb, namespace, "permissionrequests", "status") {
-		return
+	var escalate bool
+	if approve {
+		var body struct {
+			Escalate bool `json:"escalate"`
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 8192))
+		if err != nil || (len(data) > 0 && json.Unmarshal(data, &body) != nil) {
+			fail(c, http.StatusBadRequest, "invalid permission decision")
+			return
+		}
+		escalate = body.Escalate
 	}
-
-	// Recording a decision is not the same permission as granting what it asks
-	// for. RBAC on the request object only says a person may edit its status; the
-	// ledger is what turns that edit into an authorization, so the caller has to
-	// be somebody who could write that authorization themselves. Without this
-	// check a reviewer bound anywhere could approve a request reaching a tenant
-	// they have no authority in.
-	request, found := readPermissionRequest(c, namespace, name)
-	if !found {
-		return
-	}
-	if can, why := grantsRequest(c.Request.Context(), user, request); !can {
-		fail(c, http.StatusForbidden, "%s", why)
-		return
-	}
-
 	reason := ""
 	if !approve {
 		var err error
@@ -1128,37 +1085,52 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 		if err := cli.Direct().Get(c.Request.Context(), clientKey(namespace, name), latest); err != nil {
 			return err
 		}
+		owner, visible, _ := readAudience(c.Request.Context(), user, latest)
+		if !visible {
+			return errHiddenReadRequest
+		}
 		if latest.Status.Phase != "" && latest.Status.Phase != appv1.PermissionRequestPhasePending {
-			return &decisionConflict{reason: fmt.Sprintf("the request is %s, and a decided request is not decided again", latest.Status.Phase)}
+			return &decisionConflict{reason: "the permission request has already been decided"}
 		}
-
-		requester := latest.Status.Requester
-		if requester == "" {
-			requester = requesterOf(c, latest)
+		if deadline := requestregistry.PermissionRequestDeadline(latest); deadline != nil && !time.Now().Before(*deadline) {
+			return &decisionConflict{reason: "the permission request has expired"}
 		}
-		if requester == user {
-			return &decisionConflict{reason: "the requester's own approval does not count: this request needs somebody else"}
+		if requestregistry.ReadApproved(latest, latest.Status.Requester) || (owner && requestregistry.ReadEscalated(latest)) {
+			return &decisionConflict{reason: "the decision was already recorded"}
 		}
-		for _, record := range latest.Status.Approvals {
-			if record.User == user {
-				return &decisionConflict{reason: "you have already decided this request"}
+		if !owner && escalate {
+			return &decisionConflict{reason: "only the owner may request escalation"}
+		}
+		if approve {
+			allowed, err := readOwnerAllowed(c.Request.Context(), latest)
+			if err != nil {
+				return &decisionConflict{reason: err.Error()}
+			}
+			switch {
+			case !allowed && !owner:
+				return &decisionConflict{reason: "grant the missing read permissions to the session owner before approving this request"}
+			case !allowed && !escalate:
+				return &decisionConflict{reason: "the owner lacks read access and must explicitly request administrator review"}
+			case allowed && escalate:
+				return &decisionConflict{reason: "the owner already has read access; refresh before approving"}
 			}
 		}
-
-		// The controller may still be processing the timer. Recheck against
-		// the latest record on every conflict retry before writing the ledger.
+		// A slow access check cannot extend the decision window.
 		at := metav1.Now()
 		if deadline := requestregistry.PermissionRequestDeadline(latest); deadline != nil && !at.Time.Before(*deadline) {
 			return &decisionConflict{reason: "the permission request has expired"}
 		}
-		latest.Status.Approvals = append(latest.Status.Approvals, appv1.ApprovalRecord{User: user, At: at})
-		if approve {
-			latest.Status.Requester = requester
-		} else {
+		latest.Status.RequiredApprovers = 1
+		switch {
+		case !approve:
 			latest.Status.Phase = appv1.PermissionRequestPhaseRejected
 			latest.Status.Message = decisionMessage("rejected", user, reason)
+		case owner:
+			requestregistry.RecordReadConsent(latest, user, escalate, at)
+		default:
+			latest.Status.Approvals = []appv1.ApprovalRecord{{User: user, At: at}}
+			latest.Status.Message = "The administrator confirmed the owner's read access."
 		}
-
 		if err := cli.Direct().Status().Update(c.Request.Context(), latest); err != nil {
 			return err
 		}
@@ -1167,6 +1139,10 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 	})
 	if err != nil {
 		var conflict *decisionConflict
+		if errors.Is(err, errHiddenReadRequest) {
+			fail(c, http.StatusNotFound, "%s", err.Error())
+			return
+		}
 		if errors.As(err, &conflict) {
 			fail(c, http.StatusConflict, "%s", conflict.Error())
 			return
@@ -1181,7 +1157,7 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 
 	requestregistry.Notify(name)
 	if approve {
-		c = audit.SetAuditInfo(c, audit.ApprovePermissionRequest, name, nil)
+		c = audit.SetAuditInfo(c, audit.ApprovePermissionRequest, name, gin.H{"escalate": escalate})
 	} else {
 		c = audit.SetAuditInfo(c, audit.RejectPermissionRequest, name, nil)
 	}
@@ -1196,27 +1172,6 @@ type decisionConflict struct {
 }
 
 func (e *decisionConflict) Error() string { return e.reason }
-
-// requesterOf reads who asked, from the session the request names.
-//
-// It is a fallback: the controller records the requester on the status, and this
-// reads it from the session only when a request is decided before the controller
-// has looked at it.
-func requesterOf(c *gin.Context, request *appv1.PermissionRequest) string {
-	cli, err := pivot()
-	if err != nil {
-		return ""
-	}
-	session := &appv1.AgentSession{}
-	key := clientKey(request.Spec.SessionRef.Namespace, request.Spec.SessionRef.Name)
-	if err := cli.Direct().Get(c.Request.Context(), key, session); err != nil {
-		return ""
-	}
-	if request.Spec.SessionRef.UID != "" && string(session.UID) != request.Spec.SessionRef.UID {
-		return ""
-	}
-	return session.Spec.Owner.User
-}
 
 // readPermissionRequest reads one request and answers the call when it is not
 // there.
@@ -1239,11 +1194,6 @@ func readPermissionRequest(c *gin.Context, namespace, name string) (*appv1.Permi
 }
 
 // resolvePermissionRequest previews what approving one request would grant.
-//
-// The preview is part of reading the request, not of deciding it: a platform
-// administrator routing a stuck request needs the size of what it asks for
-// before they know who to route it to. It is therefore gated by the same rule as
-// the detail answer rather than by the decision rule.
 func (h *Handler) resolvePermissionRequest(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -1255,16 +1205,15 @@ func (h *Handler) resolvePermissionRequest(c *gin.Context) {
 	if !found {
 		return
 	}
-	if access, _ := visibilityOf(c.Request.Context(), user, request); access == VisibilityNone {
-		if !authorizeNow(c, constants.LocalCluster, user, constants.GetVerb, namespace, "permissionrequests", "") {
-			return
-		}
+	if _, visible, _ := readAudience(c.Request.Context(), user, request); !visible {
+		fail(c, http.StatusNotFound, "the permission request was not found")
+		return
 	}
 
 	// The preview is asked about the scope the request names, and it needs the
 	// tools as well: a scope without its tools is a different question from the
 	// one the approver is really answering.
-	preview, err := previewOf(c, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target, previewMeta{
+	preview, err := previewOf(c, user, request.Spec.SessionRef, request.Spec.Namespaces, request.Spec.Target, previewMeta{
 		Tools:  request.Spec.Tools,
 		TTL:    request.Spec.TTL,
 		Source: appv1.PermissionSourceRequest,

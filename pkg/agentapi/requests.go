@@ -201,7 +201,7 @@ func WaitingOnFor(kind RequestKind, phase string) []string {
 
 	switch kind {
 	case RequestKindPermission:
-		return []string{"reviewer"}
+		return []string{"owner"}
 	case RequestKindChange:
 		if phase == "Accepted" {
 			return []string{"lander"}

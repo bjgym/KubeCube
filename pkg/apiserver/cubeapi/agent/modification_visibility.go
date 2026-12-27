@@ -40,7 +40,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
-	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 )
 
 // modificationView is one request as a human caller may see it. Every verdict
@@ -88,42 +88,33 @@ func hasModificationAction(view *modificationView, action string) bool {
 	return false
 }
 
-// modificationViewer is the caller's relationship to one request. Visibility
-// and decision eligibility both derive from it, so a reader and a decider
-// cannot be told different things about who the caller is.
-type modificationViewer struct {
-	isOwner    bool
-	isPlatform bool
-	governs    bool
-	scope      modificationTargetScope
-	scopeErr   error
+// An old automatic escalation does not prove that the owner agreed to disclose
+// the request. Such records remain private and may be withdrawn or time out.
+func ownerRequestedAuthority(r *appv1.ModificationRequest) bool {
+	s := &r.Status
+	return s.Owner != "" && s.Escalation != nil && s.Escalation.Reason == modification.OwnerRequested &&
+		s.Consent != nil && s.Consent.Decision == appv1.ConsentDecisionApprove &&
+		s.Consent.User == s.Owner && s.Consent.Digest == r.Spec.RequestDigest && r.Spec.RequestDigest != ""
 }
 
-// canView reports whether the caller has any relation to the request. An
-// unreadable target scope is not a relation unless the caller is the owner.
-func (v modificationViewer) canView() bool {
-	return v.isOwner || (v.scopeErr == nil && (v.isPlatform || v.governs))
-}
-
-func viewerOfModification(ctx context.Context, caller string, request *appv1.ModificationRequest) modificationViewer {
-	viewer := modificationViewer{}
-	if request == nil {
-		return viewer
-	}
-	owner := request.Status.Owner
-	viewer.isOwner = owner != "" && owner == caller
-	user := callerUser(ctx, caller)
-	viewer.isPlatform = user != nil && userv1.IsPlatformAdmin(user)
-	viewer.scope, viewer.scopeErr = targetScopeOfRequest(ctx, request)
-	viewer.governs = viewer.scopeErr == nil && governsModificationTarget(user, viewer.scope)
-	return viewer
-}
-
-// modificationCanView reports whether the caller may read a request at all.
-// It is the visibility relation modificationViewOf applies; the technical
-// details endpoint uses it so it can never be broader than the detail endpoint.
+// The list, detail, technical snapshot and decision endpoints share the same
+// visibility boundary. An administrator must also hold the target operation.
 func modificationCanView(ctx context.Context, caller string, request *appv1.ModificationRequest) bool {
-	return viewerOfModification(ctx, caller, request).canView()
+	if request == nil || caller == "" {
+		return false
+	}
+	if request.Status.Owner == caller {
+		return true
+	}
+	if !ownerRequestedAuthority(request) {
+		return false
+	}
+	scope, err := targetScopeOfRequest(ctx, request)
+	if err != nil {
+		return false
+	}
+	eligible, _ := authorityForRequest(ctx, callerUser(ctx, caller), request, scope)
+	return eligible
 }
 
 // modificationViewOf answers whether a caller may see a request, and what they
@@ -135,15 +126,11 @@ func modificationViewOf(ctx context.Context, caller string, request *appv1.Modif
 		Access:             "readonly",
 		RemainingApprovals: remainingAuthorityApprovals(request),
 	}
-	viewer := viewerOfModification(ctx, caller, request)
-	isOwner, isPlatform := viewer.isOwner, viewer.isPlatform
-	scope, scopeErr := viewer.scope, viewer.scopeErr
-	scopeKnown := scopeErr == nil
-	governs := viewer.governs
-	related := isOwner || isPlatform || governs
-	if !related {
+	if !modificationCanView(ctx, caller, request) {
 		return view, false
 	}
+	isOwner := request.Status.Owner == caller
+	scope, scopeErr := targetScopeOfRequest(ctx, request)
 	view.Tenant = scope.Tenant
 	view.Project = scope.Project
 	if scope.PlatformOwned {
@@ -152,79 +139,52 @@ func modificationViewOf(ctx context.Context, caller string, request *appv1.Modif
 	}
 
 	phase := request.Status.Phase
-	terminal := phase == appv1.ModificationRequestPhaseApplied ||
-		phase == appv1.ModificationRequestPhaseRejected ||
-		phase == appv1.ModificationRequestPhaseTimedOut ||
-		phase == appv1.ModificationRequestPhaseCancelled ||
-		phase == appv1.ModificationRequestPhaseFailed ||
-		phase == appv1.ModificationRequestPhaseUnknown
-
-	// Live RBAC is needed for every decision, including execution eligibility.
-	liveAllowed := false
-	liveReason := ""
-	if !terminal && phase != appv1.ModificationRequestPhaseExecuting && scopeKnown {
-		allowed, err := targetRBAC(ctx, request.Spec.Target.Cluster, caller, request.Spec.Operation.Tool, request.Spec.Target.Kind, request.Spec.Target.Namespace)
-		if err != nil {
-			liveReason = "the target RBAC could not be checked: " + err.Error()
-		} else if !allowed {
-			liveReason = "you do not hold live modification RBAC for this exact operation"
+	if scopeErr != nil || decisionDeadlineIsPast(request.Status.DecisionDeadline) &&
+		(phase == appv1.ModificationRequestPhasePendingUser || phase == appv1.ModificationRequestPhasePendingAuthority) {
+		if scopeErr != nil {
+			view.Why = "the target scope could not be read: " + scopeErr.Error()
 		} else {
-			liveAllowed = true
+			view.Why = "the decision deadline passed"
 		}
-	} else if scopeErr != nil {
-		liveReason = "the target scope could not be read: " + scopeErr.Error()
-	}
-
-	authorityEligible := governs && liveAllowed
-	ownerEligible := isOwner && liveAllowed
-
-	if scopeErr != nil {
-		view.Why = liveReason
-		if isOwner {
-			return view, true
-		}
-		return view, false
+		return view, isOwner
 	}
 
 	switch phase {
 	case appv1.ModificationRequestPhasePendingUser:
-		if isOwner {
-			view.Actions = append(view.Actions, "consent", "reject")
-			view.Decidable = true
-			view.WillExecute = ownerEligible && remainingAuthorityApprovals(request) <= 1
-		} else {
-			view.Why = "waiting for the session owner's consent"
-			if governs && !liveAllowed {
-				view.Why = liveReason
-			}
+		if !isOwner {
+			return view, false
 		}
-		view.CanCancel = isOwner
+		view.CanCancel = true
+		allowed, err := requestTargetRBAC(ctx, request, caller)
+		switch {
+		case request.Status.RequiredAuthorityApprovers != 1:
+			view.Why = "this request uses a previous approval policy; withdraw and resubmit it"
+		case err != nil:
+			view.Why = "the target RBAC could not be checked: " + err.Error()
+		case allowed:
+			view.Actions = append(view.Actions, "consent")
+			view.WillExecute = true
+		default:
+			view.Actions = append(view.Actions, "escalate")
+			view.Why = "you may ask a target administrator to execute this operation once"
+		}
+		view.Actions = append(view.Actions, "reject")
+		view.Decidable = true
 
 	case appv1.ModificationRequestPhasePendingAuthority:
-		remaining := remainingAuthorityApprovals(request)
-		alreadyApproved := userAlreadyInApprovals(request, caller)
 		switch {
-		case authorityEligible && !alreadyApproved:
+		case isOwner:
+			view.CanCancel = true
+			view.Why = "waiting for a target authority administrator to decide"
+			if !ownerRequestedAuthority(request) {
+				view.Why = "this request uses a previous approval policy; withdraw and resubmit it"
+			}
+		case userAlreadyInApprovals(request, caller):
+			view.Why = "you have already approved this request"
+		default:
 			view.Actions = append(view.Actions, "approve", "reject")
 			view.Decidable = true
-			view.WillExecute = remaining <= 1
-			view.CanCancel = true
-		case authorityEligible && alreadyApproved:
-			view.Why = "you have already approved this request; waiting for other approvers"
-		case governs && !liveAllowed:
-			if liveReason != "" {
-				view.Why = liveReason
-			} else {
-				view.Why = "you do not hold the live modification RBAC for this exact operation"
-			}
-		case isPlatform && !scope.PlatformOwned:
-			view.Why = "platform administrators are read-only for tenant-targeted modification requests"
-		case isOwner:
-			view.Why = "waiting for a target authority administrator to decide"
-		default:
-			view.Why = "waiting for target authority approval"
-		}
-		if isOwner {
+			view.WillExecute = view.RemainingApprovals <= 1
 			view.CanCancel = true
 		}
 

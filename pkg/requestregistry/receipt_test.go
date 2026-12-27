@@ -55,11 +55,27 @@ func TestPermissionReceiptDefaultsToPending(t *testing.T) {
 	if receipt.NextAction != agentapi.ActionAwait {
 		t.Errorf("next action = %q, want await", receipt.NextAction)
 	}
-	if len(receipt.WaitingOn) != 1 || receipt.WaitingOn[0] != "reviewer" {
-		t.Errorf("waitingOn = %v, want a reviewer", receipt.WaitingOn)
+	if len(receipt.WaitingOn) != 1 || receipt.WaitingOn[0] != "owner" {
+		t.Errorf("waitingOn = %v, want the owner", receipt.WaitingOn)
 	}
 	if receipt.RetryAfterSeconds == nil || *receipt.RetryAfterSeconds != RetryAfterSeconds {
 		t.Errorf("retryAfterSeconds = %v, want %d", receipt.RetryAfterSeconds, RetryAfterSeconds)
+	}
+}
+
+func TestPermissionReceiptRoutesOnlyExplicitEscalation(t *testing.T) {
+	r := &appv1.PermissionRequest{}
+	RecordReadConsent(r, "alice", true, metav1.Now())
+	if got := ReceiptOfPermissionRequest(r).WaitingOn; len(got) != 1 || got[0] != "reviewer" {
+		t.Fatalf("escalation waits on %v", got)
+	}
+	r.Status.Approvals = []appv1.ApprovalRecord{{User: "bob", At: metav1.Now()}}
+	if got := ReceiptOfPermissionRequest(r).WaitingOn; len(got) != 1 || got[0] != "platform" {
+		t.Fatalf("approved record waits on %v", got)
+	}
+	r.Status.Approvals[0].User = "alice"
+	if ReadApproved(r, "alice") {
+		t.Fatal("owner cannot provide the administrator decision")
 	}
 }
 

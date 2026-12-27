@@ -62,8 +62,11 @@ type ModificationImpact struct {
 	Name       string
 	UID        string
 
-	// Exists is false for a create. It changes the RBAC verb an apply needs.
 	Exists bool
+
+	// ReviewRequest distinguishes a typed submission from a direct write.
+	// Only a submission may wait for owner-directed escalation after RBAC denial.
+	ReviewRequest bool
 
 	// Incomplete says the caller could not identify every effect of the write.
 	// The shared decision then requires a change request rather than guessing.
@@ -295,7 +298,7 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 					return nil, fmt.Errorf("reading the default-approved target: %w", err)
 				}
 			}
-			match, err := resolveDefaultApproval(ctx, session, tool, &target, object, resolution)
+			match, err := resolveDefaultApproval(ctx, session, tool, &target, object, resolution, impact.ReviewRequest)
 			if err != nil {
 				status := 0
 				var failure *modificationFailure
@@ -326,6 +329,12 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 		return nil, fmt.Errorf("checking the session owner's live RBAC: %w", err)
 	}
 	if !allowed {
+		if impact.ReviewRequest && modification.IsRequestTool(tool) {
+			result.Action = appv1.ApprovalActionManual
+			result.Source = "rbac"
+			result.Reason = "the owner must decide whether to request a target administrator's approval"
+			return result, nil
+		}
 		return &SessionModificationDecision{
 			Action:     appv1.ApprovalActionDeny,
 			Reason:     fmt.Sprintf("the session owner %s no longer holds live modification RBAC for this operation", owner),
@@ -469,7 +478,7 @@ func targetObjectMatches(object appv1.TargetObject, impact ModificationImpact) b
 // kind is checked against its real resource name.
 func authorizeModificationImpactRBAC(ctx context.Context, cluster, user string, impact ModificationImpact, tool appv1.ToolName) (bool, error) {
 	if modification.IsRequestTool(tool) {
-		return targetRBAC(ctx, cluster, user, tool, impact.Kind, impact.Namespace)
+		return namedTargetRBAC(ctx, cluster, user, tool, impact.Kind, impact.Namespace, impact.Name)
 	}
 	gv, err := schema.ParseGroupVersion(impact.APIVersion)
 	if err != nil {

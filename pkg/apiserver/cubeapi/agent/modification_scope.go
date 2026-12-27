@@ -186,42 +186,34 @@ func loadModificationPolicies(ctx context.Context) ([]appv1.ModificationApproval
 	return list.Items, nil
 }
 
-// authorizeModificationRBAC is the live member RBAC check for one exact tool
-// action. It is a variable so unit tests can supply the member's authorizer.
+// The same member access review serves the owner and an explicitly selected
+// target administrator. Tests replace only the review, not the verb mapping.
+var reviewModificationAction = reviewOwnerAction
+
 var authorizeModificationRBAC = func(ctx context.Context, cluster, user, verb, group, version, resource, subresource, namespace string) (bool, error) {
-	if user == "" {
-		return false, fmt.Errorf("no user was given")
-	}
-	cli := cubeclients.Interface().Kubernetes(cluster)
-	if cli == nil || cli.ClientSet() == nil {
-		return false, fmt.Errorf("the cluster %q has no client set", cluster)
-	}
-	review := &authorizationv1.SubjectAccessReview{
-		Spec: authorizationv1.SubjectAccessReviewSpec{
-			User: user,
-			ResourceAttributes: &authorizationv1.ResourceAttributes{
-				Namespace:   namespace,
-				Verb:        verb,
-				Group:       group,
-				Version:     version,
-				Resource:    resource,
-				Subresource: subresource,
-			},
-		},
-	}
-	result, err := cli.ClientSet().AuthorizationV1().SubjectAccessReviews().Create(ctx, review, metav1.CreateOptions{})
-	if err != nil {
-		return false, err
-	}
-	return result.Status.Allowed, nil
+	return reviewModificationAction(ctx, cluster, user, authorizationv1.ResourceAttributes{
+		Namespace: namespace, Verb: verb, Group: group, Version: version, Resource: resource, Subresource: subresource,
+	})
 }
 
 func targetRBAC(ctx context.Context, cluster, user string, tool appv1.ToolName, kind, namespace string) (bool, error) {
+	return namedTargetRBAC(ctx, cluster, user, tool, kind, namespace, "")
+}
+
+func namedTargetRBAC(ctx context.Context, cluster, user string, tool appv1.ToolName, kind, namespace, name string) (bool, error) {
 	verb, resource, subresource, err := modification.RBACAction(tool, kind)
 	if err != nil {
 		return false, err
 	}
-	return authorizeModificationRBAC(ctx, cluster, user, verb, modificationTargetGroup, modificationTargetVersion, resource, subresource, namespace)
+	// Kubernetes authorizes create on the collection. Patch and delete can be
+	// restricted by resourceNames, so check the exact pinned object.
+	if verb == constants.CreateVerb {
+		name = ""
+	}
+	return reviewModificationAction(ctx, cluster, user, authorizationv1.ResourceAttributes{
+		Namespace: namespace, Verb: verb, Group: modificationTargetGroup, Version: modificationTargetVersion,
+		Resource: resource, Subresource: subresource, Name: name,
+	})
 }
 
 // targetReadRBAC is the live member read check for one target kind and
@@ -229,12 +221,14 @@ func targetRBAC(ctx context.Context, cluster, user string, tool appv1.ToolName, 
 // object the snapshot describes must be readable by that person, regardless of
 // the modification tool's write verb. It is separate from targetRBAC and never
 // weakens the operation-verb check.
-func targetReadRBAC(ctx context.Context, cluster, user, kind, namespace string) (bool, error) {
+func targetReadRBAC(ctx context.Context, cluster, user, kind, namespace, name string) (bool, error) {
 	gvr, err := modification.ResourceForKind(kind)
 	if err != nil {
 		return false, err
 	}
-	return authorizeModificationRBAC(ctx, cluster, user, constants.GetVerb, gvr.Group, gvr.Version, gvr.Resource, "", namespace)
+	return reviewModificationAction(ctx, cluster, user, authorizationv1.ResourceAttributes{
+		Namespace: namespace, Verb: constants.GetVerb, Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Name: name,
+	})
 }
 
 const (
@@ -275,9 +269,8 @@ func governsModificationTarget(user *userv1.User, scope modificationTargetScope)
 	return false
 }
 
-// authorityForRequest checks the full authority rule: governance AND live RBAC
-// for the exact operation. The owner's own consent may count with only live
-// RBAC, which callers handle separately.
+// authorityForRequest checks both governance and current target RBAC. The owner
+// confirms private requests through the consent endpoint, never as an admin.
 func authorityForRequest(ctx context.Context, user *userv1.User, request *appv1.ModificationRequest, scope modificationTargetScope) (bool, string) {
 	if user == nil {
 		return false, "the caller is not a platform user"
@@ -288,7 +281,7 @@ func authorityForRequest(ctx context.Context, user *userv1.User, request *appv1.
 		}
 		return false, fmt.Sprintf("the target namespace %s belongs to no scope you govern", request.Spec.Target.Namespace)
 	}
-	allowed, err := targetRBAC(ctx, request.Spec.Target.Cluster, user.Name, request.Spec.Operation.Tool, request.Spec.Target.Kind, request.Spec.Target.Namespace)
+	allowed, err := requestTargetRBAC(ctx, request, user.Name)
 	if err != nil {
 		return false, fmt.Sprintf("the target RBAC could not be checked: %v", err)
 	}
@@ -298,15 +291,9 @@ func authorityForRequest(ctx context.Context, user *userv1.User, request *appv1.
 	return true, ""
 }
 
-func ownerCanExecute(ctx context.Context, request *appv1.ModificationRequest, owner string) (bool, string) {
-	allowed, err := targetRBAC(ctx, request.Spec.Target.Cluster, owner, request.Spec.Operation.Tool, request.Spec.Target.Kind, request.Spec.Target.Namespace)
-	if err != nil {
-		return false, fmt.Sprintf("the target RBAC could not be checked: %v", err)
-	}
-	if !allowed {
-		return false, "the session owner does not hold the live modification RBAC for this operation"
-	}
-	return true, ""
+func requestTargetRBAC(ctx context.Context, request *appv1.ModificationRequest, caller string) (bool, error) {
+	t := request.Spec.Target
+	return namedTargetRBAC(ctx, t.Cluster, caller, request.Spec.Operation.Tool, t.Kind, t.Namespace, t.Name)
 }
 
 func targetScopeOfRequest(ctx context.Context, request *appv1.ModificationRequest) (modificationTargetScope, error) {

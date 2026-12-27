@@ -486,7 +486,7 @@ func (h *Handler) resolveAgentPermission(c *gin.Context) {
 		return
 	}
 
-	computed, err := previewOf(c, *object.Spec.SessionRef, object.Spec.Namespaces, object.Spec.Target, previewMeta{
+	computed, err := previewOf(c, user, *object.Spec.SessionRef, object.Spec.Namespaces, object.Spec.Target, previewMeta{
 		Tools:   object.Spec.Tools,
 		TTL:     object.Spec.TTL,
 		Source:  object.Spec.Source,
@@ -609,13 +609,14 @@ const (
 )
 
 // previewOf reads what one scope reaches, on behalf of the session it belongs to.
-func previewOf(c *gin.Context, ref appv1.ObjectRef, namespaces []string, target appv1.PermissionTarget, meta previewMeta) (scopePreview, error) {
+func previewOf(c *gin.Context, viewer string, ref appv1.ObjectRef, namespaces []string, target appv1.PermissionTarget, meta previewMeta) (scopePreview, error) {
 	session, err := sessionOfRef(c.Request.Context(), ref)
 	if err != nil {
 		return scopePreview{}, err
 	}
 
-	access, err := memberAccessFor(sessionScopeCluster(session), session.Spec.Owner.User, string(session.UID))
+	// A preview may include object names. Read them under the viewer's access.
+	access, err := memberAccessFor(sessionScopeCluster(session), viewer, string(session.UID))
 	if err != nil {
 		return scopePreview{}, err
 	}

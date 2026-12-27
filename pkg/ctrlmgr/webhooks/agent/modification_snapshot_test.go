@@ -41,7 +41,7 @@ import (
 // binding it into the request digest, so a later writer cannot point the
 // reference at another ConfigMap while keeping the stored digest.
 func TestValidateModificationRequestWithSnapshotRef(t *testing.T) {
-	request := validModificationRequest(appv1.EnvironmentProd, 2)
+	request := validModificationRequest(appv1.EnvironmentProd, 1)
 	request.Spec.Preview.SnapshotRef = &appv1.ObjectRef{
 		Namespace: request.Namespace,
 		Name:      modification.SnapshotConfigMapName(request.Name),

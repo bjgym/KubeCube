@@ -32,6 +32,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	userinfo "k8s.io/apiserver/pkg/authentication/user"
@@ -42,24 +43,19 @@ import (
 	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/requestregistry"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 // Visibility is how one person stands in relation to one permission request.
 //
-// The console needs three answers, not two. "Can I decide this?" and "Can I see
-// this at all?" are different questions, and a platform administrator who can see
-// that a tenant's request is stuck is useful while still being the wrong person to
-// approve it. Collapsing the two is what made the previous list refuse platform
-// administrators with a 403 on the whole page.
+// A private request is visible only to its owner until explicit escalation.
 type Visibility int
 
 const (
 	// VisibilityNone means the caller has no business with this request.
 	VisibilityNone Visibility = iota
-	// VisibilityReadOnly means the caller may see the request but must not decide
-	// it: a platform administrator's view, or the owner watching their own
-	// session's request progress.
+	// VisibilityReadOnly allows viewing a request without deciding it.
 	VisibilityReadOnly
 	// VisibilityDecide means the caller may record an approval or a rejection.
 	VisibilityDecide
@@ -78,15 +74,15 @@ func (v Visibility) String() string {
 	}
 }
 
-// requestView is one request as a caller may see it: the object, how they stand
-// in relation to it, and the tenant it belongs to, which is the fact a platform
-// administrator needs in order to route it to somebody who can decide it.
+// requestView gives the console an explicit action for this user.
 type requestView struct {
-	Request   appv1.PermissionRequest `json:"request"`
-	Access    string                  `json:"access"`
-	Tenant    string                  `json:"tenant,omitempty"`
-	Decidable bool                    `json:"decidable"`
-	Why       string                  `json:"why,omitempty"`
+	Escalated      bool                    `json:"escalated"`
+	DecisionAction string                  `json:"decisionAction"`
+	Request        appv1.PermissionRequest `json:"request"`
+	Access         string                  `json:"access"`
+	Tenant         string                  `json:"tenant,omitempty"`
+	Decidable      bool                    `json:"decidable"`
+	Why            string                  `json:"why,omitempty"`
 }
 
 // grantScopeOf reads the scope one request asks for.
@@ -126,7 +122,7 @@ func grantScopeOf(request *appv1.PermissionRequest) (permission.Scope, error) {
 //     holds and what an unrelated caller does not, so it is the one the ledger
 //     write needs; asking for `create` on `agentpermissions` instead would
 //     require a permission the reviewer role deliberately does not carry.
-func grantsRequest(ctx context.Context, caller string, request *appv1.PermissionRequest) (bool, string) {
+func grantsRequest(ctx context.Context, caller, cluster string, request *appv1.PermissionRequest) (bool, string) {
 	namespaces := request.Spec.Namespaces
 	if len(namespaces) == 0 {
 		// A request that names no namespace would be granted over nothing, and the
@@ -147,7 +143,7 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 	}
 
 	for _, namespace := range namespaces {
-		if !holdsGovernance(ctx, caller, namespace) {
+		if !holdsGovernance(ctx, caller, cluster, namespace) {
 			return false, fmt.Sprintf("the namespace %s belongs to no scope you administer: a request is decided by the tenant or project it reaches into", namespace)
 		}
 
@@ -161,11 +157,19 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 			Subresource:     "status",
 			ResourceRequest: true,
 		}
-		if err := checkAuthorize(ctx, constants.LocalCluster, caller, attrs); err != nil {
+		if err := checkAuthorize(ctx, cluster, caller, attrs); err != nil {
 			return false, fmt.Sprintf("you cannot record a decision in %s: %v", namespace, err)
 		}
 	}
 
+	ledger := &authorizer.AttributesRecord{
+		User: &userinfo.DefaultInfo{Name: caller}, Verb: constants.UpdateVerb,
+		Namespace: request.Namespace, Name: request.Name, APIGroup: appGroupVersion.Group,
+		APIVersion: appGroupVersion.Version, Resource: "permissionrequests", Subresource: "status", ResourceRequest: true,
+	}
+	if err := checkAuthorize(ctx, constants.LocalCluster, caller, ledger); err != nil {
+		return false, "the caller cannot record decisions in the request namespace"
+	}
 	return true, ""
 }
 
@@ -190,13 +194,17 @@ func grantsRequest(ctx context.Context, caller string, request *appv1.Permission
 // whole platform's queue, and there is no tenant to match against. The narrowing
 // holds in the other direction, because a reviewer bound to one tenant keeps
 // deciding only that tenant's requests.
-func holdsGovernance(ctx context.Context, caller, namespace string) bool {
+func holdsGovernance(ctx context.Context, caller, cluster, namespace string) bool {
 	user := callerUser(ctx, caller)
 	if user == nil {
 		return false
 	}
 
-	tenant, project := scopeOfNamespace(ctx, namespace)
+	scope, err := memberScope(ctx, cluster, namespace)
+	if err != nil {
+		return false
+	}
+	tenant, project := scope.Tenant, scope.Project
 	if tenant == "" && project == "" {
 		// A namespace the platform does not own has no tenant to decide for it; the
 		// request is not one this rule can place, so it is not decidable by this
@@ -225,21 +233,6 @@ func holdsGovernance(ctx context.Context, caller, namespace string) bool {
 	}
 
 	return false
-}
-
-// scopeOfNamespace reads the tenant and the project a namespace belongs to.
-func scopeOfNamespace(ctx context.Context, namespace string) (tenant, project string) {
-	cli, err := pivot()
-	if err != nil {
-		return "", ""
-	}
-	ns := &corev1.Namespace{}
-	if err := cli.Cache().Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil {
-		return "", ""
-	}
-	tenant, _ = ownership.TenantOf(ns)
-	project, _ = ownership.ProjectOf(ns)
-	return tenant, project
 }
 
 // submittableTools is the subset of the requested tools an authorization may
@@ -303,20 +296,7 @@ func tenantOfRequest(ctx context.Context, request *appv1.PermissionRequest) stri
 	return tenant
 }
 
-// isPlatformAdmin answers whether the caller is a platform administrator.
-func isPlatformAdmin(ctx context.Context, caller string) bool {
-	user := callerUser(ctx, caller)
-	if user == nil {
-		return false
-	}
-	return userv1.IsPlatformAdmin(user)
-}
-
-// ownsRequest answers whether the caller owns the session that filed the request.
-//
-// The owner is the person the AI acts for, so the request's progress is theirs to
-// watch. It is deliberately not "may decide": the owner approving their own
-// request is the recursion the ledger rule exists to prevent.
+// ownsRequest checks the owner of the exact session that filed the request.
 func ownsRequest(ctx context.Context, caller string, request *appv1.PermissionRequest) bool {
 	cli, err := pivot()
 	if err != nil {
@@ -335,30 +315,103 @@ func ownsRequest(ctx context.Context, caller string, request *appv1.PermissionRe
 	return session.Spec.Owner.User == caller
 }
 
-// visibilityOf answers how one caller stands in relation to one request.
-//
-// The rule, strongest answer first:
-//
-//  1. a caller who may grant the requested scope may decide it;
-//  2. a platform administrator may see it — every request is stuck somewhere
-//     until somebody decides it, and the platform's operator is the person who
-//     has to know that — but deciding stays with the tenant;
-//  3. the session's owner may watch their own request progress;
-//  4. everybody else may not see it at all.
-func visibilityOf(ctx context.Context, caller string, request *appv1.PermissionRequest) (Visibility, string) {
-	can, why := grantsRequest(ctx, caller, request)
-	if can {
-		return VisibilityDecide, ""
-	}
+const (
+	readNone     = "none"
+	readApprove  = "approve"
+	readEscalate = "escalate"
+	readReview   = "review"
+)
 
-	// A request nobody could ever decide is not made decidable just because the
-	// caller happens to be an administrator; the reason travels with the row so
-	// the console can explain why it cannot be decided.
-	if isPlatformAdmin(ctx, caller) {
-		return VisibilityReadOnly, why
+var checkReadAccess = ownerCanReadRequest
+
+// A private request cannot be opened using generic permissionrequests RBAC.
+// The session reference includes its UID to prevent transfer across recreation.
+func readAudience(ctx context.Context, caller string, r *appv1.PermissionRequest) (owner bool, visible bool, why string) {
+	if caller == "" || r.Spec.SessionRef.UID == "" || r.Spec.SessionRef.Namespace != r.Namespace {
+		return false, false, "invalid session reference"
 	}
-	if ownsRequest(ctx, caller, request) {
-		return VisibilityReadOnly, why
+	if ownsRequest(ctx, caller, r) {
+		return true, true, ""
 	}
-	return VisibilityNone, why
+	if !requestregistry.ReadEscalated(r) || caller == r.Status.Requester {
+		return false, false, "only the session owner may see this request"
+	}
+	session, err := sessionOfRef(ctx, r.Spec.SessionRef)
+	if err != nil || session.Spec.Owner.User != r.Status.Requester {
+		return false, false, "the session identity changed"
+	}
+	if can, reason := grantsRequest(ctx, caller, sessionScopeCluster(session), r); !can {
+		return false, false, reason
+	}
+	return false, true, ""
+}
+
+// The owner must explicitly choose escalation. A failure to evaluate access
+// (for example an unavailable cluster) is never an instruction to share.
+func readOwnerAllowed(ctx context.Context, r *appv1.PermissionRequest) (bool, error) {
+	session, err := sessionOfRef(ctx, r.Spec.SessionRef)
+	if err != nil {
+		return false, err
+	}
+	if session.DeletionTimestamp != nil || session.Status.Phase != appv1.SessionPhaseReady || session.Status.ExpiresAt == nil || !time.Now().Before(session.Status.ExpiresAt.Time) ||
+		session.Spec.Owner.User == "" || (r.Status.Requester != "" && r.Status.Requester != session.Spec.Owner.User) {
+		return false, fmt.Errorf("the session owner or lifetime has changed")
+	}
+	if !sessionHasTool(*session, appv1.ToolRequestPermission) {
+		return false, fmt.Errorf("the session can no longer request permission")
+	}
+	for _, t := range r.Spec.Tools {
+		if !sessionHasTool(*session, t) || !permission.IsAuthorizable(t) {
+			return false, fmt.Errorf("the requested tool %s is no longer available", t)
+		}
+	}
+	if err := validatePermissionRequestBoundary(ctx, session, &permissionRequestSubmission{
+		Namespaces: r.Spec.Namespaces, Target: r.Spec.Target, Tools: r.Spec.Tools,
+	}); err != nil {
+		return false, err
+	}
+	return checkReadAccess(ctx, session, r)
+}
+
+func readRequestView(ctx context.Context, caller string, request *appv1.PermissionRequest) requestView {
+	owner, visible, why := readAudience(ctx, caller, request)
+	view := requestView{Access: VisibilityNone.String(), DecisionAction: readNone, Why: why}
+	if !visible {
+		return view
+	}
+	view.Request = *request
+	view.Escalated = requestregistry.ReadEscalated(request)
+	view.Tenant = tenantOfRequest(ctx, request)
+	view.Access = VisibilityReadOnly.String()
+	if request.Status.Phase != "" && request.Status.Phase != appv1.PermissionRequestPhasePending {
+		return view
+	}
+	if deadline := requestregistry.PermissionRequestDeadline(request); deadline != nil && !time.Now().Before(*deadline) {
+		view.Why = "the permission request has expired"
+		return view
+	}
+	if requestregistry.ReadApproved(request, request.Status.Requester) {
+		view.Why = "the authorization is being prepared"
+		return view
+	}
+	if owner {
+		if requestregistry.ReadEscalated(request) {
+			view.Why = "the owner requested a review by an administrator"
+			return view
+		}
+		allowed, err := readOwnerAllowed(ctx, request)
+		if err != nil {
+			view.Why = err.Error()
+			return view
+		}
+		view.DecisionAction = readApprove
+		if !allowed {
+			view.DecisionAction = readEscalate
+		}
+	} else {
+		view.DecisionAction = readReview
+	}
+	view.Access = VisibilityDecide.String()
+	view.Decidable = true
+	return view
 }

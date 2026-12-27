@@ -99,15 +99,16 @@ func requestImpact(tool appv1.ToolName, t appv1.ModificationTarget, obj *unstruc
 	return ModificationImpact{
 		Operation: appv1.ApprovalOperation(modification.NormalizeOperation(string(tool))), Tool: tool,
 		Cluster: t.Cluster, APIVersion: t.APIVersion, Kind: t.Kind, Namespace: t.Namespace, Name: t.Name, UID: t.UID,
-		Exists: tool != appv1.ToolRequestCreateDeployment, Object: obj,
+		Exists: tool != appv1.ToolRequestCreateDeployment, Object: obj, ReviewRequest: true,
 	}
 }
 
-// Recheck all live boundaries after consent. A review cannot be reused after
-// revocation, a policy change, or replacement of a namespace or workload.
-func reviewedTenantObject(ctx context.Context, r *appv1.ModificationRequest) (*unstructured.Unstructured, error) {
+// Recheck the private request before disclosure and again before execution.
+// A review cannot be reused after revocation, a policy change, or replacement
+// of a namespace or workload.
+func reviewedModificationObject(ctx context.Context, r *appv1.ModificationRequest) (*unstructured.Unstructured, error) {
 	ref, tool, t := r.Spec.SessionRef, r.Spec.Operation.Tool, r.Spec.Target
-	if r.Status.DefaultApproval != nil || r.Status.Consent == nil || r.Status.Consent.Decision != appv1.ConsentDecisionApprove ||
+	if r.Spec.RequestDigest == "" || r.Status.DefaultApproval != nil || r.Status.Consent == nil || r.Status.Consent.Decision != appv1.ConsentDecisionApprove ||
 		r.Status.Consent.User != r.Status.Owner || r.Status.Consent.Digest != r.Spec.RequestDigest || decisionDeadlineIsPast(r.Status.DecisionDeadline) {
 		return nil, fmt.Errorf("a current manual owner consent is required")
 	}
@@ -121,11 +122,15 @@ func reviewedTenantObject(ctx context.Context, r *appv1.ModificationRequest) (*u
 	}
 	if string(s.UID) != ref.UID || s.Spec.Owner.User != r.Status.Owner || s.Status.Phase != appv1.SessionPhaseReady ||
 		s.Status.ExpiresAt == nil || !time.Now().Before(s.Status.ExpiresAt.Time) || s.DeletionTimestamp != nil ||
-		!tenantDeploymentTool(s, tool) || !sessionHasTool(*s, tool) {
+		!sessionHasTool(*s, tool) || s.Spec.GroupRef != r.Spec.GroupRef {
 		return nil, fmt.Errorf("the submitting session or its tool authorization is no longer valid")
 	}
-	if err := checkTenantDeploymentScope(ctx, s, t); err != nil {
-		return nil, err
+	if tenantDeploymentTool(s, tool) {
+		if err := checkTenantDeploymentScope(ctx, s, t); err != nil {
+			return nil, err
+		}
+	} else if !s.WantsSandbox() || tool == appv1.ToolRequestCreateDeployment || s.Spec.GroupRef.UID == "" {
+		return nil, fmt.Errorf("the session no longer supports this modification")
 	}
 	ns, err := readMemberNamespace(ctx, t.Cluster, t.Namespace)
 	if err != nil {

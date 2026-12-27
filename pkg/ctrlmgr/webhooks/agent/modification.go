@@ -75,7 +75,7 @@ func validateInitialModificationStatus(request *appv1.ModificationRequest) error
 	// starts with the single execution claim already owned by the session
 	// owner. Every other request starts PendingUser (or Rejected by a policy).
 	if status.Phase == appv1.ModificationRequestPhaseExecuting && status.DefaultApproval != nil {
-		if err := validateModificationFixedStatus(status); err != nil {
+		if err := validateModificationFixedStatus(status, true); err != nil {
 			return err
 		}
 		approval := status.DefaultApproval
@@ -118,7 +118,7 @@ func validateInitialModificationStatus(request *appv1.ModificationRequest) error
 	if phase := status.Phase; phase != appv1.ModificationRequestPhasePendingUser && phase != appv1.ModificationRequestPhaseRejected {
 		return fmt.Errorf("a modification request starts PendingUser (or Rejected by a policy), not %q", phase)
 	}
-	if err := validateModificationFixedStatus(status); err != nil {
+	if err := validateModificationFixedStatus(status, true); err != nil {
 		return err
 	}
 	if status.Phase == appv1.ModificationRequestPhasePendingUser {
@@ -269,7 +269,7 @@ func validateModificationPreview(request *appv1.ModificationRequest) error {
 	return nil
 }
 
-func validateModificationFixedStatus(status *appv1.ModificationRequestStatus) error {
+func validateModificationFixedStatus(status *appv1.ModificationRequestStatus, initial bool) error {
 	if err := validateApprovalSnapshot(status.ApprovalSnapshot, appv1.ApprovalSnapshotKindModificationRequest); err != nil {
 		return err
 	}
@@ -281,11 +281,11 @@ func validateModificationFixedStatus(status *appv1.ModificationRequestStatus) er
 	default:
 		return fmt.Errorf("the modification request environment %q is not prod, staging or dev", status.Environment)
 	}
-	expected := resourcegroup.ApprovalFor(status.Environment).Approvers
-	if expected < 1 {
-		expected = 1
-	}
-	if status.RequiredAuthorityApprovers != expected {
+	expected := resourcegroup.ModificationApprovalFor(status.Environment).Approvers
+	// Legacy production records retain their immutable quorum for withdrawal,
+	// timeout and finishing an execution already claimed before the upgrade.
+	legacy := !initial && status.Environment == appv1.EnvironmentProd && status.RequiredAuthorityApprovers == 2
+	if !legacy && status.RequiredAuthorityApprovers != expected {
 		return fmt.Errorf("the %s environment requires %d authority approver(s), and the request records %d",
 			status.Environment, expected, status.RequiredAuthorityApprovers)
 	}
@@ -359,7 +359,10 @@ func ValidateModificationRequestUpdate(old, current *appv1.ModificationRequest) 
 	if !reflect.DeepEqual(oldStatus.RejectedByPolicy, newStatus.RejectedByPolicy) {
 		return fmt.Errorf("the policy that rejected a modification request cannot change")
 	}
-	if err := validateModificationFixedStatus(newStatus); err != nil {
+	if !reflect.DeepEqual(oldStatus.ApprovalSnapshot, newStatus.ApprovalSnapshot) {
+		return fmt.Errorf("the modification approval snapshot cannot change")
+	}
+	if err := validateModificationFixedStatus(newStatus, false); err != nil {
 		return err
 	}
 	if err := validateModificationLedger(oldStatus, newStatus, current.Spec.RequestDigest); err != nil {
@@ -568,8 +571,9 @@ func validateModificationState(old, current *appv1.ModificationRequestStatus) er
 		if current.Execution != nil || current.RejectedByPolicy != nil {
 			return fmt.Errorf("a PendingAuthority request has no execution or policy rejection")
 		}
-		if oldPhase == appv1.ModificationRequestPhasePendingUser && current.Escalation.Reason != "InsufficientAuthority" && current.Escalation.Reason != "QuorumNotMet" {
-			return fmt.Errorf("the escalation reason %q is not a known owner-consent escalation", current.Escalation.Reason)
+		if current.Escalation.Reason != modification.OwnerRequested || len(current.Approvals) != 0 ||
+			current.RequiredAuthorityApprovers != 1 || current.Consent.User != current.Owner {
+			return fmt.Errorf("only explicit owner consent may send a request to a target administrator")
 		}
 	case appv1.ModificationRequestPhaseExecuting:
 		if auto {
@@ -600,6 +604,14 @@ func validateModificationState(old, current *appv1.ModificationRequestStatus) er
 					return fmt.Errorf("the final approval and the execution claim are one transition with exactly one new approval")
 				}
 				finalApprover := current.Approvals[len(current.Approvals)-1].User
+				if oldPhase == appv1.ModificationRequestPhasePendingUser && finalApprover != current.Owner {
+					return fmt.Errorf("only the owner may execute a private request")
+				}
+				if oldPhase == appv1.ModificationRequestPhasePendingAuthority &&
+					(current.Escalation == nil || current.Escalation.Reason != modification.OwnerRequested ||
+						finalApprover == current.Owner || current.RequiredAuthorityApprovers != 1) {
+					return fmt.Errorf("an administrator may execute only after explicit owner escalation")
+				}
 				if err := checkExecutingClaim(current); err != nil {
 					return err
 				}
