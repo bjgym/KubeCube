@@ -78,6 +78,10 @@ type PolicyResolution struct {
 	AllowedTools     map[appv1.ToolName]bool
 	ShortestPolicy   time.Duration
 	DefaultApprovals []ResolvedDefaultApproval
+	// AutoApprovedKinds maps a workload kind named by the session policy's
+	// resource-type switch to that session's policy reference. Only the session
+	// policy can populate it; administrator guardrails cannot broaden approval.
+	AutoApprovedKinds map[string]appv1.ObjectRef
 }
 
 // SessionPolicyOf returns the embedded policy of a session, if any. The session
@@ -105,7 +109,7 @@ func SessionApprovalIsEmpty(approval *appv1.SessionModificationApproval) bool {
 	if approval == nil {
 		return true
 	}
-	if approval.DecisionTimeout != nil || len(approval.AllowedTools) > 0 || len(approval.DefaultApprovedMembers) > 0 {
+	if approval.DecisionTimeout != nil || len(approval.AllowedTools) > 0 || len(approval.DefaultApprovedMembers) > 0 || len(approval.AutoApprovedKinds) > 0 {
 		return false
 	}
 	return approval.DefaultAction == "" || approval.DefaultAction == appv1.ModificationPolicyDefaultActionManual
@@ -175,7 +179,13 @@ func ValidateSessionApproval(approval *appv1.SessionModificationApproval) error 
 	if err := validateCommonPolicyFields(approval.DefaultAction, approval.DecisionTimeout, approval.AllowedTools); err != nil {
 		return err
 	}
-	return validateDefaultApprovedMembers(approval.DefaultAction, approval.AllowedTools, approval.DefaultApprovedMembers, true)
+	if err := validateAutoApprovedKinds(approval.DefaultAction, approval.AllowedTools, approval.AutoApprovedKinds); err != nil {
+		return err
+	}
+	if err := validateDefaultApprovedMembers(approval.DefaultAction, approval.AllowedTools, approval.DefaultApprovedMembers, true); err != nil {
+		return err
+	}
+	return validateAutoApprovedKindOverlap(approval)
 }
 
 // ValidateSessionApprovalRequest checks the same static rules as
@@ -189,7 +199,81 @@ func ValidateSessionApprovalRequest(approval *appv1.SessionModificationApproval)
 	if err := validateCommonPolicyFields(approval.DefaultAction, approval.DecisionTimeout, approval.AllowedTools); err != nil {
 		return err
 	}
-	return validateDefaultApprovedMembers(approval.DefaultAction, approval.AllowedTools, approval.DefaultApprovedMembers, false)
+	if err := validateAutoApprovedKinds(approval.DefaultAction, approval.AllowedTools, approval.AutoApprovedKinds); err != nil {
+		return err
+	}
+	if err := validateDefaultApprovedMembers(approval.DefaultAction, approval.AllowedTools, approval.DefaultApprovedMembers, false); err != nil {
+		return err
+	}
+	return validateAutoApprovedKindOverlap(approval)
+}
+
+// validateAutoApprovedKindOverlap keeps a type switch and a per-member grant
+// from naming the same kind. The two would grant different scopes (the whole
+// kind versus one pinned object), so neither could be read as narrowing the
+// other; a policy must choose one.
+func validateAutoApprovedKindOverlap(approval *appv1.SessionModificationApproval) error {
+	if approval == nil || len(approval.AutoApprovedKinds) == 0 || len(approval.DefaultApprovedMembers) == 0 {
+		return nil
+	}
+	auto := make(map[string]bool, len(approval.AutoApprovedKinds))
+	for _, kind := range approval.AutoApprovedKinds {
+		auto[kind] = true
+	}
+	for _, member := range approval.DefaultApprovedMembers {
+		if auto[member.Kind] {
+			return fmt.Errorf("the resource type %s is auto-approved as a whole, so the default-approved member %s/%s is redundant; remove one of the two rules", member.Kind, member.Namespace, member.Name)
+		}
+	}
+	return nil
+}
+
+func validateAutoApprovedKinds(action appv1.ModificationPolicyDefaultAction, allowedTools []appv1.ToolName, kinds []string) error {
+	if len(kinds) == 0 {
+		return nil
+	}
+	if action == appv1.ModificationPolicyDefaultActionReject {
+		return fmt.Errorf("a session policy with default action Reject cannot also auto-approve resource types")
+	}
+	allowed := make(map[appv1.ToolName]bool, len(allowedTools))
+	for _, tool := range allowedTools {
+		allowed[tool] = true
+	}
+	seen := make(map[string]bool, len(kinds))
+	for _, kind := range kinds {
+		switch kind {
+		case "Deployment", "StatefulSet", "DaemonSet":
+		default:
+			return fmt.Errorf("the auto-approved resource type %q is not a supported modification target", kind)
+		}
+		if seen[kind] {
+			return fmt.Errorf("the auto-approved resource type %q is listed twice", kind)
+		}
+		seen[kind] = true
+		compatible := false
+		for _, tool := range requestTools {
+			if len(allowed) > 0 && !allowed[tool] {
+				continue
+			}
+			kindsForTool, ok := KindsFor(tool)
+			if !ok {
+				continue
+			}
+			for _, targetKind := range kindsForTool {
+				if targetKind == kind {
+					compatible = true
+					break
+				}
+			}
+			if compatible {
+				break
+			}
+		}
+		if !compatible {
+			return fmt.Errorf("the auto-approved resource type %q has no modification tool allowed by the policy", kind)
+		}
+	}
+	return nil
 }
 
 func validateCommonPolicyFields(action appv1.ModificationPolicyDefaultAction, timeout *metav1.Duration, allowedTools []appv1.ToolName) error {
@@ -302,10 +386,10 @@ func Matches(policy *appv1.ModificationApprovalPolicy, match PolicyMatch) bool {
 // only matches are considered. The session policy is recorded first, and its
 // default-approved members are the only permissive element.
 func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, session *SessionPolicy, match PolicyMatch) PolicyResolution {
-	resolution := PolicyResolution{AllowedTools: map[appv1.ToolName]bool{}}
+	resolution := PolicyResolution{AllowedTools: map[appv1.ToolName]bool{}, AutoApprovedKinds: map[string]appv1.ObjectRef{}}
 	var toolsRestricted bool
 
-	apply := func(ref appv1.ObjectRef, action appv1.ModificationPolicyDefaultAction, timeout *metav1.Duration, allowedTools []appv1.ToolName, members []appv1.ModificationDefaultApproval) {
+	apply := func(ref appv1.ObjectRef, action appv1.ModificationPolicyDefaultAction, timeout *metav1.Duration, allowedTools []appv1.ToolName, members []appv1.ModificationDefaultApproval, autoKinds []string) {
 		resolution.Policies = append(resolution.Policies, ref)
 		if action == appv1.ModificationPolicyDefaultActionReject && !resolution.Reject {
 			resolution.Reject = true
@@ -333,13 +417,18 @@ func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, session *Ses
 				Member: member,
 			})
 		}
+		for _, kind := range autoKinds {
+			if _, exists := resolution.AutoApprovedKinds[kind]; !exists {
+				resolution.AutoApprovedKinds[kind] = ref
+			}
+		}
 	}
 
 	if session != nil && session.Approval != nil && match.SessionUID != "" && match.Owner != "" &&
 		session.Ref.UID == match.SessionUID && session.Owner == match.Owner &&
 		ValidateSessionApproval(session.Approval) == nil {
 		apply(session.Ref, session.Approval.DefaultAction, session.Approval.DecisionTimeout,
-			session.Approval.AllowedTools, session.Approval.DefaultApprovedMembers)
+			session.Approval.AllowedTools, session.Approval.DefaultApprovedMembers, session.Approval.AutoApprovedKinds)
 	}
 
 	matched := make([]appv1.ModificationApprovalPolicy, 0, len(guardrails))
@@ -353,10 +442,13 @@ func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, session *Ses
 	for i := range matched {
 		policy := &matched[i]
 		apply(appv1.ObjectRef{Namespace: policy.Namespace, Name: policy.Name, UID: string(policy.UID)},
-			policy.Spec.DefaultAction, policy.Spec.DecisionTimeout, policy.Spec.AllowedTools, nil)
+			policy.Spec.DefaultAction, policy.Spec.DecisionTimeout, policy.Spec.AllowedTools, nil, nil)
 	}
 	if !toolsRestricted {
 		resolution.AllowedTools = nil
+	}
+	if len(resolution.AutoApprovedKinds) == 0 {
+		resolution.AutoApprovedKinds = nil
 	}
 	return resolution
 }
@@ -404,6 +496,31 @@ func DefaultApprovalFor(tool appv1.ToolName, target appv1.ModificationTarget, re
 		}
 	}
 	return nil, false
+}
+
+// AutoApprovedKindFor returns the session policy reference that auto-approves
+// this target kind when its resource-type switch is on. The caller still
+// checks live declared membership, target UID and the owner's RBAC. A stored
+// policy cannot combine a type switch and a per-member grant of the same kind,
+// so the two rules never compete for one target.
+func AutoApprovedKindFor(tool appv1.ToolName, target appv1.ModificationTarget, resolution PolicyResolution) (appv1.ObjectRef, bool) {
+	if resolution.Reject {
+		return appv1.ObjectRef{}, false
+	}
+	ref, ok := resolution.AutoApprovedKinds[target.Kind]
+	if !ok {
+		return appv1.ObjectRef{}, false
+	}
+	kinds, ok := KindsFor(tool)
+	if !ok {
+		return appv1.ObjectRef{}, false
+	}
+	for _, kind := range kinds {
+		if kind == target.Kind {
+			return ref, true
+		}
+	}
+	return appv1.ObjectRef{}, false
 }
 
 // RefOf turns an administrator guardrail into the status reference recorded on

@@ -142,7 +142,12 @@ func proposeChange(c *gin.Context) {
 		return
 	}
 
-	approval := resourcegroup.ApprovalFor(group.Status.Environment)
+	changeCounts, err := changeApprovalCounts(c.Request.Context())
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "reading the platform change approval policy: %s", err.Error())
+		return
+	}
+	approval := resourcegroup.ChangeApprovalFor(group.Status.Environment, changeCounts)
 
 	name, err := agentapi.RequestName(constants.RequestIDPrefixChange, sessionUID, body.IdempotencyKey)
 	if err != nil {

@@ -11,8 +11,8 @@ Nine custom resources in the `app.kubecube.io/v1` group:
 
 | Resource | What it is |
 |---|---|
-| `ResourceGroup` | A named set of one environment's resources in one member namespace, plus the scope and template policy that bounds them. It is the unit a person manages. |
-| `AgentEnvironment` | The environment's structural anchor, one per environment, carrying its template names. It is the only object a person declares into a group; runtime resources join through its ownerReferences. |
+| `ResourceGroup` | A named set of existing resources in one member namespace (environment anchors, Kubernetes resources and custom resources), plus the scope and template policy that bounds them. It is the unit a person manages. |
+| `AgentEnvironment` | The environment's structural anchor, one per environment, carrying its template names. It is one object a person can declare into a group alongside ordinary Kubernetes and custom resources; environment runtime resources join through its ownerReferences. |
 | `AgentSession` | One AI session: an owner, a group, a mode, the tools it may use, an optional embedded modification-approval policy (`spec.modificationApproval`), and (for a sandbox session) the namespace it writes in. |
 | `AgentPermission` | An authorization: namespaces, kinds, labels, annotations, objects and tools, with an effect and an optional TTL. |
 | `PermissionRequest` | A session asking for scope it does not hold. Approval produces an `AgentPermission`. |
@@ -25,11 +25,11 @@ A group's usability is stated as a `Ready` condition, not as its phase word.
 A `Pending` phase does not move on its own: a group holds whatever people
 declare into it, so the ready condition is what a caller reads —
 
-- `Ready=True` (`MembersDeclared`): the declared environment anchors and their
-  owner-reference closures are the group's reach.
-- `Ready=False, NoMembers`: no environment anchor is labelled with the group's
-  UID yet. Reads reach nothing; the fix is a person binding an anchor, not
-  waiting.
+- `Ready=True` (`MembersDeclared`): the declared members (environment anchors
+  or ordinary Kubernetes/custom resources) and their owner-reference closures
+  are the group's reach.
+- `Ready=False, NoMembers`: no object is labelled with the group's UID yet.
+  Reads reach nothing; the fix is a person declaring a member, not waiting.
 - `Ready=False, InventoryDegraded`: the inventory is untrustworthy — a member
   lost its label or another group's member stopped the walk; the
   `MembershipStripped` and `InventoryConflicted` conditions carry the detail.
@@ -168,9 +168,9 @@ request executes. The platform then checks the requesting session's embedded
 `spec.modificationApproval.defaultApprovedMembers`. That policy is this session's
 own field, its grant must name this tool and target identity, and the target's
 UID must equal the stored UID. The target must still be a member of the
-session's group — the group-bound environment anchor itself or an object its
-ownerReferences reach — and the owner must still hold live member RBAC for the
-exact operation. When these hold and no guardrail rejects the request or disallows the
+session's group — a declared member (an environment anchor or an ordinary
+Kubernetes/custom resource) or an object its ownerReferences reach — and the
+owner must still hold live member RBAC for the exact operation. When these hold and no guardrail rejects the request or disallows the
 tool, the request starts `Executing` with its single execution claim and owner
 executor; the submission performs the write once and records `Applied`, `Failed`
 or `Unknown`. A stale UID, lost group membership or lost owner RBAC for a
@@ -202,8 +202,9 @@ granted `request_scale_workload`; a member's tools must be within the policy's
 `allowedTools` when that list is set; entries cannot repeat; and a session
 policy with `defaultAction: Reject` cannot list default-approved members. The
 backend resolves a missing member UID from the live target, checks that it is a
-group member (the environment anchor bound to the group, or an object owned by
-that anchor) and checks the owner's live member RBAC for every granted tool. The embedded policy is part of the session: create may configure it, the
+group member (a declared environment anchor or ordinary Kubernetes/custom
+resource, or an object its ownerReferences reach) and checks the owner's live
+member RBAC for every granted tool. The embedded policy is part of the session: create may configure it, the
 session policy endpoint replaces or clears it, clone copies it, a terminal
 same-name rebuild inherits it by default unless explicitly changed or cleared,
 revoke leaves it inert on the retained record, and deleting the session object
@@ -279,6 +280,7 @@ no human consent, approval, rejection or cancellation action applies to it.
 
 A session's policy is embedded in `AgentSession.spec.modificationApproval`
 (`SessionModificationApproval`): `defaultAction` (`Manual` or `Reject`),
+`autoApprovedKinds` (`Deployment`, `StatefulSet` or `DaemonSet`),
 `decisionTimeout`, `allowedTools` and `defaultApprovedMembers`. It is not a
 `ModificationApprovalPolicy` object. Creating a session may configure it through
 `POST /api/v1/cube/resourcegroups/:namespace/:name/sessions` (optional
@@ -301,8 +303,8 @@ body) deletes the old record, creates a new session with a new UID and
 inherits the old policy unless the create body supplies another or explicitly
 clears it. The console always sends its selected policy (including `{}` after a
 clear), so a retry cannot accidentally inherit. Copying copies configuration
-only: members and owner RBAC are revalidated for the receiving session and
-owner.
+only: type switches are validated statically and members, target UID, tools and
+owner RBAC are revalidated for the receiving session and owner.
 
 The embedded policy may list at most 32 `defaultApprovedMembers`: group members
 (`Deployment`, `StatefulSet` or `DaemonSet`), each named by cluster,
@@ -324,6 +326,27 @@ and retains the old record. Deletion must precede creation because the name
 cannot be reused while the old finalizer holds it. Cleanup can time out after
 deletion is requested, and replacement creation can fail after the old record
 is gone; either way the rebuild is refused and must be retried.
+
+The embedded policy also carries the session-level resource-type switch
+`autoApprovedKinds` (`Deployment`, `StatefulSet`, `DaemonSet`). A kind listed
+there skips owner consent and authority approval for matching modification
+requests and executes once as the session owner, still bounded by the policy's
+`allowedTools`, the declared group label, the pinned target UID and the owner's
+live member RBAC. An unlisted kind keeps the normal owner-consent and authority
+path. `defaultAction: Reject` cannot list auto-approved kinds, and a kind with
+no compatible tool in `allowedTools` is rejected at validation time. A concrete
+`defaultApprovedMembers` entry cannot name a kind that is also listed in
+`autoApprovedKinds`; the two granularities are alternatives, not layers.
+
+Change-order approval has its own platform singleton
+`ChangeApprovalPolicy` (`platform` in the platform namespace, read/written via
+`GET`/`PUT /api/v1/cube/changeapprovalpolicy`). It records `requiredApprovers`
+for `dev`, `staging` and `prod` (defaults 0/1/2; each 0–5) and only a platform
+administrator may update it. A `ChangeRequest` stores the effective count at
+proposal time as its immutable `status.requiredApprovers`, and the controller
+reviews against that stored count, so later policy edits do not move the bar
+for an existing request. The policy does not change permission-request or
+modification-request approval thresholds.
 
 `ModificationApprovalPolicy` objects are administrator guardrails only:
 `scope: tenant`, `project` or `platform`, with `defaultAction`,
@@ -375,13 +398,17 @@ omitted, is missing or fails the stored binding check answers 409.
 
 In the console the modification queue lives under the approval centre at
 `/control/agent?tab=approvals&approval=modification`. Policy management is not
-inside 审批: the manager-only `策略` tab holds tenant, project and platform
-guardrail policies, while each session row in a resource group carries an
-`审批策略` action for that session's owner. The action opens a dialog for the
-embedded default action, decision timeout, allowed request tools and
-default-approved group members with tools; it replaces or clears that
-session's policy and explains that matching requests skip human approval and
-execute once as the owner under live checks. The action is hidden in
+inside 审批: the manager-only `策略` sidebar entry edits only the platform
+`ChangeApprovalPolicy` counts (`dev`, `staging`, `prod`, defaults 0/1/2; only a
+platform administrator can change them). Modification guardrails remain
+server-side restrictions and are no longer managed in the console, while each
+session row in a resource group carries an `审批策略` action for that session's
+owner. The action opens a dialog whose basic control is the per-resource-type
+switch (`autoApprovedKinds`), with `高级设置` holding the default action,
+decision timeout, allowed request tools and default-approved declared members
+with tools; it replaces or clears that session's policy and explains that
+matching requests skip human approval and execute once as the owner under live
+checks. The action is hidden in
 namespace-grain workspaces. The session create dialog can configure the same
 policy. `继承策略自` lists the caller's owned sessions in that group, including
 recycle-bin records, and copies the chosen policy into an editable draft;
@@ -392,7 +419,8 @@ invalid, and preselects the old policy for editing or clearing. Clearing in any
 dialog sends an explicit empty policy. A session owner reaches 资源组 and 审批 (their queue and
 session configuration, with resource-group and session views remaining
 RBAC-gated); tenant, project and platform administrators reach their queues and
-the `策略` tab; a reviewer-only account sees only the permission queue.
+the `策略` sidebar entry (only a platform administrator can edit its counts); a
+reviewer-only account sees only the permission queue.
 The modification queue serves the owner and authority roles: the server-derived
 relation filters the rows and decides each row's actions. A default-approved
 request carries a distinct 默认审批通过 badge with the session policy reference
@@ -529,9 +557,10 @@ The former `agent_environment` session capability and
 An environment is bound to a group through one namespaced `AgentEnvironment`
 anchor owned beside its resources; the runtime, services, Secrets, network
 policies, dedicated middleware and exposed endpoints join the group through the
-anchor's ownerReferences rather than a label of their own. Only the anchor can be
-bound or released, and binding changes only that anchor's
-`kubecube.io/resource-group` label.
+anchor's ownerReferences rather than a label of their own. Binding or releasing
+an environment changes only that anchor's `kubecube.io/resource-group` label.
+Groups also declare ordinary namespaced Kubernetes and custom resources directly,
+and their owner chains join the same way.
 
 The group's `spec.templatePolicy` bounds which template names an anchor may
 declare, and agentenv enforces the same policy beyond declaration: a dynamic

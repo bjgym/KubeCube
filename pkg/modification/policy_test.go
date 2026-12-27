@@ -135,6 +135,33 @@ func TestValidateSessionApprovalRejectsMalformedPolicies(t *testing.T) {
 			DefaultAction:          appv1.ModificationPolicyDefaultActionReject,
 			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("target-uid", appv1.ToolRequestScaleWorkload)},
 		}, false},
+		{"reject with auto-approved kind", &appv1.SessionModificationApproval{
+			DefaultAction:     appv1.ModificationPolicyDefaultActionReject,
+			AutoApprovedKinds: []string{"Deployment"},
+		}, false},
+		{"auto-approved deployment", &appv1.SessionModificationApproval{AutoApprovedKinds: []string{"Deployment"}}, true},
+		{"auto-approved daemonset", &appv1.SessionModificationApproval{AutoApprovedKinds: []string{"DaemonSet"}}, true},
+		{"auto-approved unsupported kind", &appv1.SessionModificationApproval{AutoApprovedKinds: []string{"Pod"}}, false},
+		{"auto-approved kind duplicated", &appv1.SessionModificationApproval{AutoApprovedKinds: []string{"Deployment", "Deployment"}}, false},
+		{"auto-approved daemonset with only scale allowed", &appv1.SessionModificationApproval{
+			AllowedTools:      []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			AutoApprovedKinds: []string{"DaemonSet"},
+		}, false},
+		{"auto-approved deployment with a compatible allowed tool", &appv1.SessionModificationApproval{
+			AllowedTools:      []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			AutoApprovedKinds: []string{"Deployment"},
+		}, true},
+		{"auto-approved kind with a same-kind member", &appv1.SessionModificationApproval{
+			AutoApprovedKinds:      []string{"Deployment"},
+			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{sessionMember("target-uid", appv1.ToolRequestScaleWorkload)},
+		}, false},
+		{"auto-approved kind with another-kind member", &appv1.SessionModificationApproval{
+			AutoApprovedKinds: []string{"Deployment"},
+			DefaultApprovedMembers: []appv1.ModificationDefaultApproval{{
+				Cluster: "member-a", Namespace: "shop", Kind: "StatefulSet", Name: "db", UID: "db-uid",
+				Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			}},
+		}, true},
 		{"unknown action", &appv1.SessionModificationApproval{DefaultAction: "Approve"}, false},
 		{"timeout too short", &appv1.SessionModificationApproval{DecisionTimeout: duration(30 * time.Second)}, false},
 		{"timeout too long", &appv1.SessionModificationApproval{DecisionTimeout: duration(25 * time.Hour)}, false},
@@ -244,6 +271,12 @@ func TestValidateSessionApprovalRequestToleratesOnlyBlankUID(t *testing.T) {
 		{"daemonset scale", func(p *appv1.SessionModificationApproval) { p.DefaultApprovedMembers[0].Kind = "DaemonSet" }, false},
 		{"reject with members", func(p *appv1.SessionModificationApproval) {
 			p.DefaultAction = appv1.ModificationPolicyDefaultActionReject
+		}, false},
+		{"auto-approved kind overlapping the blank-UID member", func(p *appv1.SessionModificationApproval) {
+			p.AutoApprovedKinds = []string{"Deployment"}
+		}, false},
+		{"auto-approved unsupported kind", func(p *appv1.SessionModificationApproval) {
+			p.AutoApprovedKinds = []string{"Pod"}
 		}, false},
 		{"duplicate members with blank UID", func(p *appv1.SessionModificationApproval) {
 			p.DefaultApprovedMembers = append(p.DefaultApprovedMembers, p.DefaultApprovedMembers[0])
@@ -681,6 +714,47 @@ func TestDefaultApprovalForFirstMatchAndPinnedUID(t *testing.T) {
 
 	if grant, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, target, PolicyResolution{}); ok || grant != nil {
 		t.Fatalf("empty resolution = %+v (%v), want no match", grant, ok)
+	}
+}
+
+func TestAutoApprovedKindResolution(t *testing.T) {
+	ref := sessionRef("session-uid-1")
+	resolution := PolicyResolution{AutoApprovedKinds: map[string]appv1.ObjectRef{"Deployment": ref}}
+	target := appv1.ModificationTarget{Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "uid-1"}
+
+	if got, ok := AutoApprovedKindFor(appv1.ToolRequestScaleWorkload, target, resolution); !ok || got != ref {
+		t.Fatalf("AutoApprovedKindFor scale on an auto-approved Deployment = %+v (%v), want %+v", got, ok, ref)
+	}
+	// A compatible tool is still matched by its own target kind; another kind
+	// without a switch is not auto-approved.
+	stateful := target
+	stateful.Kind = "StatefulSet"
+	if got, ok := AutoApprovedKindFor(appv1.ToolRequestScaleWorkload, stateful, resolution); ok {
+		t.Fatalf("AutoApprovedKindFor unlisted StatefulSet = %+v (%v), want no match", got, ok)
+	}
+	// A rejecting resolution wins before the type map is consulted.
+	rejected := resolution
+	rejected.Reject = true
+	if got, ok := AutoApprovedKindFor(appv1.ToolRequestScaleWorkload, target, rejected); ok {
+		t.Fatalf("AutoApprovedKindFor with a rejecting resolution = %+v (%v), want no match", got, ok)
+	}
+	// A tool with no compatible kind cannot use the switch.
+	if got, ok := AutoApprovedKindFor(appv1.ToolResourceApply, target, resolution); ok {
+		t.Fatalf("AutoApprovedKindFor a non-request tool = %+v (%v), want no match", got, ok)
+	}
+
+	// Only the session policy populates the map, with the session's own
+	// reference; guardrails cannot contribute an auto-approved kind.
+	session := embeddedSessionPolicy("session-uid-1", "alice", &appv1.SessionModificationApproval{
+		AutoApprovedKinds: []string{"Deployment"},
+	})
+	resolved := ResolvePolicies(nil, session, PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"})
+	if got, ok := resolved.AutoApprovedKinds["Deployment"]; !ok || got != session.Ref {
+		t.Fatalf("resolved auto-approved Deployment = %+v (%v), want the session reference %+v", got, ok, session.Ref)
+	}
+	if got := ResolvePolicies([]appv1.ModificationApprovalPolicy{guardrail("platform", appv1.ModificationPolicyScopePlatform, "")}, nil,
+		PolicyMatch{Owner: "alice", SessionUID: "session-uid-1"}); len(got.AutoApprovedKinds) != 0 {
+		t.Fatalf("guardrails contributed auto-approved kinds: %+v", got.AutoApprovedKinds)
 	}
 }
 

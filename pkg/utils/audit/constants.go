@@ -144,4 +144,7 @@ var (
 	CreateModificationApprovalPolicy = &EventInfo{"ModificationApprovalPolicy.Create", "ModificationApprovalPolicy.Create", "modificationapprovalpolicy"}
 	UpdateModificationApprovalPolicy = &EventInfo{"ModificationApprovalPolicy.Update", "ModificationApprovalPolicy.Update", "modificationapprovalpolicy"}
 	DeleteModificationApprovalPolicy = &EventInfo{"ModificationApprovalPolicy.Delete", "ModificationApprovalPolicy.Delete", "modificationapprovalpolicy"}
+
+	// ChangeApprovalPolicy is the platform-level change-order approval rule.
+	UpdateChangeApprovalPolicy = &EventInfo{"ChangeApprovalPolicy.Update", "ChangeApprovalPolicy.Update", "changeapprovalpolicy"}
 )

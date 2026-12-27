@@ -42,8 +42,10 @@ type memberRequest struct {
 	Name       string `json:"name"`
 }
 
-// declareMember labels one existing environment anchor as a member of a group.
+// declareMember labels one existing namespaced object as a member of a group.
 //
+// An environment anchor is one declarable kind; any other namespaced Kubernetes
+// or custom resource outside the platform denylist can be declared directly.
 // The label is written on the member cluster. On a cluster-grain member it is
 // written as the logged-in user, so the member's RBAC decides; on a
 // namespace-grain member it is written with the stored credential, because the
@@ -64,11 +66,6 @@ func (h *Handler) declareMember(c *gin.Context) {
 	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
-	if agentgrain.IsGrainGroup(group) {
-		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot bind an environment anchor; environments are available only on cluster-grain members")
-		return
-	}
-
 	declaration := &memberRequest{}
 	if err := decodeBody(c, declaration); err != nil {
 		fail(c, http.StatusBadRequest, "the declaration could not be read: %s", err.Error())
@@ -76,6 +73,10 @@ func (h *Handler) declareMember(c *gin.Context) {
 	}
 	if declaration.APIVersion == "" || declaration.Kind == "" || declaration.Name == "" {
 		fail(c, http.StatusBadRequest, "a declaration names an apiVersion, a kind and a name")
+		return
+	}
+	if agentgrain.IsGrainGroup(group) && resourcegroup.IsAnchor(schema.FromAPIVersionAndKind(declaration.APIVersion, declaration.Kind).GroupKind()) {
+		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot bind an environment anchor; environments are available only on cluster-grain members")
 		return
 	}
 
@@ -100,12 +101,6 @@ func (h *Handler) declareMember(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
-	if !resourcegroup.IsAnchor(gvk.GroupKind()) {
-		fail(c, http.StatusBadRequest,
-			"only an environment anchor (%s) can be declared into a group; environment resources join through their anchor's ownerReference", resourcegroup.AnchorKind)
-		return
-	}
-
 	member, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Get(c.Request.Context(), declaration.Name, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the declared object", err)
@@ -124,7 +119,7 @@ func (h *Handler) declareMember(c *gin.Context) {
 		TemplatePolicy: group.Spec.TemplatePolicy,
 	}
 	if reason := (resourcegroup.Declaration{Group: rules, Object: member}).Check(); reason != "" {
-		fail(c, http.StatusConflict, "the environment anchor cannot join the group: %s", reason)
+		fail(c, http.StatusConflict, "the member cannot join the group: %s", reason)
 		return
 	}
 
@@ -164,14 +159,14 @@ func (h *Handler) releaseMember(c *gin.Context) {
 	if !authorizeNow(c, group.Spec.Cluster, user, constants.DeleteVerb, addr.MemberNamespace, "resourcegroups", "members") {
 		return
 	}
-	if agentgrain.IsGrainGroup(group) {
-		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot host an environment anchor; environments and their agent environments are available only on cluster-grain members")
-		return
-	}
 
 	groupUID := string(group.UID)
 	if groupUID == "" {
 		fail(c, http.StatusConflict, "the group %s/%s has no UID yet", addr.MemberNamespace, group.Name)
+		return
+	}
+	if agentgrain.IsGrainGroup(group) && resourcegroup.IsAnchor(schema.FromAPIVersionAndKind(c.Query("apiVersion"), kind).GroupKind()) {
+		fail(c, http.StatusBadRequest, "this group belongs to a namespace-grain member cluster, which cannot host an environment anchor; environments and their agent environments are available only on cluster-grain members")
 		return
 	}
 
@@ -190,12 +185,6 @@ func (h *Handler) releaseMember(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
-	if !resourcegroup.IsAnchor(gvk.GroupKind()) {
-		fail(c, http.StatusBadRequest,
-			"only an environment anchor (%s) can be released from a group; environment resources are removed by deleting the environment, not by releasing them", resourcegroup.AnchorKind)
-		return
-	}
-
 	member, err := access.dynamic.Resource(gvr).Namespace(addr.MemberNamespace).Get(c.Request.Context(), memberName, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the member", err)

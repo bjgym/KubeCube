@@ -134,14 +134,20 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 	}
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 
-	approval := resourcegroup.ApprovalFor(environment)
+	// The threshold was stored with the change when it was proposed, so a
+	// later platform-policy edit does not silently move the bar for a request
+	// already under review.
+	approval := resourcegroup.Approval{
+		Approvers: change.Status.RequiredApprovers,
+		Separated: change.Status.RequiredApprovers > 0,
+	}
 
-	verdict := resourcegroup.Review(resourcegroup.Change{
+	verdict := resourcegroup.ReviewWithApproval(resourcegroup.Change{
 		Requester:   change.Status.Requester,
 		Environment: environment,
 		Approvers:   approversOf(change.Status.Approvals),
 		Evidence:    evidenceOf(change.Spec.Evidence),
-	})
+	}, approval)
 
 	setBoolCondition(&status, change, ApprovalsSatisfiedCondition, verdict.MayLand,
 		"ShortOfApprovals", verdict.Reason,

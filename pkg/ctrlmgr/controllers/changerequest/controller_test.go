@@ -311,6 +311,9 @@ func TestChangeIsReconsideredWhenTheGroupIsNotObservedYet(t *testing.T) {
 // touching it: this is what the requeue above is for.
 func TestChangeIsAcceptedWhenTheGroupRecordsItsEnvironment(t *testing.T) {
 	change := newChange()
+	// The threshold was stored when the dev change was proposed; recording the
+	// group's environment only clears the unobserved-group condition.
+	change.Status.RequiredApprovers = 0
 	group := newGroup("")
 	r, fakeClient := newReconciler(t, group, change)
 

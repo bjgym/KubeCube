@@ -354,6 +354,94 @@ func TestModificationSessionDefaultApprovalExecutesOnceAsOwner(t *testing.T) {
 	}
 }
 
+// A session policy may auto-approve a resource type instead of naming every
+// member: a declared Deployment of that kind executes once as the owner with
+// the same live membership, UID and RBAC checks, while an unlisted kind keeps
+// the normal owner-consent path.
+func TestModificationSessionAutoApprovedKindAndUnlistedKind(t *testing.T) {
+	sessionApproval := &appv1.SessionModificationApproval{
+		AutoApprovedKinds: []string{"Deployment"},
+	}
+	recorder, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
+		sessionApproval, nil, nil)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+	})
+	captureDetachedModificationEvents(t)
+	router := newModificationAgentAuditRouter(session, &capturedModificationAudit{})
+
+	submitted := submitModification(t, router, agentapi.ModificationActionScale, scaleBody("auto-kind-1", 3))
+	if submitted.Code != http.StatusAccepted {
+		t.Fatalf("auto-approved kind submit = %d, want 202: %s", submitted.Code, submitted.Body.String())
+	}
+	receipt := decodeReceipt(t, submitted)
+	if receipt.Phase != string(appv1.ModificationRequestPhaseApplied) {
+		t.Fatalf("receipt phase = %q, want Applied", receipt.Phase)
+	}
+	request := getModification(t, session.Namespace, receipt.RequestID)
+	if request.Status.DefaultApproval == nil || request.Status.DefaultApproval.Policy != modTestSessionRef() ||
+		request.Status.DefaultApproval.Owner != testUser || request.Status.DefaultApproval.Tool != appv1.ToolRequestScaleWorkload {
+		t.Fatalf("default approval = %+v, want the session policy applied for the owner and tool", request.Status.DefaultApproval)
+	}
+	if len(recorder.calls) != 1 {
+		t.Fatalf("member writes = %d, want exactly one", len(recorder.calls))
+	}
+
+	// A kind that is not in the session's switch still needs the normal path.
+	unlisted := &appv1.SessionModificationApproval{AutoApprovedKinds: []string{"StatefulSet"}}
+	recorder, session = modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
+		unlisted, nil, nil)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+	})
+	captureDetachedModificationEvents(t)
+	router = newModificationAgentAuditRouter(session, &capturedModificationAudit{})
+	submitted = submitModification(t, router, agentapi.ModificationActionScale, scaleBody("unlisted-kind-1", 3))
+	if submitted.Code != http.StatusAccepted {
+		t.Fatalf("unlisted-kind submit = %d, want 202: %s", submitted.Code, submitted.Body.String())
+	}
+	receipt = decodeReceipt(t, submitted)
+	if receipt.Phase != string(appv1.ModificationRequestPhasePendingUser) {
+		t.Fatalf("unlisted-kind receipt phase = %q, want PendingUser", receipt.Phase)
+	}
+
+	// A rejecting administrator guardrail still wins over the type switch: the
+	// request is refused at submission and never executes as the owner.
+	deny := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-platform-deny-auto-kind", Namespace: "kubecube-system", UID: types.UID("policy-uid-deny-auto-kind")},
+		Spec: appv1.ModificationApprovalPolicySpec{
+			Scope:         appv1.ModificationPolicyScopePlatform,
+			DefaultAction: appv1.ModificationPolicyDefaultActionReject,
+		},
+	}
+	recorder, session = modTestPlatformWithApproval(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID),
+		sessionApproval, []client.Object{deny}, nil)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+	})
+	captureDetachedModificationEvents(t)
+	router = newModificationAgentAuditRouter(session, &capturedModificationAudit{})
+	submitted = submitModification(t, router, agentapi.ModificationActionScale, scaleBody("auto-kind-rejected", 3))
+	if submitted.Code != http.StatusAccepted {
+		t.Fatalf("guardrail-rejected auto-kind submit = %d, want 202: %s", submitted.Code, submitted.Body.String())
+	}
+	receipt = decodeReceipt(t, submitted)
+	if receipt.Phase != string(appv1.ModificationRequestPhaseRejected) {
+		t.Fatalf("guardrail-rejected auto-kind receipt phase = %q, want Rejected", receipt.Phase)
+	}
+	rejected := getModification(t, session.Namespace, receipt.RequestID)
+	if rejected.Status.RejectedByPolicy == nil || rejected.Status.RejectedByPolicy.Name != deny.Name ||
+		rejected.Status.DefaultApproval != nil || rejected.Status.Execution != nil {
+		t.Fatalf("guardrail-rejected auto-kind request = %+v, want the guardrail rejection without default approval", rejected.Status)
+	}
+	if len(recorder.calls) != 0 {
+		t.Fatalf("guardrail rejection still wrote to the member: %+v", recorder.calls)
+	}
+}
+
 func TestModificationSessionDefaultApprovalExecutesDeleteAsOwner(t *testing.T) {
 	sessionApproval := modTestSessionApproval(appv1.ModificationDefaultApproval{
 		Cluster: testCluster, Namespace: modTestNamespace, Kind: "Deployment", Name: "web", UID: modTestTargetUID,

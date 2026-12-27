@@ -153,6 +153,8 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	modifications.POST("/modificationapprovalpolicies", h.createModificationPolicy)
 	modifications.PUT("/modificationapprovalpolicies/:name", h.updateModificationPolicy)
 	modifications.DELETE("/modificationapprovalpolicies/:name", h.deleteModificationPolicy)
+	modifications.GET("/changeapprovalpolicy", h.getChangeApprovalPolicy)
+	modifications.PUT("/changeapprovalpolicy", h.updateChangeApprovalPolicy)
 
 	// Change requests land through the channel that already owns those objects;
 	// that surface is served beside the sandbox writer.

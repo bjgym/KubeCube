@@ -647,7 +647,7 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
 	status := initialModificationStatus(existing.CreationTimestamp.Time, owner, environment, resolution, existing.Spec.RequestedTimeout)
-	if !resolution.Reject && len(resolution.DefaultApprovals) > 0 {
+	if !resolution.Reject && (len(resolution.DefaultApprovals) > 0 || len(resolution.AutoApprovedKinds) > 0) {
 		targetObject, err := resolveModificationTarget(ctx, target.Cluster, &target)
 		if err != nil {
 			return nil, modFail(http.StatusConflict, "reading the default-approved target before initializing the request: %s", err.Error())

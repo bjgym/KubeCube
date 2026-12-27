@@ -35,6 +35,7 @@ import (
 type defaultApprovalMatch struct {
 	Policy appv1.ObjectRef
 	Member appv1.ModificationDefaultApproval
+	Kind   string
 }
 
 // resolveDefaultApproval decides whether a submission is covered by its
@@ -59,23 +60,47 @@ func resolveDefaultApproval(
 		return nil, nil
 	}
 	candidate, ok := modification.DefaultApprovalFor(tool, *target, resolution)
+	var kindPolicy appv1.ObjectRef
+	kindRule := false
 	if !ok {
-		return nil, nil
+		kindPolicy, ok = modification.AutoApprovedKindFor(tool, *target, resolution)
+		if !ok {
+			return nil, nil
+		}
+		kindRule = true
 	}
 	if session.Spec.GroupRef.UID == "" || session.Spec.GroupRef.Cluster == "" {
 		return nil, modFail(http.StatusForbidden, "the session names no resource group cluster and UID, so its default approval cannot be applied")
 	}
-	if target.Cluster != session.Spec.GroupRef.Cluster || candidate.Member.Cluster != session.Spec.GroupRef.Cluster {
-		return nil, modFail(http.StatusConflict, "the default-approved member %s/%s is not in the session group's cluster %q", candidate.Member.Kind, candidate.Member.Name, session.Spec.GroupRef.Cluster)
+	if target.Cluster != session.Spec.GroupRef.Cluster {
+		return nil, modFail(http.StatusConflict, "the target %s/%s is not in the session group's cluster %q", target.Kind, target.Name, session.Spec.GroupRef.Cluster)
 	}
-	if target.UID == "" || candidate.Member.UID != target.UID {
-		return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s was replaced (UID mismatch); update the session's approval policy and submit again", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
+	if kindRule {
+		if target.UID == "" {
+			return nil, modFail(http.StatusConflict, "the auto-approved %s %s/%s has no pinned UID; refresh the target and submit again", target.Kind, target.Namespace, target.Name)
+		}
+		if object == nil || string(object.GetUID()) != target.UID {
+			return nil, modFail(http.StatusConflict, "the auto-approved %s %s/%s was replaced before approval; submit again", target.Kind, target.Namespace, target.Name)
+		}
+	} else {
+		if candidate.Member.Cluster != session.Spec.GroupRef.Cluster {
+			return nil, modFail(http.StatusConflict, "the default-approved member %s/%s is not in the session group's cluster %q", candidate.Member.Kind, candidate.Member.Name, session.Spec.GroupRef.Cluster)
+		}
+		if target.UID == "" || candidate.Member.UID != target.UID {
+			return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s was replaced (UID mismatch); update the session's approval policy and submit again", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
+		}
 	}
 	memberOfGroup, err := objectIsGroupMember(ctx, target.Cluster, session.Spec.GroupRef.UID, object)
 	if err != nil {
+		if kindRule {
+			return nil, modFail(http.StatusServiceUnavailable, "checking membership of the auto-approved %s %s/%s: %s", target.Kind, target.Namespace, target.Name, err.Error())
+		}
 		return nil, modFail(http.StatusServiceUnavailable, "checking membership of the default-approved %s %s/%s: %s", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name, err.Error())
 	}
 	if !memberOfGroup {
+		if kindRule {
+			return nil, modFail(http.StatusConflict, "the auto-approved %s %s/%s is not a declared member of this session's resource group", target.Kind, target.Namespace, target.Name)
+		}
 		return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s is no longer a declared member of this session's resource group; update the session's approval policy", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
 	}
 	owner := session.Spec.Owner.User
@@ -89,7 +114,10 @@ func resolveDefaultApproval(
 	if !allowed {
 		return nil, modFail(http.StatusForbidden, "the session owner %s no longer holds live modification RBAC for this operation; update the session's approval policy or use normal approval", owner)
 	}
-	return &defaultApprovalMatch{Policy: candidate.Policy, Member: candidate.Member}, nil
+	if kindRule {
+		return &defaultApprovalMatch{Policy: kindPolicy, Kind: target.Kind}, nil
+	}
+	return &defaultApprovalMatch{Policy: candidate.Policy, Member: candidate.Member, Kind: candidate.Member.Kind}, nil
 }
 
 // applyDefaultApprovalStatus makes a request Executing immediately, owned by

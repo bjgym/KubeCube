@@ -1,6 +1,17 @@
 # v1.9.3
 
 ## Feature
+- let resource groups declare ordinary namespaced Kubernetes and custom
+  resources as members alongside environment anchors: any existing namespaced
+  object outside the platform denylist can be declared, released and listed
+  again, with its ownerReference closure joining the group; environment anchors
+  remain declarable and their `spec.templatePolicy` validation applies only to
+  anchors. Candidate answers walk the namespace and offer top-level anchors,
+  Kubernetes and custom resources while excluding owned children, Secrets,
+  Events, platform records and taken members; namespace-grain workspaces can
+  declare ordinary resources but still refuse environment anchors. The group's
+  `scope.allowedKinds`/`deniedKinds` remains an authorization policy over what
+  a session may reach, not a declaration filter.
 - add the user-level KubeCube platform MCP at `POST /mcp/platform`, served
   directly by `cube` and independent of the optional resource MCP: short-lived
   signed tokens carry `aud=mcp`, `kind=platform-assistant`, the user subject,
@@ -15,18 +26,21 @@
   catalogue, routes, permission table, grain session tools and the
   `/agent/environment` endpoint. The CRD enum keeps the historical value for
   stored objects until the next manifest regeneration.
-- make `AgentEnvironment` (`app.kubecube.io/v1`, namespaced) the one group
-  member: agentenv creates one anchor per environment carrying the environment
-  id, name, template and current middleware templates, and runtime, middleware,
-  sync and exposed resources join the group through the anchor's
-  ownerReferences instead of carrying group labels of their own. Only anchors
-  are declarable or releasable; binding changes one label. `ResourceGroup`
+- make `AgentEnvironment` (`app.kubecube.io/v1`, namespaced) the environment's
+  structural group anchor: agentenv creates one anchor per environment carrying
+  the environment id, name, template and current middleware templates, and
+  runtime, middleware, sync and exposed resources join the group through the
+  anchor's ownerReferences instead of carrying group labels of their own.
+  Environment anchors remain declarable and releasable alongside ordinary
+  namespaced Kubernetes and custom resources; binding or releasing an anchor
+  changes one label. `ResourceGroup`
   gains `spec.templatePolicy` (allow/deny environment and middleware template
   names, validated on create and update and checked when an anchor is
   declared), `scope.allowedKinds`/`deniedKinds` is enforced as an authorization
   kind policy in agent decisions, sandbox writes and modification requests
   (checked again at execution) with the anchor exempt, namespace-grain
-  members refuse anchor binding, and the agent proxy preserves an explicit
+  members refuse anchor binding while ordinary member declarations remain
+  available, and the agent proxy preserves an explicit
   SSA field manager so spec and label writers remain separate.
 - let agentenv enforce a group's `spec.templatePolicy` on dynamic middleware
   attachment (against the anchor's complete resulting template set) and on the
@@ -42,6 +56,25 @@
   skipping failed, deleted and app-baseline environments and namespace-grain
   clusters, reporting per-environment outcomes, and recording completion so a
   rerun does not undo a later unbind.
+- add the platform-level `ChangeApprovalPolicy` singleton
+  (`/api/v1/cube/changeapprovalpolicy`) with per-environment change-order
+  approval counts (`dev`, `staging`, `prod`; defaults 0/1/2) and a
+  platform-admin-only write. A proposed `ChangeRequest` stores the effective
+  count as its immutable threshold and the change-request controller reviews
+  against that stored count, so later policy edits do not move the bar for an
+  existing request. The platform policy governs change orders only and leaves
+  permission-request and modification-request quorums unchanged.
+- add `AgentSession.spec.modificationApproval.autoApprovedKinds`: the
+  session-level resource-type switch. Listing `Deployment`, `StatefulSet` or
+  `DaemonSet` lets matching modification requests skip owner consent and
+  authority approval and execute once as the session owner, still bounded by
+  the session's allowed request tools, declared group membership, target UID,
+  live owner RBAC and applicable guardrail rejection; unlisted kinds keep the
+  normal approval path. A concrete member entry of the same kind is rejected so
+  the type switch and per-resource grant cannot overlap. The console exposes the resource-type switch on each
+  session policy and moves concrete declared members, tool restrictions,
+  timeout and default action into the advanced section; the platform `策略`
+  sidebar entry now edits only change-order approval counts.
 - add human-authorized, content-bound modification requests for sandbox AI
   sessions: `request_scale_workload`, `request_set_container_image`,
   `request_restart_workload` and `request_delete_workload` submit one typed,
@@ -91,9 +124,11 @@
   `defaultApprovedMembers` are removed and rejected (400); the API lists only
   guardrails the caller may manage, and guardrail mutations audit the full spec
   without session fields. Guardrails remain restrictive and cannot pre-approve.
-- move policy management out of 审批: the console's manager-only `策略` tab holds
-  tenant, project and platform guardrails, while each owned session row in a
-  resource group has an `审批策略` action for that session's embedded policy;
+- move policy management out of 审批: the console's manager-only `策略` sidebar entry edits
+  only the platform change-order approval counts, and no longer manages
+  tenant, project or platform modification guardrails, while each owned session
+  row in a resource group has an `审批策略` action for that session's embedded
+  policy (a per-resource-type switch plus `高级设置`);
   the create dialog can configure or inherit a policy (`继承策略自` lists the
   caller's owned sessions, including recycle-bin records), `克隆会话` copies it
   to a new name and `重建会话` warns before replacing a terminal same-name

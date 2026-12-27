@@ -91,6 +91,56 @@ func ApprovalFor(environment appv1.Environment) Approval {
 	}
 }
 
+// DefaultChangeApprovalCounts is the platform's change-order approval rule
+// when no ChangeApprovalPolicy has been stored yet: dev needs no approval,
+// staging one approver and production two.
+func DefaultChangeApprovalCounts() appv1.ChangeApprovalCounts {
+	return appv1.ChangeApprovalCounts{Dev: 0, Staging: 1, Prod: 2}
+}
+
+// ChangeApprovalPolicyName is the singleton ChangeApprovalPolicy stored in the
+// platform namespace.
+const ChangeApprovalPolicyName = "platform"
+
+// MaxChangeApprovers bounds one environment's configured approver count.
+const MaxChangeApprovers int32 = 5
+
+// ValidateChangeApprovalCounts checks the configured change-order thresholds.
+func ValidateChangeApprovalCounts(counts appv1.ChangeApprovalCounts) error {
+	checks := []struct {
+		name  string
+		value int32
+	}{
+		{"dev", counts.Dev},
+		{"staging", counts.Staging},
+		{"prod", counts.Prod},
+	}
+	for _, check := range checks {
+		if check.value < 0 || check.value > MaxChangeApprovers {
+			return fmt.Errorf("the %s change approval count must be between 0 and %d, got %d", check.name, MaxChangeApprovers, check.value)
+		}
+	}
+	return nil
+}
+
+// ChangeApprovalFor answers what a change order needs in one environment under
+// the platform's configured counts. It is separate from ApprovalFor: the
+// platform policy governs change orders only and never moves the authority
+// quorum of permission or modification requests.
+func ChangeApprovalFor(environment appv1.Environment, counts appv1.ChangeApprovalCounts) Approval {
+	if err := ValidateChangeApprovalCounts(counts); err != nil {
+		counts = DefaultChangeApprovalCounts()
+	}
+	approvers := int(counts.Prod)
+	switch environment {
+	case appv1.EnvironmentDev:
+		approvers = int(counts.Dev)
+	case appv1.EnvironmentStaging:
+		approvers = int(counts.Staging)
+	}
+	return Approval{Approvers: approvers, Separated: approvers > 0}
+}
+
 // Change is what a reviewer needs to know about one change request.
 type Change struct {
 	// Requester is who proposed it.
@@ -118,11 +168,16 @@ type Verdict struct {
 // by enough approvals, and saying so in that order keeps the reason a reviewer
 // reads the one that matters.
 func Review(change Change) Verdict {
+	return ReviewWithApproval(change, ApprovalFor(change.Environment))
+}
+
+// ReviewWithApproval answers whether one change may be landed under the
+// approval threshold that was stored with the request.
+func ReviewWithApproval(change Change, approval Approval) Verdict {
 	if verdict := reviewEvidence(change.Evidence); !verdict.MayLand {
 		return verdict
 	}
 
-	approval := ApprovalFor(change.Environment)
 	approvers := distinctApprovers(change.Approvers, change.Requester, approval.Separated)
 
 	if len(approvers) < approval.Approvers {

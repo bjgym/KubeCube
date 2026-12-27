@@ -78,6 +78,14 @@ type SessionModificationApproval struct {
 	// +optional
 	DefaultAction ModificationPolicyDefaultAction `json:"defaultAction,omitempty"`
 
+	// AutoApprovedKinds names workload kinds whose matching modification
+	// requests skip human approval and execute once as the session owner. The
+	// session-level resource-type switch: an unlisted kind needs approval.
+	// Still bounded by allowedTools, declared group membership, live target UID
+	// and owner RBAC. A policy with DefaultAction Reject cannot list them.
+	// +optional
+	AutoApprovedKinds []string `json:"autoApprovedKinds,omitempty"`
+
 	// DecisionTimeout shortens the absolute decision deadline for covered
 	// requests. It can never lengthen the platform maximum.
 	// +optional
