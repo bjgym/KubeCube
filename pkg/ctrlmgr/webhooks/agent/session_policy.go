@@ -34,19 +34,16 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
-
-// maxSessionLifetime mirrors the platform's hard ceiling on a session and on
-// its sandbox, independent of what a resource group asks for.
-const maxSessionLifetime = 24 * time.Hour
 
 func validApprovalAction(action appv1.ApprovalAction) bool {
 	switch action {
@@ -277,50 +274,25 @@ func validateSessionApproval(approval *appv1.SessionApproval) error {
 // the group's maximum, and the sandbox TTL is not a session TTL: a sandbox that
 // ends early leaves its session readable.
 func checkSessionTTL(ctx context.Context, client client.Client, session *appv1.AgentSession) error {
-	if session.Spec.TTL != nil && session.Spec.TTL.Duration <= 0 {
-		return fmt.Errorf("a session TTL of %s expires before it is read", session.Spec.TTL.Duration)
-	}
-	if session.Spec.Sandbox.TTL != nil && session.Spec.Sandbox.TTL.Duration <= 0 {
-		return fmt.Errorf("a sandbox TTL of %s expires before it is read", session.Spec.Sandbox.TTL.Duration)
-	}
-	if session.Spec.TTL != nil && session.Spec.TTL.Duration > maxSessionLifetime {
-		return fmt.Errorf("a session TTL of %s is longer than the platform allows (%s)", session.Spec.TTL.Duration, maxSessionLifetime)
-	}
-	if session.Spec.Sandbox.TTL != nil && session.Spec.Sandbox.TTL.Duration > maxSessionLifetime {
-		return fmt.Errorf("a sandbox TTL of %s is longer than the platform allows (%s)", session.Spec.Sandbox.TTL.Duration, maxSessionLifetime)
-	}
-	if client == nil {
-		return nil
-	}
+	var max *metav1.Duration
 	scope, _ := session.EffectiveScope()
-	if scope.Kind != appv1.SessionScopeKindResourceGroup {
-		return nil
+	if client != nil && scope.Kind == appv1.SessionScopeKindResourceGroup && scope.Ref.Name != "" {
+		namespace := scope.Ref.Namespace
+		if namespace == "" {
+			namespace = session.Namespace
+		}
+		group := &appv1.ResourceGroup{}
+		key := types.NamespacedName{Namespace: namespace, Name: scope.Ref.Name}
+		// The controller checks the group again before making the session
+		// Ready, including when the webhook cache has not synced yet.
+		if err := client.Get(ctx, key, group); err == nil {
+			max = group.Spec.Agent.MaxSessionTTL
+		}
 	}
-	if scope.Ref.Name == "" {
-		return nil
+	if err := permission.ValidateSessionTTL(session.Spec.TTL, max); err != nil {
+		return err
 	}
-	namespace := scope.Ref.Namespace
-	if namespace == "" {
-		namespace = session.Namespace
-	}
-	group := &appv1.ResourceGroup{}
-	key := types.NamespacedName{Namespace: namespace, Name: scope.Ref.Name}
-	if err := client.Get(ctx, key, group); err != nil {
-		// The group is checked by the controller as well; a webhook that denied
-		// creation because a cache had not synced would refuse valid work.
-		return nil
-	}
-	max := group.Spec.Agent.MaxSessionTTL
-	if max == nil {
-		return nil
-	}
-	if session.Spec.TTL != nil && session.Spec.TTL.Duration > max.Duration {
-		return fmt.Errorf("the session TTL %s is longer than the group allows (%s)", session.Spec.TTL.Duration, max.Duration)
-	}
-	if session.Spec.Sandbox.TTL != nil && session.Spec.Sandbox.TTL.Duration > max.Duration {
-		return fmt.Errorf("the sandbox TTL %s is longer than the group allows (%s)", session.Spec.Sandbox.TTL.Duration, max.Duration)
-	}
-	return nil
+	return permission.ValidateSandboxTTL(session.Spec.Sandbox.TTL, max)
 }
 
 // sessionGrainRestricted reports whether the session belongs to a

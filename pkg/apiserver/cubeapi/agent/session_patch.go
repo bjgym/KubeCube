@@ -42,6 +42,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
@@ -99,6 +100,9 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 	patched.Spec.GroupRef = session.Spec.GroupRef
 	patched.Spec.Scope = session.Spec.Scope.DeepCopy()
 	patched.Spec.ModificationApproval = session.Spec.ModificationApproval.DeepCopy()
+	if !reflect.DeepEqual(session.Spec.TTL, patched.Spec.TTL) {
+		delete(patched.Annotations, aiTTLAnnotation)
+	}
 
 	if err := validateScopedSessionFields(&patched.Spec); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
@@ -148,11 +152,11 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 			groupMax = group.Spec.Agent.MaxSessionTTL
 		}
 	}
-	if err := validateSpecTTL(patched.Spec.TTL, groupMax); err != nil {
+	if err := permission.ValidateSessionTTL(patched.Spec.TTL, groupMax); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
-	if err := validateSessionTTL(patched.Spec.Sandbox.TTL, groupMax); err != nil {
+	if err := permission.ValidateSandboxTTL(patched.Spec.Sandbox.TTL, groupMax); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}

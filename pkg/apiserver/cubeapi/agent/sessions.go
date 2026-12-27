@@ -31,6 +31,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
@@ -52,14 +53,6 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 )
 
-// maxSessionTTL is the hard ceiling on a session's life, whatever a group asks
-// for. The group's own cap is the usual bound; this one exists so that a group
-// written with an enormous cap cannot produce a session that outlives the
-// deployment that issued it. AI working environments can additionally ask for
-// no practical limit through the AI access surface; that path records its own
-// far-future expiry instead of widening this ceiling.
-const maxSessionTTL = 24 * time.Hour
-
 // createSessionRequest is the human create body. Recreate is a create-time
 // option, not a field of the stored session: when true and a terminal
 // same-name session exists in the same group, that old record is replaced by a
@@ -72,6 +65,29 @@ type createSessionRequest struct {
 	Metadata   metav1.ObjectMeta      `json:"metadata"`
 	Spec       appv1.AgentSessionSpec `json:"spec"`
 	Recreate   bool                   `json:"recreate,omitempty"`
+
+	resetTTL bool
+}
+
+// UnmarshalJSON preserves the distinction between inheriting an omitted TTL
+// on rebuild and explicitly returning to the platform default with ttl: null.
+func (r *createSessionRequest) UnmarshalJSON(data []byte) error {
+	type request createSessionRequest
+	if err := json.Unmarshal(data, (*request)(r)); err != nil {
+		return err
+	}
+	if r.Recreate && r.Spec.TTL == nil {
+		var fields struct {
+			Spec struct {
+				TTL json.RawMessage `json:"ttl"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		r.resetTTL = fields.Spec.TTL != nil
+	}
+	return nil
 }
 
 // createSession opens a session for one group.
@@ -162,7 +178,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		sessionScope.Ref.Cluster = group.Spec.Cluster
 		sessionScope.Ref.Namespace = group.Namespace
 	}
-	if err := validateSpecTTL(requested.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+	if err := permission.ValidateSessionTTL(requested.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
@@ -204,7 +220,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support modification approval policies")
 			return
 		}
-	} else if err := validateSessionTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+	} else if err := permission.ValidateSandboxTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
@@ -275,7 +291,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			sandboxSpec.TTL = rebuildFrom.Spec.Sandbox.TTL
 		}
 		if !grain {
-			if err := validateSessionTTL(sandboxSpec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+			if err := permission.ValidateSandboxTTL(sandboxSpec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 				fail(c, http.StatusBadRequest, "%s", err.Error())
 				return
 			}
@@ -345,8 +361,12 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		if session.Spec.Approval == nil && rebuildFrom.Spec.Approval != nil {
 			session.Spec.Approval = rebuildFrom.Spec.Approval.DeepCopy()
 		}
-		if session.Spec.TTL == nil && rebuildFrom.Spec.TTL != nil {
-			session.Spec.TTL = &metav1.Duration{Duration: rebuildFrom.Spec.TTL.Duration}
+		if !requested.resetTTL && session.Spec.TTL == nil && rebuildFrom.Spec.TTL != nil {
+			if err := permission.ValidateSessionTTL(rebuildFrom.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+				fail(c, http.StatusBadRequest, "%s", err.Error())
+				return
+			}
+			session.Spec.TTL = rebuildFrom.Spec.TTL.DeepCopy()
 		}
 	}
 	if rebuildFrom != nil {
@@ -359,7 +379,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		if preset := rebuildFrom.Annotations[aiPresetAnnotation]; preset != "" {
 			session.Annotations = map[string]string{aiPresetAnnotation: preset}
 		}
-		if ttl, ok := rebuildFrom.Annotations[aiTTLAnnotation]; ok && ttl != "" {
+		if ttl := rebuildFrom.Annotations[aiTTLAnnotation]; ttl != "" && !requested.resetTTL && requested.Spec.TTL == nil {
 			if session.Annotations == nil {
 				session.Annotations = map[string]string{}
 			}
@@ -735,29 +755,4 @@ func defaultSessionTools(mode appv1.SessionMode) []appv1.ToolName {
 		out = append(out, name)
 	}
 	return out
-}
-
-// validateSessionTTL refuses a session that asks to live longer than its group
-// allows.
-//
-// The expiry itself is written by the controller when the session becomes
-// Ready, so this checks the request only: an asked-for TTL above the group's cap
-// is refused rather than quietly shortened, because a caller that asked for more
-// and got less would be told nothing about it.
-func validateSessionTTL(requested, groupMax *metav1.Duration) error {
-	if requested == nil {
-		return nil
-	}
-	if requested.Duration <= 0 {
-		return errString("the session asks for a ttl that is not positive")
-	}
-	if groupMax != nil && groupMax.Duration > 0 && requested.Duration > groupMax.Duration {
-		return errString("the session asks to live for " + requested.Duration.String() +
-			", and its group allows at most " + groupMax.Duration.String())
-	}
-	if requested.Duration > maxSessionTTL {
-		return errString("the session asks to live for " + requested.Duration.String() +
-			", and the platform allows at most " + maxSessionTTL.String())
-	}
-	return nil
 }

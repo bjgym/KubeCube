@@ -54,6 +54,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -460,10 +461,8 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 
 	status.Phase = appv1.SessionPhaseReady
 	status.ObservedGeneration = session.Generation
-	status.ExpiresAt = sessionTTLOf(session, group, now)
-	if status.ExpiresAt != nil {
-		status.SandboxExpiresAt = sandboxExpiresAtOf(session, status.ExpiresAt.Time, now)
-	}
+	setSessionExpiry(session, group, now, &status)
+	status.SandboxExpiresAt = sandboxExpiresAtOf(session, status.ExpiresAt.Time, now)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxProvisioningCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxRBACPendingCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxObjectConflictCondition)
@@ -478,9 +477,6 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 		return ctrl.Result{}, err
 	}
 
-	if status.ExpiresAt == nil {
-		status.ExpiresAt = &metav1.Time{Time: now.Add(sessionTTL(session, group))}
-	}
 	deadline := status.ExpiresAt.Time
 	if status.SandboxExpiresAt != nil && status.SandboxExpiresAt.Time.Before(deadline) {
 		deadline = status.SandboxExpiresAt.Time
@@ -728,31 +724,28 @@ func rbacBackoff(session *appv1.AgentSession, now time.Time) time.Duration {
 	}
 }
 
-// sessionTTLOf writes the expiry only once: a pass that finds one recorded keeps
-// it, so looking at a session does not extend its life. A sandbox session's TTL
-// is the group's cap or the platform default, whichever is shorter, exactly like
-// a readonly one.
-func sessionTTLOf(session *appv1.AgentSession, group *appv1.ResourceGroup, now time.Time) *metav1.Time {
-	if session.Status.ExpiresAt != nil {
-		return session.Status.ExpiresAt
-	}
-	return &metav1.Time{Time: now.Add(sessionTTL(session, group))}
-}
-
-// sandboxExpiresAtOf bounds the sandbox by its own TTL, never letting it
-// outlive the session. It is written once, like the session expiry.
+// sandboxExpiresAtOf never extends a running sandbox. A permanent session
+// with no sandbox TTL gets the usual finite platform default for its sandbox.
 func sandboxExpiresAtOf(session *appv1.AgentSession, sessionExpiresAt, now time.Time) *metav1.Time {
-	if session.Status.SandboxExpiresAt != nil {
-		return session.Status.SandboxExpiresAt
-	}
-	expiresAt := &metav1.Time{Time: sessionExpiresAt}
-	if session.Spec.Sandbox.TTL != nil && session.Spec.Sandbox.TTL.Duration > 0 {
-		candidate := now.Add(session.Spec.Sandbox.TTL.Duration)
-		if candidate.Before(sessionExpiresAt) {
-			return &metav1.Time{Time: candidate}
+	if current := session.Status.SandboxExpiresAt; current != nil {
+		if current.Time.Before(sessionExpiresAt) {
+			return current
 		}
+		return &metav1.Time{Time: sessionExpiresAt}
 	}
-	return expiresAt
+	var ttl time.Duration
+	if requested := session.Spec.Sandbox.TTL; requested != nil && requested.Duration > 0 {
+		ttl = requested.Duration
+	} else if session.Spec.TTL != nil && session.Spec.TTL.Duration == 0 {
+		ttl = sessionTTL(nil, nil)
+	}
+	if ttl > permission.MaxSessionTTL {
+		ttl = permission.MaxSessionTTL
+	}
+	if ttl > 0 && now.Add(ttl).Before(sessionExpiresAt) {
+		return &metav1.Time{Time: now.Add(ttl)}
+	}
+	return &metav1.Time{Time: sessionExpiresAt}
 }
 
 // refreshSmokeTests reads the Jobs of smoke tests still marked Pending and

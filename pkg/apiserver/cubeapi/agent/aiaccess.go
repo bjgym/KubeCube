@@ -85,11 +85,6 @@ const (
 	// revoke ends the session.
 	aiUnlimitedTTLSeconds int64 = -1
 
-	// aiUnlimitedTTL is the expiry recorded for aiUnlimitedTTLSeconds. It keeps
-	// the platform's mandatory-expiry invariant while giving the console's
-	// "不限制" choice a real, signed token.
-	aiUnlimitedTTL = 100 * 365 * 24 * time.Hour
-
 	// aiAccessLabel marks the session for selectors. It is an association
 	// marker only: it is not the group membership label and never enters the
 	// member scope.
@@ -224,7 +219,7 @@ func aiPresetOf(name string, grain bool) (appv1.SessionMode, []appv1.ToolName, b
 // platform ceiling and the group's own cap, whichever is smaller. The default
 // is the controller's own default, clamped to the cap.
 func aiTTLBounds(group *appv1.ResourceGroup) (time.Duration, time.Duration) {
-	max := maxSessionTTL
+	max := permission.MaxSessionTTL
 	if group != nil {
 		if cap := group.Spec.Agent.MaxSessionTTL; cap != nil && cap.Duration > 0 && cap.Duration < max {
 			max = cap.Duration
@@ -242,7 +237,23 @@ func aiTTLBounds(group *appv1.ResourceGroup) (time.Duration, time.Duration) {
 // policy, so it keeps its cap; a group without one takes the platform ceiling
 // for bounded choices and may ask for the effectively unlimited lifetime.
 func aiUnlimitedAllowed(group *appv1.ResourceGroup) bool {
-	return group == nil || group.Spec.Agent.MaxSessionTTL == nil || group.Spec.Agent.MaxSessionTTL.Duration <= 0
+	return group == nil || permission.AllowsPermanentSession(group.Spec.Agent.MaxSessionTTL)
+}
+
+// A session edited or rebuilt through the session API can have an explicit
+// lifetime that supersedes the AI onboarding annotation.
+func aiSessionTTLSeconds(session *appv1.AgentSession, requested int64) int64 {
+	if requested != 0 {
+		return requested
+	}
+	if ttl := session.Spec.TTL; ttl != nil {
+		if ttl.Duration == 0 {
+			return aiUnlimitedTTLSeconds
+		}
+		return int64(ttl.Duration / time.Second)
+	}
+	seconds, _ := strconv.ParseInt(session.Annotations[aiTTLAnnotation], 10, 64)
+	return seconds
 }
 
 // aiTTLOf validates a requested lifetime against the group's bound.
@@ -251,7 +262,7 @@ func aiTTLOf(seconds int64, group *appv1.ResourceGroup) (time.Duration, error) {
 		if !aiUnlimitedAllowed(group) {
 			return 0, errString("the group sets a maximum session TTL, so an AI session cannot be unlimited")
 		}
-		return aiUnlimitedTTL, nil
+		return permission.PermanentSessionTTL, nil
 	}
 	if seconds <= 0 {
 		return 0, errString("the AI session asks for a lifetime that is not positive")
@@ -561,10 +572,7 @@ func (h *Handler) issueAISessionToken(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the token request could not be read: %s", err.Error())
 		return
 	}
-	ttlSeconds := request.TTLSeconds
-	if ttlSeconds == 0 {
-		ttlSeconds, _ = strconv.ParseInt(session.Annotations[aiTTLAnnotation], 10, 64)
-	}
+	ttlSeconds := aiSessionTTLSeconds(session, request.TTLSeconds)
 	var ttl time.Duration
 	if ttlSeconds > 0 || ttlSeconds == aiUnlimitedTTLSeconds {
 		var err error
@@ -615,10 +623,7 @@ func (h *Handler) renewAISession(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the renewal request could not be read: %s", err.Error())
 		return
 	}
-	ttlSeconds := request.TTLSeconds
-	if ttlSeconds == 0 {
-		ttlSeconds, _ = strconv.ParseInt(session.Annotations[aiTTLAnnotation], 10, 64)
-	}
+	ttlSeconds := aiSessionTTLSeconds(session, request.TTLSeconds)
 	if ttlSeconds == 0 {
 		_, max := aiTTLBounds(group)
 		ttlSeconds = int64(max / time.Second)

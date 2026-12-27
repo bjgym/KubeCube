@@ -62,15 +62,18 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/ctrlmgr/options"
+	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
 )
@@ -110,6 +113,10 @@ const (
 	// SandboxExpiredCondition records that the sandbox reached its own TTL
 	// while the session, whose TTL is independent, remains alive.
 	SandboxExpiredCondition = "SandboxExpired"
+
+	// PermanentCondition distinguishes an applied opt-in from a legacy AI
+	// renewal, which may independently have a far-future deadline.
+	PermanentCondition = "Permanent"
 
 	// ExpiredCondition records why a session stopped being usable.
 	ExpiredCondition = "Expired"
@@ -199,12 +206,8 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 	}
 }
 
-// makeReady gives a readonly session its expiry and reports it Ready.
-//
-// The expiry is what makes the session usable at all: a token issued for a
-// session that never ends would be a credential nobody can retire. It is not
-// written twice: once recorded it stands, so a later pass does not extend the
-// life of a session by looking at it.
+// makeReady records the deadline for a readonly session or a session whose
+// sandbox has already ended.
 func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
 	scope, _ := session.EffectiveScope()
 	var group *appv1.ResourceGroup
@@ -244,14 +247,9 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 		}
 	}
 
-	expiresAt := session.Status.ExpiresAt
-	if expiresAt == nil {
-		expiresAt = &metav1.Time{Time: now.Add(sessionTTL(session, group))}
-	}
-
 	status := session.Status
 	status.Phase = appv1.SessionPhaseReady
-	status.ExpiresAt = expiresAt
+	setSessionExpiry(session, group, now, &status)
 	status.ObservedGeneration = session.Generation
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
@@ -265,7 +263,7 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 
 	// Expiry is a transition, not a poll: the session is looked at again exactly
 	// when it stops being usable.
-	return ctrl.Result{RequeueAfter: time.Until(expiresAt.Time)}, nil
+	return ctrl.Result{RequeueAfter: time.Until(status.ExpiresAt.Time)}, nil
 }
 
 // grainSession reports whether a session belongs to a namespace-grain workspace.
@@ -456,25 +454,61 @@ func (r *Reconciler) groupOf(ctx context.Context, session *appv1.AgentSession) (
 	return group, "", nil
 }
 
-// maxSessionLifetime is the platform's hard ceiling on one session's life,
-// independent of what a group asks for.
-const maxSessionLifetime = 24 * time.Hour
-
-// sessionTTL bounds a session's life by the session's own requested TTL, the
-// platform ceiling and the group's cap. The sandbox TTL is not part of this
-// calculation: the two lifetimes are independent.
-func sessionTTL(session *appv1.AgentSession, group *appv1.ResourceGroup) time.Duration {
-	ttl := env.MCPDefaultSessionTTL()
-	if session != nil && session.Spec.TTL != nil && session.Spec.TTL.Duration > 0 {
-		ttl = session.Spec.TTL.Duration
-	}
-	if ttl > maxSessionLifetime {
-		ttl = maxSessionLifetime
-	}
-	if group != nil {
-		if cap := group.Spec.Agent.MaxSessionTTL; cap != nil && cap.Duration > 0 && cap.Duration < ttl {
-			ttl = cap.Duration
+// setSessionExpiry writes a deadline once, except when the owner explicitly
+// switches between finite and permanent lifetimes. Ordinary reconciliations
+// must never extend a session or overwrite an AI access renewal.
+func setSessionExpiry(session *appv1.AgentSession, group *appv1.ResourceGroup, now time.Time, status *appv1.AgentSessionStatus) {
+	ttl := sessionTTL(session, group)
+	permanent := ttl == permission.PermanentSessionTTL
+	if status.ExpiresAt != nil && permanent == meta.IsStatusConditionTrue(status.Conditions, PermanentCondition) {
+		if session.Spec.TTL == nil || session.Spec.TTL.Duration != 0 {
+			meta.RemoveStatusCondition(&status.Conditions, PermanentCondition)
 		}
+		return
+	}
+	status.ExpiresAt = &metav1.Time{Time: now.Add(ttl)}
+	if permanent {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               PermanentCondition,
+			Status:             metav1.ConditionTrue,
+			Reason:             "PermanentTTL",
+			Message:            "The session has a permanent lifetime.",
+			ObservedGeneration: session.Generation,
+		})
+	} else if session.Spec.TTL != nil && session.Spec.TTL.Duration == 0 {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:               PermanentCondition,
+			Status:             metav1.ConditionFalse,
+			Reason:             "GroupLifetimeLimit",
+			Message:            "The resource group requires a finite session lifetime.",
+			ObservedGeneration: session.Generation,
+		})
+	} else {
+		meta.RemoveStatusCondition(&status.Conditions, PermanentCondition)
+	}
+}
+
+// sessionTTL also enforces group policy for objects stored without admission.
+func sessionTTL(session *appv1.AgentSession, group *appv1.ResourceGroup) time.Duration {
+	var cap *metav1.Duration
+	if group != nil {
+		cap = group.Spec.Agent.MaxSessionTTL
+	}
+	ttl := env.MCPDefaultSessionTTL()
+	if session != nil && session.Spec.TTL != nil {
+		requested := session.Spec.TTL.Duration
+		if requested == 0 && permission.AllowsPermanentSession(cap) {
+			return permission.PermanentSessionTTL
+		}
+		if requested > 0 {
+			ttl = requested
+		}
+	}
+	if ttl > permission.MaxSessionTTL {
+		ttl = permission.MaxSessionTTL
+	}
+	if cap != nil && cap.Duration > 0 && cap.Duration < ttl {
+		ttl = cap.Duration
 	}
 	return ttl
 }
@@ -539,6 +573,12 @@ func (r *Reconciler) expireSandbox(ctx context.Context, session *appv1.AgentSess
 			ObservedGeneration: session.Generation,
 		})
 		status.ObservedGeneration = session.Generation
+	}
+	if status.Phase == appv1.SessionPhaseReady {
+		session.Status = status
+		return r.makeReady(ctx, session, now)
+	}
+	if session.Status.SandboxNamespace != "" {
 		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -606,6 +646,27 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, key types.NamespacedNa
 	})
 }
 
+// permanentSessionsForGroup rechecks lifetime limits and group deletion
+// without waiting for a permanent session's own far-future deadline.
+func (r *Reconciler) permanentSessionsForGroup(ctx context.Context, group client.Object) []reconcile.Request {
+	sessions := &appv1.AgentSessionList{}
+	if err := r.List(ctx, sessions, client.InNamespace(group.GetNamespace())); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range sessions.Items {
+		session := &sessions.Items[i]
+		if session.Spec.TTL == nil || session.Spec.TTL.Duration != 0 || isTerminal(session.Status.Phase) {
+			continue
+		}
+		scope, _ := session.EffectiveScope()
+		if scope.Kind == appv1.SessionScopeKindResourceGroup && scope.Ref.UID == string(group.GetUID()) {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(session)})
+		}
+	}
+	return out
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
 	r := &Reconciler{
@@ -615,6 +676,8 @@ func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&appv1.AgentSession{}).
+		Watches(&appv1.ResourceGroup{}, handler.EnqueueRequestsFromMapFunc(r.permanentSessionsForGroup),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&appv1.AgentSandboxNetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 			policy, ok := obj.(*appv1.AgentSandboxNetworkPolicy)
 			if !ok {

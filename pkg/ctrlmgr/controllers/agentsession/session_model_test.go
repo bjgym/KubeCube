@@ -30,6 +30,7 @@ SOFTWARE.
 package agentsession
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -56,6 +57,89 @@ func TestSessionTTLUsesSpecAndIgnoresSandboxTTL(t *testing.T) {
 	}
 	if got := sessionTTL(session, nil); got != 3*time.Hour {
 		t.Fatalf("sessionTTL without a group = %s, want the session's 3h", got)
+	}
+}
+
+func TestPermanentSessionLifetimeTransitions(t *testing.T) {
+	session := newSession(appv1.SessionModeReadOnly)
+	session.Spec.TTL = &metav1.Duration{}
+	r, cli := newReconciler(t, newGroup(), session)
+	mustReconcile(t, r, testSessionName)
+	got := readSession(t, cli)
+	if got.Status.Phase != appv1.SessionPhaseReady || got.Status.ExpiresAt == nil || time.Until(got.Status.ExpiresAt.Time) < 99*365*24*time.Hour {
+		t.Fatalf("the permanent session needs a far-future signing deadline: %+v", got.Status)
+	}
+	deadline := got.Status.ExpiresAt
+	mustReconcile(t, r, testSessionName)
+	got = readSession(t, cli)
+	if !deadline.Equal(got.Status.ExpiresAt) {
+		t.Fatal("reconciliation moved the permanent deadline")
+	}
+	got.Spec.TTL = &metav1.Duration{Duration: time.Hour}
+	if err := cli.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, r, testSessionName)
+	got = readSession(t, cli)
+	if remaining := time.Until(got.Status.ExpiresAt.Time); remaining > time.Hour || remaining < 59*time.Minute {
+		t.Fatalf("switching back to 1h left %s", remaining)
+	}
+	got.Spec.TTL = &metav1.Duration{}
+	if err := cli.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, r, testSessionName)
+	got = readSession(t, cli)
+	if time.Until(got.Status.ExpiresAt.Time) < 99*365*24*time.Hour {
+		t.Fatalf("editing a finite session to permanent left the old deadline %v", got.Status.ExpiresAt)
+	}
+}
+
+func TestPermanentSessionRechecksGroupCap(t *testing.T) {
+	ctx := context.Background()
+	group := newGroup()
+	session := newSession(appv1.SessionModeReadOnly)
+	session.Spec.TTL = &metav1.Duration{}
+	r, cli := newReconciler(t, group, session)
+	mustReconcile(t, r, testSessionName)
+	group.Spec.Agent.MaxSessionTTL = &metav1.Duration{Duration: time.Hour}
+	if err := cli.Update(ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	requests := r.permanentSessionsForGroup(ctx, group)
+	if len(requests) != 1 || requests[0].Name != testSessionName {
+		t.Fatalf("group update enqueued %v", requests)
+	}
+	if _, err := r.Reconcile(ctx, requests[0]); err != nil {
+		t.Fatal(err)
+	}
+	got := readSession(t, cli)
+	applied := conditionOf(got, PermanentCondition)
+	if time.Until(got.Status.ExpiresAt.Time) > time.Hour || applied == nil || applied.Status != metav1.ConditionFalse {
+		t.Fatalf("new group limit did not bound the session: %+v", got.Status)
+	}
+}
+
+func TestPermanentSessionKeepsGroupAndSandboxBounds(t *testing.T) {
+	session := newSession(appv1.SessionModeSandbox)
+	session.Spec.TTL = &metav1.Duration{}
+	group := newGroup()
+	group.Spec.Agent.MaxSessionTTL = &metav1.Duration{Duration: time.Hour}
+	if ttl := sessionTTL(session, group); ttl > time.Hour || ttl <= 0 {
+		t.Fatalf("directly stored session escaped the group cap: %s", ttl)
+	}
+	now := time.Now()
+	expires := now.Add(100 * 365 * 24 * time.Hour)
+	if got := sandboxExpiresAtOf(session, expires, now); got == nil || !got.After(now) || got.After(now.Add(24*time.Hour)) {
+		t.Fatalf("the sandbox inherited a permanent session's deadline: %v", got)
+	}
+	session.Spec.Sandbox.TTL = &metav1.Duration{Duration: 3 * time.Hour}
+	if got := sandboxExpiresAtOf(session, expires, now); got == nil || got.Time.Sub(now) != 3*time.Hour {
+		t.Fatalf("explicit sandbox TTL ignored: %v", got)
+	}
+	session.Spec.Sandbox.TTL = &metav1.Duration{Duration: 48 * time.Hour}
+	if got := sandboxExpiresAtOf(session, expires, now); got == nil || got.Time.Sub(now) != 24*time.Hour {
+		t.Fatalf("directly stored sandbox escaped its platform limit: %v", got)
 	}
 }
 

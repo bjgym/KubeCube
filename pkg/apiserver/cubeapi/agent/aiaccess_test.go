@@ -419,6 +419,29 @@ func TestIssueAISessionTokenHonoursUnlimitedTTL(t *testing.T) {
 	}
 }
 
+func TestPermanentSessionOverridesAIOnboardingLifetime(t *testing.T) {
+	t.Setenv("MCP_TOKEN_SECRET", "unit-test-secret")
+	group := groupObject()
+	group.Spec.Agent.MaxSessionTTL = nil
+	session := aiSessionObject("ai-uid-1", aiPresetAnalyze, appv1.SessionPhaseReady, "", time.Hour)
+	session.Spec.TTL = &metav1.Duration{}
+	startPlatform(t, []client.Object{group, session}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	for _, action := range []string{"token", "renew"} {
+		recorder := perform(router, http.MethodPost,
+			"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/ai-sessions/ai-sess-1/"+action, testUser, nil)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("POST %s = %d, want 200", action, recorder.Code)
+		}
+		var answer aiAnswers
+		decodeInto(t, recorder, &answer)
+		if exp := answer.Session.Status.ExpiresAt; exp == nil || time.Until(exp.Time) < 99*365*24*time.Hour {
+			t.Fatalf("%s applied the stale onboarding lifetime: %v", action, exp)
+		}
+	}
+}
+
 func TestAIPresetsAllowsUnlimitedWithoutAGroupCap(t *testing.T) {
 	group := groupObject()
 	group.Spec.Agent.MaxSessionTTL = nil

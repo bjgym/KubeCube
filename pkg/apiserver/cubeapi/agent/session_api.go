@@ -364,7 +364,7 @@ func (h *Handler) createControlPlaneSession(c *gin.Context, user string, request
 		if session.Spec.Approval == nil && previous.Spec.Approval != nil {
 			session.Spec.Approval = previous.Spec.Approval.DeepCopy()
 		}
-		if session.Spec.TTL == nil && previous.Spec.TTL != nil {
+		if !requested.resetTTL && session.Spec.TTL == nil && previous.Spec.TTL != nil {
 			session.Spec.TTL = &metav1.Duration{Duration: previous.Spec.TTL.Duration}
 		}
 		prevScope, _ := previous.EffectiveScope()
@@ -446,7 +446,7 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 	if requested.Spec.Scope != nil {
 		scope.Ref.Cluster = requested.Spec.Scope.Ref.Cluster
 	}
-	if err := validateSpecTTL(requested.Spec.TTL, nil); err != nil {
+	if err := permission.ValidateSessionTTL(requested.Spec.TTL, nil); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return nil, false
 	}
@@ -572,11 +572,11 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 		return nil, false
 	}
 	bound := canonicalResourceGroupScope(group)
-	if err := validateSpecTTL(requested.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+	if err := permission.ValidateSessionTTL(requested.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return nil, false
 	}
-	if err := validateSessionTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
+	if err := permission.ValidateSandboxTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return nil, false
 	}

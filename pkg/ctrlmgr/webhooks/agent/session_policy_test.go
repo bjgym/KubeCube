@@ -102,6 +102,27 @@ func TestAllThreeScopeUIDsAreImmutable(t *testing.T) {
 	}
 }
 
+func TestPermanentSessionAdmission(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []appv1.SessionScopeKind{appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject, appv1.SessionScopeKindResourceGroup} {
+		session := scopedSession(kind)
+		session.Spec.TTL = duration(0)
+		if err := ValidateAgentSession(ctx, nil, session); err != nil {
+			t.Errorf("permanent %s session rejected: %v", kind, err)
+		}
+		session.Spec.TTL = duration(-time.Second)
+		if err := ValidateAgentSession(ctx, nil, session); err == nil {
+			t.Errorf("%s session accepted a negative TTL", kind)
+		}
+	}
+	session := scopedSession(appv1.SessionScopeKindResourceGroup)
+	session.Spec.TTL = duration(0)
+	session.Spec.Sandbox.TTL = duration(0)
+	if err := ValidateAgentSession(ctx, nil, session); err == nil {
+		t.Error("permanent sandbox TTL was accepted")
+	}
+}
+
 // The session TTL and the sandbox TTL are two lifetimes. Either may be the
 // shorter one, and the group's maximum bounds each of them independently.
 func TestSessionAndSandboxTTLsAreBoundedIndependently(t *testing.T) {
@@ -119,6 +140,10 @@ func TestSessionAndSandboxTTLsAreBoundedIndependently(t *testing.T) {
 
 	if err := ValidateAgentSession(context.Background(), cli, session); err == nil {
 		t.Fatal("a session TTL longer than the group allows was accepted")
+	}
+	session.Spec.TTL = duration(0)
+	if err := ValidateAgentSession(context.Background(), cli, session); err == nil {
+		t.Fatal("a permanent session bypassed the group cap")
 	}
 	session.Spec.TTL = duration(2 * time.Hour)
 	session.Spec.Sandbox.TTL = duration(4 * time.Hour)

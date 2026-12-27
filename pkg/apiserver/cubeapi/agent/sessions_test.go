@@ -32,12 +32,110 @@ package agent
 import (
 	"net/http"
 	"testing"
+	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 )
+
+func TestCreateSessionPermanentTTL(t *testing.T) {
+	path := "/api/v1/cube/agentsessions"
+	for _, tc := range []struct {
+		ttl    string
+		capped bool
+		want   int
+	}{
+		{"0s", false, http.StatusAccepted},
+		{"0s", true, http.StatusBadRequest},
+		{"-1s", false, http.StatusBadRequest},
+		{"25h", false, http.StatusBadRequest},
+		{"2h", true, http.StatusAccepted},
+	} {
+		t.Run(tc.ttl, func(t *testing.T) {
+			group := groupObject()
+			if !tc.capped {
+				group.Spec.Agent.MaxSessionTTL = nil
+			}
+			startPlatform(t, []client.Object{group}, nil)
+			withAuthorize(t, allowAll)
+			body := `{"metadata":{"name":"sess-ttl"},"spec":{"groupRef":{"name":"` + testGroupName +
+				`","namespace":"` + testNamespace + `","cluster":"` + testCluster + `"},"ttl":"` + tc.ttl + `"}}`
+			recorder := perform(newManualRouter(), http.MethodPost, path, testUser, []byte(body))
+			if recorder.Code != tc.want {
+				t.Fatalf("POST ttl %s with cap %t = %d, want %d: %s", tc.ttl, tc.capped, recorder.Code, tc.want, recorder.Body.String())
+			}
+			if tc.want == http.StatusAccepted {
+				var answer struct {
+					Session appv1.AgentSession `json:"session"`
+				}
+				decodeInto(t, recorder, &answer)
+				ttl := answer.Session.Spec.TTL
+				if ttl == nil || tc.ttl == "0s" && ttl.Duration != 0 {
+					t.Fatalf("requested %s, got %v", tc.ttl, ttl)
+				}
+			}
+		})
+	}
+}
+
+func TestPermanentSessionTokenAndRevocation(t *testing.T) {
+	const secret = "unit-test-secret"
+	t.Setenv("MCP_TOKEN_SECRET", secret)
+	group := groupObject()
+	group.Spec.Agent.MaxSessionTTL = nil
+	session := sessionObject("permanent", appv1.SessionPhaseReady, "")
+	session.Spec.TTL = &metav1.Duration{}
+	session.Status.ExpiresAt = &metav1.Time{Time: time.Now().Add(permission.PermanentSessionTTL)}
+	startPlatform(t, []client.Object{group, session}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	path := "/api/v1/cube/agentsessions/" + testNamespace + "/sess-1"
+	recorder := perform(router, http.MethodPost, path+"/token", testUser, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("signing a permanent session token: %d", recorder.Code)
+	}
+	var answer struct {
+		Token string `json:"token"`
+	}
+	decodeInto(t, recorder, &answer)
+	if tokenOf(t, secret, answer.Token).ExpiresAt.Unix() != session.Status.ExpiresAt.Unix() {
+		t.Fatal("token did not carry the permanent session deadline")
+	}
+	if got := perform(router, http.MethodDelete, path, testUser, nil); got.Code != http.StatusOK {
+		t.Fatalf("revoking a permanent session: %d", got.Code)
+	}
+	if got := perform(router, http.MethodPost, path+"/token", testUser, nil); got.Code != http.StatusConflict {
+		t.Fatalf("signing after revocation: got %d, want 409", got.Code)
+	}
+}
+
+func TestRebuildPermanentSessionHonoursNewCapAndExplicitDefault(t *testing.T) {
+	previous := sessionObject("previous", appv1.SessionPhaseRevoked, "")
+	previous.Spec.TTL = &metav1.Duration{}
+	startPlatform(t, []client.Object{groupObject(), previous}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	path := "/api/v1/cube/resourcegroups/" + testNamespace + "/" + testGroupName + "/sessions"
+	body := `{"metadata":{"name":"sess-1"},"recreate":true,"spec":`
+	recorder := perform(router, http.MethodPost, path, testUser, []byte(body+`{}}`))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("rebuild inherited permanent TTL under a cap: %d %s", recorder.Code, recorder.Body.String())
+	}
+	recorder = perform(router, http.MethodPost, path, testUser, []byte(body+`{"ttl":null}}`))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("rebuild with explicit default = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var answer struct {
+		Session appv1.AgentSession `json:"session"`
+	}
+	decodeInto(t, recorder, &answer)
+	if answer.Session.Spec.TTL != nil {
+		t.Fatalf("explicit default inherited %v", answer.Session.Spec.TTL)
+	}
+}
 
 // A sandbox session gets the whole catalogue, while a readonly session gets
 // neither the writes it cannot make nor the modification request tools, which

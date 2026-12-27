@@ -46,6 +46,26 @@ The core resource tools use the authorization classes below. Environment and gat
 | Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
 | Modification request (4) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload` | A request-only tool: a sandbox session whose allowlist carries it asks for one typed operation on one target; the call records a `ModificationRequest` and normally writes nothing. Normally the session owner consents and target authorities approve; a request matching the session's embedded policy default approval for that group member and tool instead executes once immediately as the owner. The decision uses the session mode, allowlist, applicable policies and the group's kind policy, not an object authorization; a `PermissionRequest` cannot ask for one. |
 
+## Session lifetime
+
+Omit `spec.ttl` on creation to use the platform default (normally two hours).
+A positive duration such as `30m` or `8h` is limited to 24 hours and any
+shorter resource group limit. To keep a tenant, project or uncapped resource
+group session until you revoke it, set `spec.ttl` to `"0s"`. A group with a
+positive `spec.agent.maxSessionTTL` rejects permanent sessions.
+
+Permanent sessions use the same 100-year expiry as unlimited AI access so
+that every token still has a signed deadline. When switching a live session
+to permanent, wait for the `Permanent` condition to become true, then issue a
+new token and update the client. Existing tokens retain their original
+deadlines. Revoked and expired sessions require a rebuild.
+
+Set `spec.ttl` to `null` on edit or rebuild to return to the platform default.
+Omitting it keeps the previous choice. The sandbox has a separate, positive
+`spec.sandbox.ttl` of at most 24 hours. If omitted, a new sandbox follows the
+finite session deadline or uses the platform default for a permanent session.
+Extending a session does not extend a running sandbox.
+
 ## Diagnose and follow up on a tool call
 
 `tools/list` shows the session's permitted subset. To diagnose one absent

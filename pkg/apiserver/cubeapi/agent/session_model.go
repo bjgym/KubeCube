@@ -34,8 +34,6 @@ import (
 	"sort"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
@@ -290,25 +288,6 @@ func validateSessionApprovalOperations(operations []appv1.ApprovalOperation) err
 			return fmt.Errorf("an approval rule lists the operation %q more than once", operation)
 		}
 		seen[operation] = true
-	}
-	return nil
-}
-
-// validateSpecTTL checks a session's own lifetime against the group's ceiling.
-// A nil request is the platform default. The ceiling is the same one the
-// legacy sandbox TTL was bounded by; an absent group leaves the platform cap.
-func validateSpecTTL(ttl, groupMax *metav1.Duration) error {
-	if ttl == nil {
-		return nil
-	}
-	if ttl.Duration <= 0 {
-		return fmt.Errorf("the session asks for a ttl that is not positive")
-	}
-	if groupMax != nil && groupMax.Duration > 0 && ttl.Duration > groupMax.Duration {
-		return fmt.Errorf("the session asks to live for %s, and its group allows at most %s", ttl.Duration, groupMax.Duration)
-	}
-	if ttl.Duration > maxSessionTTL {
-		return fmt.Errorf("the session asks to live for %s, and the platform allows at most %s", ttl.Duration, maxSessionTTL)
 	}
 	return nil
 }
