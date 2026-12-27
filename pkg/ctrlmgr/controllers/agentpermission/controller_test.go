@@ -557,3 +557,37 @@ func TestSettleKeepsARevokedAuthorizationRevoked(t *testing.T) {
 		t.Errorf("phase = %q, want %q to survive this pass", after.Status.Phase, appv1.PermissionPhaseRevoked)
 	}
 }
+
+func TestScopeProbeBaseline(t *testing.T) {
+	for _, kind := range []appv1.SessionScopeKind{appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject, appv1.SessionScopeKindResourceGroup} {
+		t.Run(string(kind), func(t *testing.T) {
+			session := newSession(testGroupUID, "Ready")
+			effective, _ := session.EffectiveScope()
+			effective.Kind = kind
+			session.Spec.Scope = &effective
+			session.Spec.GroupRef = appv1.GroupRef{}
+			group := newGroup(1, 0)
+			r, cli := newReconciler(t, group, session)
+			requests := r.sessionToBaseline(context.Background(), session)
+			count, err := r.activeSessions(context.Background(), group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if kind == appv1.SessionScopeKindResourceGroup {
+				want = 1
+			}
+			if len(requests) != want || count != want {
+				t.Errorf("queued=%d active sessions=%d, want %d each", len(requests), count, want)
+			}
+			mustReconcile(t, r, BaselineName(group.Name))
+			permissions := &appv1.AgentPermissionList{}
+			if err := cli.List(context.Background(), permissions); err != nil {
+				t.Fatal(err)
+			}
+			if len(permissions.Items) != want {
+				t.Errorf("got %d baselines, want %d", len(permissions.Items), want)
+			}
+		})
+	}
+}

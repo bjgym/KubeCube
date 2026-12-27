@@ -352,8 +352,12 @@ func (r *Reconciler) activeSessions(ctx context.Context, group *appv1.ResourceGr
 }
 
 func refersToGroup(session *appv1.AgentSession, group *appv1.ResourceGroup) bool {
-	ref := session.Spec.GroupRef
-	if ref.Name != group.Name {
+	scope, explicit := session.EffectiveScope()
+	ref := scope.Ref
+	if scope.Kind != appv1.SessionScopeKindResourceGroup || ref.Name != group.Name {
+		return false
+	}
+	if explicit && (ref.UID == "" || ref.Namespace != group.Namespace || ref.Cluster != group.Spec.Cluster) {
 		return false
 	}
 	if ref.UID != "" && group.UID != "" && ref.UID != string(group.UID) {
@@ -443,11 +447,15 @@ func groupOfBaseline(permissionName string) (string, bool) {
 // sessionToBaseline maps a session to the baseline its group needs.
 func (r *Reconciler) sessionToBaseline(_ context.Context, obj client.Object) []reconcile.Request {
 	session, ok := obj.(*appv1.AgentSession)
-	if !ok || session.Spec.GroupRef.Name == "" || session.Namespace == "" {
+	if !ok || session.Namespace == "" {
+		return nil
+	}
+	scope, _ := session.EffectiveScope()
+	if scope.Kind != appv1.SessionScopeKindResourceGroup || scope.Ref.Name == "" {
 		return nil
 	}
 	return []reconcile.Request{{
-		NamespacedName: types.NamespacedName{Namespace: session.Namespace, Name: BaselineName(session.Spec.GroupRef.Name)},
+		NamespacedName: types.NamespacedName{Namespace: session.Namespace, Name: BaselineName(scope.Ref.Name)},
 	}}
 }
 

@@ -682,12 +682,16 @@ func buildSessionResolver(ctx context.Context, session *appv1.AgentSession) (per
 	var group *appv1.ResourceGroup
 	var objects []*unstructured.Unstructured
 	if effective.Kind == appv1.SessionScopeKindResourceGroup {
-		readGroup, err := GroupOfSession(ctx, session)
+		// Discovery uses the same group identity as the permission loader.
+		// Keep the original session for its scope consistency checks.
+		scoped := *session
+		scoped.Spec.GroupRef = appv1.GroupRef(effective.Ref)
+		readGroup, err := GroupOfSession(ctx, &scoped)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		group = readGroup
-		objects, err = groupObjectsOf(ctx, *session)
+		objects, err = groupObjectsOf(ctx, scoped)
 		if err != nil {
 			return nil, nil, nil, err
 		}

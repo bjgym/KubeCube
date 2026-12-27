@@ -152,6 +152,11 @@ func (s Session) Authorize(tool Tool) error {
 		return &Refusal{Tool: tool.Name, Reason: "the session is not granted this tool"}
 	case s.Scoped && !s.Scope.Valid():
 		return &Refusal{Tool: tool.Name, Reason: "the session's scope is not a valid identity"}
+	// Older troubleshooting presets include group tools at every scope.
+	// Keep accepting the preset, but only offer and run tools with a target.
+	case s.Scoped && s.Scope.Kind != scope.KindResourceGroup &&
+		(tool.Name == string(appv1.ToolDescribeGroup) || tool.Name == string(appv1.ToolListGroupResources)):
+		return &Refusal{Tool: tool.Name, Reason: fmt.Sprintf("this session has %s scope. Group queries require a ResourceGroup session", s.Scope.Kind)}
 	case s.Scoped && !s.capabilityAllows(tool):
 		return &Refusal{Tool: tool.Name, Reason: s.capabilityReason(tool)}
 	case s.Scoped && !s.environmentAllows(tool):

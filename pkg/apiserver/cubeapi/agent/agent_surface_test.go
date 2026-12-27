@@ -983,3 +983,127 @@ func TestNormalClusterReadStillImpersonatesTheOwner(t *testing.T) {
 		}
 	}
 }
+
+// Include the REST request builder's name validation that the in-memory client skips.
+type validatingGroupClient struct{ client.Client }
+
+func (v validatingGroupClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := new(rest.Request).Name(key.Name).Error(); err != nil {
+		return err
+	}
+	return v.Client.Get(ctx, key, obj, opts...)
+}
+
+type validatingPivot struct{ mgrclient.Client }
+
+func (v validatingPivot) Direct() client.Client {
+	return validatingGroupClient{v.Client.Direct()}
+}
+
+func TestScopeProbeGroupReads(t *testing.T) {
+	for _, variant := range []string{"Tenant", "Project", "ResourceGroup", "Legacy"} {
+		t.Run(variant, func(t *testing.T) {
+			session := readySession()
+			session.Spec.Tools = append(session.Spec.Tools, appv1.ToolDescribeGroup)
+			baseline := &appv1.AgentPermission{
+				ObjectMeta: metav1.ObjectMeta{Name: "baseline", Namespace: testNamespace},
+				Spec:       appv1.AgentPermissionSpec{Cluster: testCluster, GroupRef: session.Spec.GroupRef.DeepCopy(), Source: appv1.PermissionSourceBaseline, Effect: appv1.PermissionEffectAllow},
+				Status:     appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseActive},
+			}
+			manual := baseline.DeepCopy()
+			manual.Name = "manual-group"
+			manual.Spec.Source = appv1.PermissionSourceManual
+			manual.Spec.Namespaces = []string{testNamespace}
+			manual.Spec.Tools = []appv1.ToolName{appv1.ToolGetResource}
+			other := manual.DeepCopy()
+			other.Name = "unrelated-group"
+			other.Spec.GroupRef.UID = "other-uid"
+			expired := manual.DeepCopy()
+			expired.Name = "expired"
+			expired.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+			expired.Spec.TTL = &metav1.Duration{Duration: time.Minute}
+			wantCode, wantGrants := http.StatusOK, 2
+			switch variant {
+			case "Legacy":
+			case "ResourceGroup":
+				effective, _ := session.EffectiveScope()
+				session.Spec.Scope = &effective
+				session.Spec.GroupRef = appv1.GroupRef{}
+			default:
+				session.Spec.Scope = &appv1.SessionScope{Kind: appv1.SessionScopeKind(variant), Ref: appv1.ScopeRef{Name: "team", UID: "team-uid", Cluster: testCluster}}
+				session.Spec.GroupRef = appv1.GroupRef{}
+				wantCode, wantGrants = http.StatusConflict, 0
+			}
+			startPlatform(t, []client.Object{groupObject(), baseline, manual, other, expired}, nil)
+			p, err := multicluster.Interface().Get(constants.LocalCluster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := p.Client
+			p.Client = validatingPivot{original}
+			t.Cleanup(func() { p.Client = original })
+			withGroupObjects(t, nil)
+			router := newSurfaceRouter(session, stubResolver{})
+			for _, path := range []string{agentapi.GroupDescription(), agentapi.Group()} {
+				w := perform(router, http.MethodGet, path, "", nil)
+				if w.Code != wantCode {
+					t.Errorf("%s got HTTP %d (want %d): %s", path, w.Code, wantCode, w.Body.String())
+				}
+			}
+			if variant == "ResourceGroup" {
+				resolver, group, _, err := buildSessionResolver(context.Background(), session)
+				if err != nil || group == nil || group.Name != testGroupName {
+					t.Errorf("effective permissions could not resolve the scoped group: %v", err)
+				} else if set, ok := resolver.(permission.Set); !ok || len(set.Grants) != wantGrants {
+					t.Errorf("expected both the baseline and manual grant in the effective permissions")
+				}
+			}
+			w := perform(router, http.MethodGet, agentapi.Permissions(), "", nil)
+			var answer struct{ Active, Absorbed []appv1.AgentPermission }
+			decodeInto(t, w, &answer)
+			if w.Code != http.StatusOK || len(answer.Active) != wantGrants || len(answer.Absorbed) != 0 {
+				t.Errorf("want %d active grants, got %s", wantGrants, w.Body.String())
+			}
+			for _, grant := range answer.Active {
+				if grant.Name != baseline.Name && grant.Name != manual.Name {
+					t.Errorf("unexpected grant %q in list_permissions", grant.Name)
+				}
+			}
+			if variant != "Legacy" && session.Spec.GroupRef.Name != "" {
+				t.Fatal("discovery changed the original session")
+			}
+		})
+	}
+}
+
+func TestScopeProbeSessionPermissions(t *testing.T) {
+	for _, kind := range []appv1.SessionScopeKind{appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject} {
+		t.Run(string(kind), func(t *testing.T) {
+			session := readySession()
+			session.Spec.GroupRef = appv1.GroupRef{}
+			session.Spec.Scope = &appv1.SessionScope{
+				Kind: kind,
+				Ref:  appv1.ScopeRef{Name: "team", UID: "team-uid", Cluster: testCluster},
+			}
+			grant := &appv1.AgentPermission{
+				ObjectMeta: metav1.ObjectMeta{Name: "session-read", Namespace: session.Namespace},
+				Spec: appv1.AgentPermissionSpec{
+					SessionRef: &appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+					Cluster:    testCluster, Namespaces: []string{testNamespace}, Tools: []appv1.ToolName{appv1.ToolGetResource},
+					Source: appv1.PermissionSourceRequest, Effect: appv1.PermissionEffectAllow,
+				},
+				Status: appv1.AgentPermissionStatus{Phase: appv1.PermissionPhaseActive},
+			}
+			other := grant.DeepCopy()
+			other.Name = "other-cluster"
+			other.Spec.Cluster = "member-b"
+			startPlatform(t, []client.Object{grant, other}, nil)
+			w := perform(newSurfaceRouter(session, stubResolver{}), http.MethodGet, agentapi.Permissions(), "", nil)
+			var answer struct{ Active, Absorbed []appv1.AgentPermission }
+			decodeInto(t, w, &answer)
+			if w.Code != http.StatusOK || len(answer.Active) != 1 || answer.Active[0].Name != grant.Name || len(answer.Absorbed) != 0 {
+				t.Errorf("want only the session grant for %s, got %s", testCluster, w.Body.String())
+			}
+		})
+	}
+}

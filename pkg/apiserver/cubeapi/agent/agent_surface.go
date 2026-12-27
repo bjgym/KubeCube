@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
@@ -168,6 +169,30 @@ func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, boo
 	return access, true
 }
 
+// requireDiscoverySession projects the effective scope onto the copy used by
+// group and permission discovery. A tenant or project has no group baseline.
+func requireDiscoverySession(c *gin.Context, groupRequired bool) (appv1.AgentSession, bool) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return appv1.AgentSession{}, false
+	}
+	scope, _ := session.EffectiveScope()
+	if scope.Kind == appv1.SessionScopeKindResourceGroup {
+		session.Spec.GroupRef = appv1.GroupRef(scope.Ref)
+	} else {
+		session.Spec.GroupRef = appv1.GroupRef{}
+		if groupRequired {
+			fail(c, http.StatusConflict, "this session has %s scope. Group queries require a ResourceGroup session", scope.Kind)
+			return appv1.AgentSession{}, false
+		}
+	}
+	if groupRequired && (session.Spec.GroupRef.Name == "" || session.Spec.GroupRef.UID == "") {
+		fail(c, http.StatusConflict, "the session is missing its resource group name or UID")
+		return appv1.AgentSession{}, false
+	}
+	return session, true
+}
+
 // listGroupResources answers the objects this session's group holds.
 //
 // The list is the group's membership as the platform computes it: the declared
@@ -176,13 +201,8 @@ func agentAccess(c *gin.Context, session appv1.AgentSession) (*memberAccess, boo
 // authorization: what the session may read is decided per object, and this
 // answer only says what exists.
 func listGroupResources(c *gin.Context) {
-	session, ok := requireAgentSession(c)
+	session, ok := requireDiscoverySession(c, true)
 	if !ok {
-		return
-	}
-
-	if session.Spec.GroupRef.UID == "" {
-		fail(c, http.StatusConflict, "the session is not bound to a group, so there is no list to answer")
 		return
 	}
 
@@ -461,23 +481,13 @@ func lists(verbs []string) bool {
 // describeGroup answers what the session's group is and what the session may do
 // with it.
 func describeGroup(c *gin.Context) {
-	session, ok := requireAgentSession(c)
+	session, ok := requireDiscoverySession(c, true)
 	if !ok {
 		return
 	}
 
-	cli, err := pivot()
+	group, err := GroupOfSession(c.Request.Context(), &session)
 	if err != nil {
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return
-	}
-
-	group := &appv1.ResourceGroup{}
-	// The group lives beside its session on the pivot. For a namespace-grain
-	// session both sit in the derived storage namespace, and the session's
-	// groupRef carries that stored address.
-	key := clientKey(session.Spec.GroupRef.Namespace, session.Spec.GroupRef.Name)
-	if err := cli.Direct().Get(c.Request.Context(), key, group); err != nil {
 		if apierrors.IsNotFound(err) {
 			fail(c, http.StatusNotFound, "the session's group was not found")
 			return
@@ -523,7 +533,7 @@ func describeGroup(c *gin.Context) {
 // names; the second column is what lets a person see that a narrower grant is
 // redundant rather than gone.
 func listPermissions(c *gin.Context) {
-	session, ok := requireAgentSession(c)
+	session, ok := requireDiscoverySession(c, false)
 	if !ok {
 		return
 	}
@@ -552,12 +562,22 @@ func listPermissions(c *gin.Context) {
 
 	active := make([]appv1.AgentPermission, 0, len(list.Items))
 	absorbed := make([]appv1.AgentPermission, 0, len(list.Items))
+	now := time.Now()
+	var cluster string
+	if sessionUsesExplicitScope(&session) {
+		cluster = sessionScopeCluster(&session)
+	}
 	for i := range list.Items {
 		grant := &list.Items[i]
-		if !appliesToSession(grant, session) {
+		// Apply the same scope boundaries as the permission loader before
+		// checking the grant's subject, status and lifetime.
+		if cluster != "" && grant.Spec.Cluster != "" && grant.Spec.Cluster != cluster {
 			continue
 		}
-		if grant.Status.Phase != "" && grant.Status.Phase != appv1.PermissionPhaseActive {
+		if grant.Spec.Source == appv1.PermissionSourceBaseline && session.Spec.GroupRef.UID == "" {
+			continue
+		}
+		if _, applies := permission.GrantOf(grant, &session, now); !applies {
 			continue
 		}
 		presented := *grant.DeepCopy()
@@ -588,14 +608,6 @@ func presentPermission(grant *appv1.AgentPermission, logicalNamespace string, gr
 		grant.Spec.SessionRef.Namespace = logicalNamespace
 	}
 	agentgrain.StripAddressAnnotations(grant)
-}
-
-// appliesToSession reports whether an authorization is in force for one session.
-func appliesToSession(grant *appv1.AgentPermission, session appv1.AgentSession) bool {
-	if grant.Spec.Source == appv1.PermissionSourceBaseline {
-		return grant.Spec.GroupRef != nil && grant.Spec.GroupRef.UID == session.Spec.GroupRef.UID
-	}
-	return grant.Spec.SessionRef != nil && grant.Spec.SessionRef.UID == string(session.UID)
 }
 
 // getResource answers one object the session may read.

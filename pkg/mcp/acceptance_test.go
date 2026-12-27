@@ -383,3 +383,29 @@ func TestAcceptance18GrainReadonlySession(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeProbeMCP(t *testing.T) {
+	for _, kind := range []appv1.SessionScopeKind{appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject, appv1.SessionScopeKindResourceGroup} {
+		t.Run(string(kind), func(t *testing.T) {
+			session := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
+				appv1.ToolDescribeGroup, appv1.ToolListGroupResources, appv1.ToolListPermissions, appv1.ToolRequestPermission, appv1.ToolGetResource)
+			session.Spec.Scope.Kind = kind
+			live, err := Resolve(session, establishedFrom(t, session))
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := map[string]bool{}
+			for _, tool := range (&Server{}).advertised(live) {
+				seen[tool["name"].(string)] = true
+			}
+			for _, name := range session.Spec.Tools {
+				groupOnly := name == appv1.ToolDescribeGroup || name == appv1.ToolListGroupResources
+				want := !groupOnly || kind == appv1.SessionScopeKindResourceGroup
+				allowed := live.Authorize(mustTool(t, string(name))) == nil
+				if seen[string(name)] != want || allowed != want {
+					t.Errorf("%s advertised=%v allowed=%v, want %v", name, seen[string(name)], allowed, want)
+				}
+			}
+		})
+	}
+}
