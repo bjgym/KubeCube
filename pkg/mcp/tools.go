@@ -158,12 +158,12 @@ func Catalogue() []Tool {
 			Name:        "request_permission",
 			Class:       ClassSession,
 			Tier:        TierSubmit,
-			Description: "Ask for scope this session does not hold. A person decides it; the receipt is the answer.",
+			Description: "Request temporary read access. The session owner decides privately and may ask an administrator for help if access is missing. Check the receipt before reading.",
 			InputSchema: schema(map[string]interface{}{
 				"namespaces": stringArrayProp("Namespaces the requested scope covers."),
 				"target":     targetProp("What the requested scope selects inside those namespaces."),
-				"tools":      stringArrayProp("Selected read tools to request within the current session scope."),
-				"reason":     stringProp("Why the session needs this scope. A reviewer reads it first."),
+				"tools":      stringArrayProp("Select from get_resource, list_resources, get_logs, get_events and render_member within the session's tools."),
+				"reason":     stringProp("Explain to the session owner why the session needs this scope."),
 				"ttl":        stringProp("How long the requested scope should last, for example 1h."),
 				"idempotencyKey": stringProp(
 					"The caller's key for this submission, so a retry is answered with the same request."),

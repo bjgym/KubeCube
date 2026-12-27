@@ -151,6 +151,18 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 		phase := value(data, "phase")
 		g.Summary = fmt.Sprintf("Request %s, phase %s.", id, phase)
 		g.Details = map[string]any{"requestId": id, "phase": phase, "waitingOn": data["waitingOn"], "links": data["links"]}
+		if phase == "Pending" && (data["kind"] == "PermissionRequest" || name == "request_permission") {
+			if waiting := array(data, "waitingOn"); len(waiting) == 1 {
+				switch waiting[0] {
+				case "owner":
+					g.Summary += " Waiting for the session owner to decide privately."
+				case "reviewer":
+					g.Summary += " The owner requested help. Waiting for an authorized reviewer."
+				case "platform":
+					g.Summary += " Approved. Wait for the platform to issue the temporary grant before reading."
+				}
+			}
+		}
 		if data["kind"] == "SmokeTest" || name == "run_smoke_test" {
 			g.Summary += " This is a smoke test ID. Keep the separate changeSet from sandbox_apply for rollback."
 		}

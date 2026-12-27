@@ -85,10 +85,8 @@ const (
 	// request when a group's status changes, so the wait has to be its own.
 	unobservedGroupRequeue = 10 * time.Second
 
-	// unobservedGroupMessage is what a reviewer reads while the group's
-	// environment is not recorded yet. It says the bar is not decided rather
-	// than saying it is zero.
-	unobservedGroupMessage = "资源组的环境尚未被观测到，审批人数无法确定；组控制器记录后会重新评估"
+	// Approval waits until the group controller has observed the boundary.
+	unobservedGroupMessage = "资源组的环境尚未就绪，组控制器记录后会重新检查申请范围"
 
 	// unobservedScopeRequeue is how long a tenant or project request waits for
 	// its scope's namespace set to be observable. The scope object's labels are
@@ -122,10 +120,7 @@ type Reconciler struct {
 // ScopeFacts is what a tenant or project session's scope resolves to: the
 // namespaces the scope owns, and where it sits.
 //
-// Both halves are needed together. The namespaces are the boundary a temporary
-// read grant must not leave, and the environment is the bar a reviewer is asked
-// for; reading them apart would let a record be decided at one and checked
-// against the other.
+// Resolve both fields together before checking the request boundary.
 type ScopeFacts struct {
 	Namespaces  []string
 	Environment appv1.Environment
@@ -168,15 +163,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, r.expire(ctx, request, session)
 	}
 
-	// The bar is what a reviewer is asked for, and it is read from the scope the
-	// session is really bound to rather than from its legacy groupRef. A
-	// resource-group session reads it from its group's environment. A tenant or
-	// project session has no group at all, so a groupRef-shaped read would answer
-	// "no group" forever and hold every such request Pending; instead the bar
-	// comes from the environment of the object the session is scoped to, and the
-	// requested namespaces have to stay inside that scope. A pass that cannot
-	// read that yet holds the record with an explicit reason instead of deciding
-	// at a guessed bar.
+	// Resolve the session's actual scope before considering any approval.
+	// Tenant and project sessions have no resource group to look up.
 	approval, held, err := r.approvalFor(ctx, request, session)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -289,23 +277,8 @@ type hold struct {
 	requeue time.Duration
 }
 
-// approvalFor reads the bar this request is held at, from the scope the session
-// is really bound to.
-//
-// The scope decides how the bar is read, because the two kinds of session record
-// their environment in different places:
-//
-//   - a resource-group session reads it from its group's observed environment,
-//     which the group controller derives from where the group lives;
-//   - a tenant or project session has no group at all, and its environment is
-//     read from the scope object's own labels. It never falls back to a group
-//     reference the session does not carry.
-//
-// The second answer is a decision to make instead of an approval: a scope that
-// cannot be read yet holds the request rather than deciding it at a guessed bar,
-// and a request that names a namespace outside its scope is ended rather than
-// waited on, because waiting cannot bring a temporary read grant inside a
-// boundary the platform will never grant.
+// approvalFor verifies the live scope before returning the read decision rule.
+// An unresolved scope waits. An out-of-scope namespace ends the request.
 func (r *Reconciler) approvalFor(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession) (resourcegroup.Approval, *hold, error) {
 	scope, _ := session.EffectiveScope()
 
@@ -319,19 +292,13 @@ func (r *Reconciler) approvalFor(ctx context.Context, request *appv1.PermissionR
 	default:
 		return resourcegroup.Approval{}, &hold{
 			phase:   appv1.PermissionRequestPhaseRejected,
-			message: fmt.Sprintf("the session scope kind %q is not one the platform knows, so no bar can be read for it", scope.Kind),
+			message: fmt.Sprintf("cannot verify a read request for unknown session scope kind %q", scope.Kind),
 		}, nil
 	}
 }
 
-// groupApprovalFor is the resource-group bar: the group's observed environment.
-//
-// A group whose environment has not been observed yet is not a production group:
-// the bar derived from it would be a guess, and a dev request held at
-// production's two reviewers is one nobody will ever approve, because dev asks
-// for nobody and so no approval will ever come to move it. The record waits
-// rather than deciding on a guess, and the wait is bounded because the group
-// controller writes that field on its own resync.
+// groupApprovalFor waits for the group controller to observe its environment.
+// Every environment requires the same owner consent for a new read grant.
 func (r *Reconciler) groupApprovalFor(ctx context.Context, session *appv1.AgentSession) (resourcegroup.Approval, *hold, error) {
 	// A legacy session that carries neither a scope nor a group has no boundary
 	// at all: there is no object whose environment could bound it, so the

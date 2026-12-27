@@ -462,11 +462,7 @@ func TestTerminalRequestIsLeftAlone(t *testing.T) {
 	}
 }
 
-// isReadTool reports whether a tool may appear in an authorization.
-// A group whose environment has not been observed yet is not a production
-// group. The bar recorded from it is a guess, and a dev request held at
-// production's two reviewers would never be approved by anybody: dev asks for
-// nobody, so no approval event will ever come to move it.
+// The request must be retried even if no user submits a decision.
 func TestRequestOverAnUnobservedGroupIsReconsidered(t *testing.T) {
 	group := testGroupObject("")
 	r, _ := testReconciler(t, group, testSessionObject(time.Hour), testRequestObject("pr-1"))
@@ -508,10 +504,7 @@ func withReadConsent(r *appv1.PermissionRequest, owner string, escalation bool) 
 	return r
 }
 
-// A group that exists but has no environment yet must not be answered as
-// production by the request path either. The number a reviewer reads on the
-// request is what the platform will ask of them, so writing any approval count
-// there would tell them to find two people for a change that needs nobody.
+// A held request must not publish a decision threshold until its group is ready.
 func TestPendingRequestOverAnUnobservedGroupClaimsNoBar(t *testing.T) {
 	group := testGroupObject("")
 	r, _ := testReconciler(t, group, testSessionObject(time.Hour), testRequestObject("pr-1"))

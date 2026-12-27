@@ -203,6 +203,16 @@ func TestGuidedToolResults(t *testing.T) {
 			t.Fatal(info)
 		}
 	}
+	for _, tt := range []struct{ tool, waiting, expected string }{
+		{"request_permission", "owner", "session owner"},
+		{"get_request", "reviewer", "owner requested help"},
+		{"await_request", "platform", "temporary grant"},
+	} {
+		receipt := result(tt.tool, `{"kind":"PermissionRequest","requestId":"r1","phase":"Pending","waitingOn":["`+tt.waiting+`"]}`)
+		if !strings.Contains(receipt.Summary, tt.expected) {
+			t.Errorf("%s: unexpected guidance %q", tt.waiting, receipt.Summary)
+		}
+	}
 	group := result("describe_group", `{"phase":"Ready","groupNamespace":"stored","group":"demo"}`)
 	if group.Details["groupPath"] != "/control/agent/resource-groups/stored/demo" {
 		t.Fatal(group)
