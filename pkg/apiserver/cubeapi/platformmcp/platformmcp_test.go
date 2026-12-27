@@ -433,6 +433,26 @@ func TestAssistantPlatformMCPAssociatesPageAndCannotUseResourceSession(t *testin
 	}
 }
 
+func TestAssistantNavigateOnlyEmitsInternalConsoleActions(t *testing.T) {
+	h, _ := newTestHandler(time.Now(), allowAuthorization)
+	router := newMCPRouter(h)
+	headers := map[string]string{"Authorization": "Bearer " + consoleToken(t, "alice")}
+	const group = "/control/agent/resource-groups/demo/web?cluster=cluster-a"
+	for _, path := range []string{group, "https://example.invalid", "/unknown/page"} {
+		rec := postJSON(router, Prefix, rpcBody(t, "navigate", map[string]interface{}{"path": path}), headers)
+		result := decodeRPC(t, rec)["result"].(map[string]interface{})
+		content, _ := result["structuredContent"].(map[string]interface{})
+		nav, _ := content["navigation"].(map[string]interface{})
+		if path == group {
+			if result["isError"] != false || nav["path"] != group {
+				t.Fatal("expected navigation to the selected resource group")
+			}
+		} else if result["isError"] != true || nav != nil {
+			t.Errorf("unexpected navigation result for %q", path)
+		}
+	}
+}
+
 func TestAssistantUsesLiveUserRBAC(t *testing.T) {
 	var calls []authCall
 	auth := func(_ context.Context, cluster, user string, attrs authorizer.Attributes) error {
