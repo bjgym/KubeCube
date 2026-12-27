@@ -27,8 +27,8 @@
 #OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #SOFTWARE.
 
-REPO_ROOT=$(git rev-parse --show-toplevel)
-cd "${REPO_ROOT}"
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
+cd "${REPO_ROOT}" || exit 1
 
 # The same two halves the install applies, in reverse: what the chart renders
 # and what makes a local run local. deploy/manifests/rbac, cubeWebhook's
