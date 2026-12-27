@@ -54,6 +54,35 @@ spec:
           spec:
             description: AgentSessionSpec defines the desired state of AgentSession
             properties:
+              agentEnvGateway:
+                description: AgentEnvGateway opts a tenant or project session into
+                  the AgentEnv gateway. Resource-group sessions use their selected
+                  environment anchors instead.
+                properties:
+                  environmentID:
+                    description: EnvironmentID is required only for the single-environment
+                      scope.
+                    type: string
+                  scope:
+                    description: Scope selects owner access, administrative CI access
+                      or one owned environment.
+                    enum:
+                    - user
+                    - ci
+                    - env
+                    type: string
+                  tools:
+                    description: Tools lists native gateway names. Empty never means
+                      unrestricted.
+                    items:
+                      type: string
+                    maxItems: 52
+                    minItems: 1
+                    type: array
+                required:
+                - scope
+                - tools
+                type: object
               approval:
                 description: Approval is the session's approval rules. Resolution
                   is fixed by SessionApproval; an omitted approval defaults to Manual,

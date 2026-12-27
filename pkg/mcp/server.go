@@ -36,6 +36,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // ProtocolVersion is the revision of the Model Context Protocol this server
@@ -44,7 +46,7 @@ const ProtocolVersion = "2025-06-18"
 
 // maxMessageBytes bounds one request, so a client cannot make the server hold
 // an unbounded body.
-const maxMessageBytes = 1 << 20
+const maxMessageBytes = 4 << 20
 
 // codeSessionUnauthorized is the server-side JSON-RPC error code for "the
 // platform no longer accepts this session". It is in the implementation-defined
@@ -249,6 +251,11 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
+	// AgentEnv already supplies an MCP CallToolResult. Keep native image and
+	// text blocks, including their order and metadata, on the wire.
+	if tool.Class == classAgentEnvGateway || scope.IsEnvironmentTool(tool.Name) {
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: result})}
+	}
 	text, err := json.Marshal(result)
 	if err == nil && params.Name == describeSessionTool {
 		text, err = session.description(text)
@@ -352,6 +359,9 @@ func errorResult(err error) map[string]interface{} {
 // surface, while a deployment always resolves a session before this point.
 func (s *Server) advertised(session Session) []map[string]interface{} {
 	tools := Catalogue()
+	if session.namespaceScope() {
+		tools = append(tools, AgentEnvGatewayTools(session.AgentEnvGateway)...)
+	}
 
 	out := make([]map[string]interface{}, 0, len(tools))
 	for _, tool := range tools {
@@ -408,7 +418,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxMessageBytes))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxMessageBytes+1))
+	if len(body) > maxMessageBytes {
+		http.Error(w, "the request exceeds 4 MiB", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if err != nil {
 		http.Error(w, "the request body could not be read", http.StatusBadRequest)
 		return

@@ -57,6 +57,12 @@ func ToolOf(method, path string) appv1.ToolName {
 		return appv1.ToolListGroupResources
 	case rest == "/group/description":
 		return appv1.ToolDescribeGroup
+	case strings.HasPrefix(rest, "/environment/tools/") && method == http.MethodPost:
+		name := strings.TrimPrefix(rest, "/environment/tools/")
+		if name == "" || strings.Contains(name, "/") || len(name) > 64 || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz_0123456789") != "" {
+			return ""
+		}
+		return appv1.ToolName(name)
 	case rest == "/environment":
 		return appv1.ToolAgentEnvironment
 	case rest == "/permissions":

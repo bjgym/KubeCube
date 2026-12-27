@@ -233,6 +233,23 @@ type SandboxSpec struct {
 	QuotaCap corev1.ResourceList `json:"quotaCap,omitempty"`
 }
 
+// AgentEnvGateway delegates an explicit subset of AgentEnv operations within
+// a tenant or project. It never contains an AgentEnv credential.
+type AgentEnvGateway struct {
+	// Scope selects owner access, administrative CI access or one owned environment.
+	// +kubebuilder:validation:Enum=user;ci;env
+	Scope string `json:"scope"`
+
+	// EnvironmentID is required only for the single-environment scope.
+	// +optional
+	EnvironmentID string `json:"environmentID,omitempty"`
+
+	// Tools lists native gateway names. Empty never means unrestricted.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=52
+	Tools []string `json:"tools"`
+}
+
 // AgentSessionSpec defines the desired state of AgentSession
 type AgentSessionSpec struct {
 	Owner SessionOwner `json:"owner"`
@@ -275,6 +292,11 @@ type AgentSessionSpec struct {
 	// the group policy and the capability set.
 	// +optional
 	EnvironmentCapabilities []EnvironmentCapability `json:"environmentCapabilities,omitempty"`
+
+	// AgentEnvGateway opts a tenant or project session into the AgentEnv gateway.
+	// Resource-group sessions use their selected environment anchors instead.
+	// +optional
+	AgentEnvGateway *AgentEnvGateway `json:"agentEnvGateway,omitempty"`
 
 	// Tools is the allowlist of MCP tools this session may call. A tool absent
 	// from the list is refused before it reaches the platform.

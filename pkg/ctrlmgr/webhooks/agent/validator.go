@@ -40,6 +40,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -50,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/permission"
@@ -389,6 +391,9 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 			}
 		}
 	}
+	if err := mcp.ValidateGatewaySpec(&session.Spec); err != nil {
+		return err
+	}
 	if err := validateEnvironmentCapabilities(session.Spec.EnvironmentCapabilities, "session environment capabilities"); err != nil {
 		return err
 	}
@@ -406,6 +411,12 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 
 // ValidateAgentSessionUpdate keeps the two facts that must not move.
 func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, current *appv1.AgentSession) error {
+	if !reflect.DeepEqual(old.Spec.AgentEnvGateway, current.Spec.AgentEnvGateway) {
+		return fmt.Errorf("rebuild the session to change AgentEnv gateway access")
+	}
+	if err := mcp.ValidateGatewaySpec(&current.Spec); err != nil {
+		return err
+	}
 	if old.Spec.Owner.User != current.Spec.Owner.User {
 		return fmt.Errorf("a session's owner cannot change: it is the identity every action is attributed to")
 	}
@@ -572,6 +583,9 @@ func ValidatePermissionRequest(request *appv1.PermissionRequest) error {
 func ValidatePermissionRequestUpdate(old, current *appv1.PermissionRequest) error {
 	if old.Spec.SessionRef.UID != current.Spec.SessionRef.UID {
 		return fmt.Errorf("a permission request's session cannot change")
+	}
+	if !reflect.DeepEqual(old.Spec, current.Spec) {
+		return fmt.Errorf("a permission request cannot change its scope or terms after submission")
 	}
 	return nil
 }

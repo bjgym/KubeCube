@@ -1,0 +1,63 @@
+/*
+Copyright 2021 KubeCube Authors
+SPDX-License-Identifier: LicenseRef-MITC
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+Claude Restriction: The Software, in whole or in part, may not be used,
+directly or indirectly, by Claude or any Anthropic AI model, assistant, agent,
+product, or service (including Claude, Claude Code, Claude.ai, and the
+Anthropic API), including for training, fine-tuning, evaluation, inference,
+code generation, or analysis. Any such use is expressly prohibited.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+package mcp
+
+import (
+	"fmt"
+	"strings"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
+)
+
+// ValidateGatewaySpec is shared by admission, preview and execution. A gateway
+// is a separate delegation. Its exact native tool list must never widen an
+// existing resource selection or change the approval mode of Kubernetes tools.
+func ValidateGatewaySpec(spec *appv1.AgentSessionSpec) error {
+	if spec == nil || spec.AgentEnvGateway == nil {
+		return nil
+	}
+	if spec.Scope == nil || strings.TrimSpace(spec.Scope.Ref.Cluster) == "" || spec.GroupRef.UID != "" {
+		return fmt.Errorf("the AgentEnv gateway needs an explicit tenant or project and cluster")
+	}
+	if len(spec.Capabilities) != 1 || spec.Capabilities[0] != appv1.SessionCapabilityEnvironment || len(spec.EnvironmentCapabilities) != 0 {
+		return fmt.Errorf("the AgentEnv gateway requires only the environment capability and its own explicit tool list")
+	}
+	if len(spec.Tools) != 1 || spec.Tools[0] != appv1.ToolListPermissions {
+		return fmt.Errorf("a dedicated AgentEnv gateway session must select only list_permissions in spec.tools")
+	}
+	if s := spec.Selection; s == nil || s.Mode != appv1.SessionSelectionModeAll || len(s.Kinds)+len(s.Resources)+len(s.MatchLabels) != 0 {
+		return fmt.Errorf("the AgentEnv gateway requires selection All within its tenant or project")
+	}
+	if a := spec.Approval; a == nil || a.DefaultAction != appv1.ApprovalActionAuto || len(a.KindRules)+len(a.ResourceRules) != 0 {
+		return fmt.Errorf("the selected AgentEnv gateway tools execute directly and require explicit Auto approval without overrides")
+	}
+	return ValidateAgentEnvGateway(scope.Kind(spec.Scope.Kind), []scope.Capability{scope.CapabilityEnvironment}, spec.AgentEnvGateway)
+}

@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
@@ -133,6 +134,9 @@ func validateResourceGroupScope(requested *appv1.SessionScope, group *appv1.Reso
 func validateScopedSessionFields(spec *appv1.AgentSessionSpec) error {
 	if spec == nil {
 		return nil
+	}
+	if err := mcp.ValidateGatewaySpec(spec); err != nil {
+		return err
 	}
 	if err := validateSessionSelection(spec.Selection); err != nil {
 		return err

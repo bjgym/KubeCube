@@ -78,6 +78,8 @@ type SessionClaims struct {
 	// environments. An empty list leaves the group policy in charge.
 	EnvironmentCapabilities []string `json:"environmentCapabilities,omitempty"`
 
+	AgentEnvGateway *appv1.AgentEnvGateway `json:"agentEnvGateway,omitempty"`
+
 	// SandboxNamespaceUID binds the token to one namespace object, so deleting
 	// the namespace and recreating the same name does not hand the session a
 	// fresh sandbox.
@@ -112,6 +114,9 @@ type Verifier struct {
 // only ever issues tokens for this surface, and a token that surface would
 // refuse is not a token worth signing.
 func SignSession(secret string, claims SessionClaims) (string, error) {
+	if err := ValidateAgentEnvGateway(scopeValue(claims.Scope).Kind, claims.Capabilities, claims.AgentEnvGateway); err != nil {
+		return "", err
+	}
 	if claims.Audience == "" {
 		claims.Audience = Audience
 	}
@@ -164,6 +169,9 @@ func (v Verifier) Verify(token string) (Session, error) {
 		return Session{}, fmt.Errorf("the token does not say which session object it was issued for")
 	}
 
+	if err := ValidateAgentEnvGateway(scopeValue(claims.Scope).Kind, claims.Capabilities, claims.AgentEnvGateway); err != nil {
+		return Session{}, err
+	}
 	scoped := claims.Scope != nil
 	if scoped {
 		if !claims.Scope.Valid() {
@@ -192,6 +200,7 @@ func (v Verifier) Verify(token string) (Session, error) {
 		Scope:                   scopeValue(claims.Scope),
 		Capabilities:            append([]scope.Capability(nil), claims.Capabilities...),
 		EnvironmentCapabilities: environmentCapabilitiesOf(claims.EnvironmentCapabilities),
+		AgentEnvGateway:         claims.AgentEnvGateway,
 	}, nil
 }
 

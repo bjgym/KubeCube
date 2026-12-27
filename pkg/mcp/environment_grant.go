@@ -37,6 +37,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
 
 const (
@@ -78,6 +80,33 @@ type EnvironmentGrantClaims struct {
 	Tool             string   `json:"tool"`
 	Capability       string   `json:"cap"`
 	Capabilities     []string `json:"caps,omitempty"`
+	GatewayScope     string   `json:"gatewayScope,omitempty"`
+	Tenant           string   `json:"tenant,omitempty"`
+	Project          string   `json:"project,omitempty"`
+	Cluster          string   `json:"cluster,omitempty"`
+	Namespaces       []string `json:"namespaces,omitempty"`
+}
+
+// Group grants pin a selected environment. Gateway grants carry a different
+// scope and pin a single environment only for the env principal.
+func (c EnvironmentGrantClaims) validateTarget() error {
+	if c.TokenID == "" || c.SessionUID == "" || c.Owner == "" || c.Tool == "" || c.Capability == "" {
+		return fmt.Errorf("the internal environment authorization is missing its session or operation")
+	}
+	if c.GatewayScope == "" {
+		if c.GroupUID == "" || c.EnvironmentID == "" || c.Capability == AgentEnvGatewayCapability {
+			return fmt.Errorf("the environment grant requires a group and environment")
+		}
+		return nil
+	}
+	// A newly created environment can be bound to a group pre-authorized
+	// by the platform. Other gateway operations cannot address a group.
+	mayBind := c.Tool == "env_create" && (c.GatewayScope == "user" || c.GatewayScope == "ci")
+	if c.Capability != AgentEnvGatewayCapability || (c.GroupUID != "" && !mayBind) || c.AnchorUID != "" ||
+		strings.TrimSpace(c.Tenant) == "" || strings.TrimSpace(c.Cluster) == "" {
+		return fmt.Errorf("invalid AgentEnv gateway grant scope")
+	}
+	return validateGatewaySelection(&appv1.AgentEnvGateway{Scope: c.GatewayScope, EnvironmentID: c.EnvironmentID, Tools: []string{c.Tool}})
 }
 
 // SignEnvironmentGrant signs one internal environment authorization with the
@@ -112,9 +141,8 @@ func SignEnvironmentGrant(secret string, claims EnvironmentGrantClaims) (string,
 		}
 		claims.TokenID = id
 	}
-	if claims.SessionUID == "" || claims.Owner == "" || claims.GroupUID == "" ||
-		claims.EnvironmentID == "" || claims.Tool == "" || claims.Capability == "" {
-		return "", fmt.Errorf("the internal environment authorization is missing its session, target or operation")
+	if err := claims.validateTarget(); err != nil {
+		return "", err
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
@@ -159,9 +187,8 @@ func VerifyEnvironmentGrant(secret, token string, now time.Time) (EnvironmentGra
 	if claims.Issuer != EnvironmentGrantIssuer {
 		return EnvironmentGrantClaims{}, fmt.Errorf("the internal environment authorization names the wrong issuer")
 	}
-	if claims.TokenID == "" || claims.SessionUID == "" || claims.Owner == "" || claims.GroupUID == "" ||
-		claims.EnvironmentID == "" || claims.Tool == "" || claims.Capability == "" {
-		return EnvironmentGrantClaims{}, fmt.Errorf("the internal environment authorization is missing its session, target or operation")
+	if err := claims.validateTarget(); err != nil {
+		return EnvironmentGrantClaims{}, err
 	}
 	if claims.ExpiresAt <= now.Unix() {
 		return EnvironmentGrantClaims{}, fmt.Errorf("the internal environment authorization has expired")

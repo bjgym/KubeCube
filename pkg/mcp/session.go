@@ -119,6 +119,9 @@ type Session struct {
 	// EnvironmentCapabilities narrows what this session may do inside the
 	// environments it selected. Empty means the group policy is the ceiling.
 	EnvironmentCapabilities []appv1.EnvironmentCapability
+
+	// AgentEnvGateway is independently granted to tenant and project sessions.
+	AgentEnvGateway *appv1.AgentEnvGateway
 }
 
 const describeSessionTool = "describe_session"
@@ -134,6 +137,11 @@ func (s Session) tenantScope() bool {
 // describe_session is a filtered view of list_permissions. It has no
 // independent grant, route or token claim.
 func (s Session) platformTool(name string) (Tool, bool) {
+	if s.namespaceScope() && s.AgentEnvGateway != nil {
+		if tool, ok := gatewayCatalogues[s.AgentEnvGateway.Scope][name]; ok {
+			return tool, true
+		}
+	}
 	if name == describeSessionTool && s.namespaceScope() {
 		name = string(appv1.ToolListPermissions)
 	}
@@ -172,6 +180,13 @@ func (s Session) Authorize(tool Tool) error {
 		return &Refusal{Tool: tool.Name, Reason: "the session has no expiry, and a session without one is not trusted"}
 	case time.Now().After(s.ExpiresAt):
 		return &Refusal{Tool: tool.Name, Reason: "the session expired"}
+	case tool.Class == classAgentEnvGateway:
+		if !s.namespaceScope() || !s.Scope.Valid() ||
+			!scope.HasCapability(s.Capabilities, scope.CapabilityEnvironment) ||
+			!AgentEnvGatewayAllows(s.AgentEnvGateway, tool.Name) {
+			return &Refusal{Tool: tool.Name, Reason: "the session is not granted this AgentEnv gateway tool"}
+		}
+		return nil
 	case !s.grants(tool.Name):
 		return &Refusal{Tool: tool.Name, Reason: "the session is not granted this tool"}
 	case s.Scoped && !s.Scope.Valid():
@@ -262,9 +277,7 @@ func (s Session) grants(name string) bool {
 		if granted == name {
 			return true
 		}
-		// The environment family is admitted through agent_environment until
-		// the API's ToolName enum carries each environment tool. The platform
-		// handler uses the same family gate, so discovery and execution agree.
+		// Retain the legacy group family grant alongside exact tool grants.
 		if s.Scoped && granted == string(appv1.ToolAgentEnvironment) && scope.IsEnvironmentTool(name) {
 			return true
 		}

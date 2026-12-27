@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 
 	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/gin-gonic/gin"
@@ -198,6 +199,9 @@ func applySessionMergePatch(session *appv1.AgentSession, body []byte) (*appv1.Ag
 func checkSessionPatchImmutability(current, patched *appv1.AgentSession) error {
 	if current == nil || patched == nil {
 		return errString("the session could not be compared with its patch")
+	}
+	if !reflect.DeepEqual(current.Spec.AgentEnvGateway, patched.Spec.AgentEnvGateway) {
+		return errString("rebuild the session to change AgentEnv gateway access")
 	}
 	if patched.Spec.Owner.User != current.Spec.Owner.User {
 		return errString("a session's owner cannot change; open a new session for another owner")

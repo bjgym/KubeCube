@@ -179,8 +179,7 @@ func tlsClient(caPath string) (*http.Client, error) {
 			MaxIdleConnsPerHost: 8,
 			IdleConnTimeout:     90 * time.Second,
 		},
-		// A bounded wait may hold a call for 25 seconds, so the client's own
-		// timeout has to be longer than the longest wait it carries.
-		Timeout: 60 * time.Second,
+		// Platform.Do sets the request deadline by route. A fixed client
+		// timeout would cut off long-running AgentEnv calls.
 	}, nil
 }

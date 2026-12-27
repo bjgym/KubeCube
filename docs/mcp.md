@@ -34,8 +34,7 @@ declare into it, so the ready condition is what a caller reads —
   lost its label or another group's member stopped the walk; the
   `MembershipStripped` and `InventoryConflicted` conditions carry the detail.
 
-Twenty-eight MCP tools sit on top. They fall into seven authorization classes
-and the class decides how a call is allowed:
+The core resource tools use the authorization classes below. Environment and gateway tools have additional checks described under [Agent environment](#agent-environment).
 
 | Class | Tools | How it is decided |
 |---|---|---|
@@ -569,15 +568,14 @@ because the size of what it asks for is how it gets routed.
 
 ## Agent environment
 
-A session may use its resource group's isolated agent environment as a
-capability beside its group scope. The tool is `agent_environment`
-(`ClassSession`, readonly tier): a session needs it in its allowlist, and the
-built-in default tool sets, both AI presets and namespace-grain sessions carry
-it. `GET /api/v1/cube/agent/environment` answers where the environment MCP
-endpoint is and that the caller connects with the same session token; it never
-returns a token or credential of its own. The default endpoint is
-`/api/v1/agentenv/mcp/group`, or `AGENTENV_GROUP_MCP_URL` when a deployment
-serves the console at another public origin.
+Connect a resource session to `/mcp`. For a resource group, select the
+environment anchors and enable the environment capability. The
+`agent_environment` tool describes the connection. Grant it for the family,
+or grant individual environment tools to keep a narrower list. Each call
+uses the live membership, template and environment policies, operation limits
+and session capabilities. If multiple environments are selected, pass
+`env_id`. The 25 operations include `env_delete`, `env_expose` and
+`middleware_mount` with actions `catalog`, `list`, `create`, `attach` and `detach`.
 
 An environment is bound to a group through one namespaced `AgentEnvironment`
 anchor owned beside its resources; the runtime, services, Secrets, network
@@ -585,19 +583,10 @@ policies, dedicated middleware and exposed endpoints join the group through the
 anchor's ownerReferences rather than a label of their own. Binding or releasing
 an environment changes only that anchor's `kubecube.io/resource-group` label.
 Groups also declare ordinary namespaced Kubernetes and custom resources directly,
-and their owner chains join the same way. The environment's own composite record and
-its MCP endpoint are not members: the endpoint's tools run only inside the
-isolated runtime, not against production. The environment MCP endpoint
-(`kubecube-agentenv`'s `/mcp/group`) maps the session's group UID to the group's
-one AI environment record (the anchor beside it remains unbound until a person
-binds it) and verifies the bearer session token against
-`GET /api/v1/cube/agent/session`, requires the session to be current and Ready
-and to carry the `agent_environment` tool, and maps the session's group UID to
-the group's one environment record. A revoked, expired or unready session stops
-working on the next call; a session of another group cannot reach this
-environment; no platform service credential is given to the caller.
-`GET /api/v1/cube/agent/session` answers the authenticated session's scope for
-this check and never echoes the token or its id.
+and their owner chains join the same way. Cube sends a short-lived, single-use authorization to AgentEnv at
+`/mcp/internal/environment`. The service checks the environment ID, live
+anchor UID and group membership before execution. The retired `/mcp/group`
+route continues to return HTTP 410 to resource session clients.
 
 The group's `spec.templatePolicy` bounds which template names an anchor may
 declare, and agentenv enforces the same policy beyond declaration: a dynamic
@@ -611,10 +600,57 @@ the environment namespace; adopting pre-anchor environments through its
 `POST /api/v1/agentenv/v1/admin/legacy-anchors/migrate` call additionally
 needs get and patch access to the recorded environment resources.
 
-A session recorded before `agent_environment` was added to its allowlist does
-not carry the tool. Open a new session, or patch the tool into `spec.tools` and
-rotate the token: the MCP process authorizes from the tool list copied into the
-token at issuance, so patching the object alone leaves the old token refused.
+### AgentEnv gateway sessions
+
+Create a dedicated tenant or project session for independent environments,
+repositories, application blueprints, app environments and pipeline runs.
+For example, send the following body to `POST /api/v1/cube/agentsessions/preview`
+and then to `POST /api/v1/cube/agentsessions` after reviewing the returned
+`agentEnvGateway` selection. Replace the project and cluster before use.
+
+```json
+{
+  "metadata": {"name": "app-observer"},
+  "spec": {
+    "scope": {"kind": "Project", "ref": {"name": "demo", "cluster": "member-a"}},
+    "mode": "readonly",
+    "selection": {"mode": "All"},
+    "capabilities": ["environment"],
+    "tools": ["list_permissions"],
+    "approval": {"defaultAction": "Auto"},
+    "agentEnvGateway": {"scope": "user", "tools": ["env_list", "project_list", "app_env_get", "pipeline_run_logs"]}
+  }
+}
+```
+
+The resource mode limits Kubernetes operations. Every selected gateway tool
+runs directly after authorization, including any selected writes. Choose
+the smallest explicit list. Empty lists are rejected. To change this
+delegation, create a replacement session, check the new connection and
+revoke the old one. A session without this field gains no gateway access.
+
+| Gateway scope | Catalogue | Boundary |
+|---|---|---|
+| `user` | 52 | The owner's resources in the session scope |
+| `ci` | 52 | An administrator of the selected scope can also manage other owners' resources |
+| `env` | 33 | Set `environmentID` to one owned instance. Calls take no environment selector |
+
+The gateway uses native AgentEnv names and schemas, including all five
+middleware management tools. Read the current names from
+`GET /api/v1/agentenv/v1/mcp-gateway/tools?scope_type=user` with the console
+identity. Use `ci` or `env` for the other catalogues. Refresh the embedded
+catalogues with `go generate ./pkg/mcp` after changing providers in the
+sibling AgentEnv checkout. Run the generator with Go 1.22 or later.
+
+Cube resolves the live tenant or project and cluster namespaces. Provisioning
+requires permission to create deployments at the destination. A group binding
+also requires permission to update the resource group. Open a resource-group
+session to operate on bound environments. The original single-environment
+and PAT endpoints remain available with their existing credentials.
+
+The resource endpoint accepts JSON-RPC requests up to 4 MiB and returns
+native MCP content blocks, including screenshot images. A shell command
+can request up to 300 seconds within the session lifetime.
 
 ### Resetting a workspace
 
@@ -633,6 +669,7 @@ one action or the request fails.
 | `reset_browser: true` | Clear browser cookies, cache and storage. |
 | `reset_middlewares: true` | Re-run all eligible dedicated SQL seeds. Bindings with reset hooks are excluded. |
 | `reset_hooks: ["cache"]` | Run only the named binding hooks. A shared instance can affect other environments. |
+| `reapply_network_policy: true` | Reapply the environment network policy independently of destructive reset actions. |
 | `reset_script: true` | Run the template's reset script. Review its contents before opting in. |
 
 If you have a reset preview, pass its revision as `preview_revision` to

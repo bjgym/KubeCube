@@ -56,6 +56,14 @@ func TestEveryToolHasARoute(t *testing.T) {
 	for _, tool := range Catalogue() {
 		named[tool.Name] = true
 	}
+	for _, table := range gatewayCatalogues {
+		for name := range table {
+			named[name] = true
+			if _, ok := routes[name]; !ok {
+				t.Errorf("gateway tool %q has no route", name)
+			}
+		}
+	}
 	for name := range routes {
 		if !named[name] {
 			t.Errorf("route %q is for a tool the catalogue does not advertise", name)

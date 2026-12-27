@@ -1,0 +1,2475 @@
+{
+  "env": {
+    "app_env_get": {
+      "name": "app_env_get",
+      "description": "Get the environment fixed by this token.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "app_env_rebuild": {
+      "name": "app_env_rebuild",
+      "description": "Rebuild one service in this environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "description": "optional branch override",
+            "type": "string"
+          },
+          "service_name": {
+            "description": "service name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_name"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_runtime_start": {
+      "name": "app_env_runtime_start",
+      "description": "Start the companion runtime in this environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "app_env_runtime_stop": {
+      "name": "app_env_runtime_stop",
+      "description": "Stop the companion runtime in this environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_click": {
+      "name": "browser_click",
+      "description": "Click by CSS selector or both viewport coordinates.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "x"
+                  ]
+                },
+                {
+                  "required": [
+                    "y"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "selector"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "selector"
+              ]
+            },
+            "required": [
+              "x",
+              "y"
+            ]
+          }
+        ],
+        "properties": {
+          "selector": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "x": {
+            "description": "viewport x",
+            "type": "number"
+          },
+          "y": {
+            "description": "viewport y",
+            "type": "number"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_console": {
+      "name": "browser_console",
+      "description": "Return recent browser console messages.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clear": {
+            "description": "Discard buffered messages and return the cleared status.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "default 50, maximum 200",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_eval": {
+      "name": "browser_eval",
+      "description": "Evaluate a JavaScript expression in the page and return its JSON value.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expression": {
+            "description": "JavaScript expression",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expression"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_navigate": {
+      "name": "browser_navigate",
+      "description": "Navigate the browser sidecar to a URL and wait for load; returns the final URL and title.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "timeout_ms": {
+            "description": "default 15000",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "absolute URL, e.g. http://127.0.0.1:5173",
+            "type": "string"
+          },
+          "wait_until": {
+            "description": "load (default) or none",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_network": {
+      "name": "browser_network",
+      "description": "Return recent network requests, optionally only failures.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "default 50",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "only_errors": {
+            "description": "only 4xx/5xx and failed requests",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_screenshot": {
+      "name": "browser_screenshot",
+      "description": "Capture a PNG screenshot; it is saved under .agentenv/artifacts and returned as an image.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "full_page": {
+            "description": "capture the whole page",
+            "type": "boolean"
+          },
+          "save_as": {
+            "description": "file name for the artifact",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_snapshot": {
+      "name": "browser_snapshot",
+      "description": "Return a compact accessibility-tree outline plus the visible interactive elements of the current page.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_chars": {
+            "description": "maximum outline size, default 32000",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_type": {
+      "name": "browser_type",
+      "description": "Type text into an element selected by CSS selector.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clear": {
+            "default": true,
+            "description": "Clear the field first. Use false to append.",
+            "type": "boolean"
+          },
+          "press_enter": {
+            "description": "press Enter afterwards",
+            "type": "boolean"
+          },
+          "selector": {
+            "description": "CSS selector of an input or textarea",
+            "type": "string"
+          },
+          "text": {
+            "description": "text to type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "selector",
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    "env_describe": {
+      "name": "env_describe",
+      "description": "Describe the environment: status, placement, Git checkout, bound middleware with credential-free connection coordinates, runtime health, and exposed endpoints.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "env_endpoints": {
+      "name": "env_endpoints",
+      "description": "List application debug URLs. Use the original MCP endpoint and session for tools. Never send the session token to these URLs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "env_reset": {
+      "name": "env_reset",
+      "description": "Reset only the selected parts of an environment. Choose at least one action. All actions are off by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "preview": {
+            "description": "Review the selected flags, target repositories, seed aliases and hooks without running any action.",
+            "type": "boolean"
+          },
+          "preview_revision": {
+            "description": "Optional revision from a reset preview. If it changed, review a fresh preview before retrying.",
+            "type": "string"
+          },
+          "reapply_network_policy": {
+            "default": false,
+            "description": "Re-render the environment's NetworkPolicy from its record and template without running any destructive reset action.",
+            "type": "boolean"
+          },
+          "reset_browser": {
+            "default": false,
+            "description": "Clear cookies, cache and storage in the browser sidecar.",
+            "type": "boolean"
+          },
+          "reset_git": {
+            "default": false,
+            "description": "Discard uncommitted changes and remove untracked, non-ignored files in every configured Git checkout.",
+            "type": "boolean"
+          },
+          "reset_hooks": {
+            "description": "Run reset hooks only for the listed binding aliases. Shared hooks can change data used by other environments.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reset_middlewares": {
+            "default": false,
+            "description": "Re-run all eligible dedicated SQL seeds. This never runs reset hooks.",
+            "type": "boolean"
+          },
+          "reset_script": {
+            "default": false,
+            "description": "Run the environment template's reset script.",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "file_list": {
+      "name": "file_list",
+      "description": "List workspace files up to a depth. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "description": "levels below the directory, default 1",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ignore_git": {
+            "description": "skip .git",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "workspace-relative directory, default the workspace root",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "file_read": {
+      "name": "file_read",
+      "description": "Read a workspace file. The encoded JSON response budget is 4 MiB including metadata. Base64 adds about one third. For larger files read smaller portions with shell_exec. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "encoding": {
+            "description": "default auto-detect",
+            "enum": [
+              "utf8",
+              "base64"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "workspace-relative file path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    "file_write": {
+      "name": "file_write",
+      "description": "Write a workspace file atomically. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "description": "file content",
+            "type": "string"
+          },
+          "encoding": {
+            "enum": [
+              "utf8",
+              "base64"
+            ],
+            "type": "string"
+          },
+          "mkdir_parents": {
+            "description": "create parent directories",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "workspace-relative file path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_attach": {
+      "name": "middleware_attach",
+      "description": "Attach a shareable middleware instance to the environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "optional binding alias",
+            "type": "string"
+          },
+          "reset_hook": {
+            "description": "optional reset hook",
+            "type": "string"
+          },
+          "shared_instance_id": {
+            "description": "shared middleware instance ID",
+            "type": "integer"
+          },
+          "wait_ready": {
+            "description": "wait for the shared instance (default true)",
+            "type": "boolean"
+          },
+          "wait_timeout_sec": {
+            "description": "readiness timeout in seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shared_instance_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_catalog_list": {
+      "name": "middleware_catalog_list",
+      "description": "List allowed middleware kits, quota, and shareable instances.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "middleware_create": {
+      "name": "middleware_create",
+      "description": "Provision and bind a dedicated middleware without restarting the runtime Pod.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "optional binding alias",
+            "type": "string"
+          },
+          "spec_override": {
+            "additionalProperties": true,
+            "description": "template spec overrides",
+            "type": "object"
+          },
+          "template": {
+            "description": "middleware kit template name",
+            "type": "string"
+          },
+          "wait_ready": {
+            "description": "wait for readiness (default true)",
+            "type": "boolean"
+          },
+          "wait_timeout_sec": {
+            "description": "readiness timeout in seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "template"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_detach": {
+      "name": "middleware_detach",
+      "description": "Detach a middleware binding and delete dedicated resources.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "binding alias",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_list": {
+      "name": "middleware_list",
+      "description": "List middleware bindings and live credential-free connection coordinates.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "middleware_query": {
+      "name": "middleware_query",
+      "description": "Run a statement against a bound middleware with the client preinstalled in the runtime Pod (mysql, psql, or redis-cli); credentials come from the environment, never from the arguments.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "binding alias, e.g. mysql or cache",
+            "type": "string"
+          },
+          "query": {
+            "description": "SQL statement(s) or a Redis command",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_reset_seed": {
+      "name": "middleware_reset_seed",
+      "description": "Re-run the SQL seed for one dedicated middleware binding. For reset hooks, select aliases in env_reset.reset_hooks.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "Non-empty alias of a dedicated binding with a SQL seed.",
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_status": {
+      "name": "middleware_status",
+      "description": "Report liveness of every bound middleware instance.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pipeline_run_get": {
+      "name": "pipeline_run_get",
+      "description": "Get one pipeline run owned by this environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "pipeline run ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    "pipeline_run_logs": {
+      "name": "pipeline_run_logs",
+      "description": "Read live or persisted pipeline logs for this environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "pipeline run ID",
+            "type": "string"
+          },
+          "stage": {
+            "description": "stage ID, prefix, or service name",
+            "type": "string"
+          },
+          "tail": {
+            "description": "tail line limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    "process_list": {
+      "name": "process_list",
+      "description": "List managed background processes and their status.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "process_start": {
+      "name": "process_start",
+      "description": "Start a long-running background process (for example a dev server) in the runtime Pod; output is tailed by service_logs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "argv array, e.g. [\"npm\",\"start\"]",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "workspace-relative working directory",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "extra environment variables",
+            "type": "object"
+          },
+          "name": {
+            "description": "non-unique process label. Use the returned process_id for service_logs and process_stop.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "process_stop": {
+      "name": "process_stop",
+      "description": "Stop a managed background process: signal first, then SIGKILL after the grace period.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "grace_seconds": {
+            "description": "default 5",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process_id": {
+            "description": "process id from process_list",
+            "type": "string"
+          },
+          "signal": {
+            "description": "TERM (default), INT, HUP, KILL",
+            "type": "string"
+          }
+        },
+        "required": [
+          "process_id"
+        ],
+        "type": "object"
+      }
+    },
+    "service_logs": {
+      "name": "service_logs",
+      "description": "Return the last lines of a managed process's combined stdout/stderr.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "process_id": {
+            "description": "process id from process_list",
+            "type": "string"
+          },
+          "tail": {
+            "description": "number of trailing lines, default 200",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "process_id"
+        ],
+        "type": "object"
+      }
+    },
+    "shell_exec": {
+      "name": "shell_exec",
+      "description": "Run a shell command in the runtime Pod and return exit code, stdout, stderr. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "argv array, e.g. [\"go\",\"version\"], or a shell string. Use arrays for process_start.",
+            "oneOf": [
+              {
+                "description": "",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "description": "",
+                "type": "string"
+              }
+            ]
+          },
+          "cwd": {
+            "description": "workspace-relative working directory",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "extra environment variables",
+            "type": "object"
+          },
+          "timeout_seconds": {
+            "description": "default 60, at most 300",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "user": {
+    "app_create": {
+      "name": "app_create",
+      "description": "Create an application blueprint from project repositories.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_repository_instance_id": {
+            "description": "shared artifact_repository instance ID used instead of a per-environment template",
+            "type": "integer"
+          },
+          "artifact_repository_template": {
+            "description": "artifact_repository template used by pipeline builds",
+            "type": "string"
+          },
+          "bootstrap_hooks": {
+            "additionalProperties": true,
+            "description": "bootstrap SQL hooks",
+            "type": "object"
+          },
+          "companion_runtime": {
+            "additionalProperties": true,
+            "description": "companion runtime policy",
+            "type": "object"
+          },
+          "default_ttl_minutes": {
+            "description": "default environment lifetime",
+            "type": "integer"
+          },
+          "description": {
+            "description": "description",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "display name",
+            "type": "string"
+          },
+          "dynamic_policy": {
+            "additionalProperties": true,
+            "description": "dynamic middleware policy",
+            "type": "object"
+          },
+          "global_env": {
+            "additionalProperties": true,
+            "description": "global environment variables",
+            "type": "object"
+          },
+          "image_registry_instance_id": {
+            "description": "shared image_registry instance ID used instead of a per-environment template",
+            "type": "integer"
+          },
+          "image_registry_template": {
+            "description": "image_registry template that receives built images",
+            "type": "string"
+          },
+          "ingress_routes": {
+            "description": "preview routes",
+            "items": {
+              "additionalProperties": true,
+              "description": "ingress route",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "isolation_default": {
+            "description": "space_shared or dedicated_ns",
+            "type": "string"
+          },
+          "middleware_presets": {
+            "description": "bound middleware",
+            "items": {
+              "additionalProperties": true,
+              "description": "middleware preset",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "lowercase DNS-label application name",
+            "type": "string"
+          },
+          "project": {
+            "description": "project",
+            "type": "string"
+          },
+          "projects": {
+            "description": "ordered project service items",
+            "items": {
+              "additionalProperties": true,
+              "description": "project service item",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tenant": {
+            "description": "tenant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "projects",
+          "tenant"
+        ],
+        "type": "object"
+      }
+    },
+    "app_delete": {
+      "name": "app_delete",
+      "description": "Delete an application blueprint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "application ID",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_create": {
+      "name": "app_env_create",
+      "description": "Create and provision an app environment from an application blueprint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "app_id": {
+            "description": "application blueprint ID",
+            "type": "integer"
+          },
+          "application_id": {
+            "description": "application_id alias",
+            "type": "integer"
+          },
+          "branch_overrides": {
+            "additionalProperties": true,
+            "description": "service to branch map",
+            "type": "object"
+          },
+          "cluster": {
+            "description": "target cluster",
+            "type": "string"
+          },
+          "enable_runtime": {
+            "description": "start the companion runtime",
+            "type": "boolean"
+          },
+          "env_overrides": {
+            "additionalProperties": true,
+            "description": "non-reserved environment overrides",
+            "type": "object"
+          },
+          "gateway_type": {
+            "description": "nodeport or ingress unified entry",
+            "type": "string"
+          },
+          "ingress_host": {
+            "description": "full DNS hostname for ingress exposure",
+            "type": "string"
+          },
+          "isolation_mode": {
+            "description": "space_shared or dedicated_ns",
+            "type": "string"
+          },
+          "name": {
+            "description": "lowercase DNS-label environment name",
+            "type": "string"
+          },
+          "namespace": {
+            "description": "source or shared namespace",
+            "type": "string"
+          },
+          "node_port": {
+            "description": "starting NodePort for nodeport exposure",
+            "type": "integer"
+          },
+          "project": {
+            "description": "project, defaulted and constrained by the application",
+            "type": "string"
+          },
+          "selected_services": {
+            "description": "optional service subset",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tenant": {
+            "description": "tenant, defaulted and constrained by the application",
+            "type": "string"
+          },
+          "ttl_minutes": {
+            "description": "environment lifetime",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "app_id",
+          "cluster",
+          "name",
+          "namespace"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_delete": {
+      "name": "app_env_delete",
+      "description": "Delete one app environment and all owned resources.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_get": {
+      "name": "app_env_get",
+      "description": "Get one app environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_list": {
+      "name": "app_env_list",
+      "description": "List app environments visible to the caller.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cluster": {
+            "description": "cluster filter",
+            "type": "string"
+          },
+          "project": {
+            "description": "project filter",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "tenant filter",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "app_env_rebuild": {
+      "name": "app_env_rebuild",
+      "description": "Rebuild one service in an app environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "description": "optional branch override",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "service_name": {
+            "description": "service name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_name",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_runtime_start": {
+      "name": "app_env_runtime_start",
+      "description": "Start the companion runtime for an app environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_env_runtime_stop": {
+      "name": "app_env_runtime_stop",
+      "description": "Stop the companion runtime for an app environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_get": {
+      "name": "app_get",
+      "description": "Get one application blueprint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "application ID",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "app_list": {
+      "name": "app_list",
+      "description": "List application blueprints visible to the caller.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project filter",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "tenant filter",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "app_update": {
+      "name": "app_update",
+      "description": "Update an application blueprint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_repository_instance_id": {
+            "description": "shared artifact_repository instance ID used instead of a per-environment template",
+            "type": "integer"
+          },
+          "artifact_repository_template": {
+            "description": "artifact_repository template used by pipeline builds",
+            "type": "string"
+          },
+          "bootstrap_hooks": {
+            "additionalProperties": true,
+            "description": "bootstrap SQL hooks",
+            "type": "object"
+          },
+          "companion_runtime": {
+            "additionalProperties": true,
+            "description": "companion runtime policy",
+            "type": "object"
+          },
+          "default_ttl_minutes": {
+            "description": "default environment lifetime",
+            "type": "integer"
+          },
+          "description": {
+            "description": "description",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "display name",
+            "type": "string"
+          },
+          "dynamic_policy": {
+            "additionalProperties": true,
+            "description": "dynamic middleware policy",
+            "type": "object"
+          },
+          "global_env": {
+            "additionalProperties": true,
+            "description": "global environment variables",
+            "type": "object"
+          },
+          "id": {
+            "description": "application ID",
+            "type": "integer"
+          },
+          "image_registry_instance_id": {
+            "description": "shared image_registry instance ID used instead of a per-environment template",
+            "type": "integer"
+          },
+          "image_registry_template": {
+            "description": "image_registry template that receives built images",
+            "type": "string"
+          },
+          "ingress_routes": {
+            "description": "preview routes",
+            "items": {
+              "additionalProperties": true,
+              "description": "ingress route",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "isolation_default": {
+            "description": "space_shared or dedicated_ns",
+            "type": "string"
+          },
+          "middleware_presets": {
+            "description": "bound middleware",
+            "items": {
+              "additionalProperties": true,
+              "description": "middleware preset",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "lowercase DNS-label application name",
+            "type": "string"
+          },
+          "project": {
+            "description": "project",
+            "type": "string"
+          },
+          "projects": {
+            "description": "ordered project service items",
+            "items": {
+              "additionalProperties": true,
+              "description": "project service item",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tenant": {
+            "description": "tenant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "projects",
+          "tenant"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_click": {
+      "name": "browser_click",
+      "description": "Click by CSS selector or both viewport coordinates.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "x"
+                  ]
+                },
+                {
+                  "required": [
+                    "y"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "selector"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "selector"
+              ]
+            },
+            "required": [
+              "x",
+              "y"
+            ]
+          }
+        ],
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "selector": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "x": {
+            "description": "viewport x",
+            "type": "number"
+          },
+          "y": {
+            "description": "viewport y",
+            "type": "number"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_console": {
+      "name": "browser_console",
+      "description": "Return recent browser console messages.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clear": {
+            "description": "Discard buffered messages and return the cleared status.",
+            "type": "boolean"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "limit": {
+            "description": "default 50, maximum 200",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_eval": {
+      "name": "browser_eval",
+      "description": "Evaluate a JavaScript expression in the page and return its JSON value.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "expression": {
+            "description": "JavaScript expression",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expression",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_navigate": {
+      "name": "browser_navigate",
+      "description": "Navigate the browser sidecar to a URL and wait for load; returns the final URL and title.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "default 15000",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "absolute URL, e.g. http://127.0.0.1:5173",
+            "type": "string"
+          },
+          "wait_until": {
+            "description": "load (default) or none",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_network": {
+      "name": "browser_network",
+      "description": "Return recent network requests, optionally only failures.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "limit": {
+            "description": "default 50",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "only_errors": {
+            "description": "only 4xx/5xx and failed requests",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_screenshot": {
+      "name": "browser_screenshot",
+      "description": "Capture a PNG screenshot; it is saved under .agentenv/artifacts and returned as an image.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "full_page": {
+            "description": "capture the whole page",
+            "type": "boolean"
+          },
+          "save_as": {
+            "description": "file name for the artifact",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_snapshot": {
+      "name": "browser_snapshot",
+      "description": "Return a compact accessibility-tree outline plus the visible interactive elements of the current page.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "max_chars": {
+            "description": "maximum outline size, default 32000",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_type": {
+      "name": "browser_type",
+      "description": "Type text into an element selected by CSS selector.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clear": {
+            "default": true,
+            "description": "Clear the field first. Use false to append.",
+            "type": "boolean"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "press_enter": {
+            "description": "press Enter afterwards",
+            "type": "boolean"
+          },
+          "selector": {
+            "description": "CSS selector of an input or textarea",
+            "type": "string"
+          },
+          "text": {
+            "description": "text to type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "selector",
+          "text",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "env_create": {
+      "name": "env_create",
+      "description": "Create an agent environment with optional inline middleware. Name a complete resource group reference to bind the environment's anchor at creation, or leave the group fields empty and give a namespace for an independent environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cluster": {
+            "description": "target cluster",
+            "type": "string"
+          },
+          "group_name": {
+            "description": "resource group name",
+            "type": "string"
+          },
+          "group_namespace": {
+            "description": "resource group namespace",
+            "type": "string"
+          },
+          "group_uid": {
+            "description": "resource group UID",
+            "type": "string"
+          },
+          "middlewares": {
+            "description": "inline middleware presets",
+            "items": {
+              "additionalProperties": true,
+              "description": "inline middleware preset",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "lowercase DNS-label environment name",
+            "type": "string"
+          },
+          "namespace": {
+            "description": "namespace for an independent environment; group-bound environments use the group's member namespace",
+            "type": "string"
+          },
+          "project": {
+            "description": "project, constrained by the PAT",
+            "type": "string"
+          },
+          "runtime_image": {
+            "description": "runtime container image override",
+            "type": "string"
+          },
+          "template_id": {
+            "description": "environment template ID; zero selects the built-in runtime",
+            "type": "integer"
+          },
+          "tenant": {
+            "description": "tenant, constrained by the PAT",
+            "type": "string"
+          },
+          "ttl_minutes": {
+            "description": "environment lifetime in minutes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cluster",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "env_delete": {
+      "name": "env_delete",
+      "description": "Delete an environment and revoke scoped credentials. Check preview=true first.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "preview": {
+            "description": "Review the target, resources and bindings without deleting anything.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "env_describe": {
+      "name": "env_describe",
+      "description": "Describe the environment: status, placement, Git checkout, bound middleware with credential-free connection coordinates, runtime health, and exposed endpoints.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "env_endpoints": {
+      "name": "env_endpoints",
+      "description": "List application debug URLs. Use the original MCP endpoint and session for tools. Never send the session token to these URLs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "env_expose": {
+      "name": "env_expose",
+      "description": "Expose a runtime port or dedicated middleware through a gateway.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "gateway_type": {
+            "description": "nodeport (default) or ingress",
+            "type": "string"
+          },
+          "ingress_class": {
+            "description": "ingress class",
+            "type": "string"
+          },
+          "ingress_host": {
+            "description": "ingress host",
+            "type": "string"
+          },
+          "ingress_tls_secret": {
+            "description": "ingress TLS secret",
+            "type": "string"
+          },
+          "node_port": {
+            "description": "optional fixed NodePort",
+            "type": "integer"
+          },
+          "preview": {
+            "description": "Review the target and requested exposure without creating resources.",
+            "type": "boolean"
+          },
+          "target": {
+            "description": "runtime port or middleware alias",
+            "type": "string"
+          },
+          "target_type": {
+            "description": "runtime_port or middleware",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "target_type",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "env_get": {
+      "name": "env_get",
+      "description": "Get environment status and credential-free details.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "env_list": {
+      "name": "env_list",
+      "description": "List environments visible to the caller, optionally filtered by resource group, tenant, project, or cluster.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cluster": {
+            "description": "cluster filter",
+            "type": "string"
+          },
+          "group_uid": {
+            "description": "resource group UID filter",
+            "type": "string"
+          },
+          "project": {
+            "description": "project filter",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "tenant filter",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "env_reset": {
+      "name": "env_reset",
+      "description": "Reset only the selected parts of an environment. Choose at least one action. All actions are off by default.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "preview": {
+            "description": "Review the selected flags, target repositories, seed aliases and hooks without running any action.",
+            "type": "boolean"
+          },
+          "preview_revision": {
+            "description": "Optional revision from a reset preview. If it changed, review a fresh preview before retrying.",
+            "type": "string"
+          },
+          "reapply_network_policy": {
+            "default": false,
+            "description": "Re-render the environment's NetworkPolicy from its record and template without running any destructive reset action.",
+            "type": "boolean"
+          },
+          "reset_browser": {
+            "default": false,
+            "description": "Clear cookies, cache and storage in the browser sidecar.",
+            "type": "boolean"
+          },
+          "reset_git": {
+            "default": false,
+            "description": "Discard uncommitted changes and remove untracked, non-ignored files in every configured Git checkout.",
+            "type": "boolean"
+          },
+          "reset_hooks": {
+            "description": "Run reset hooks only for the listed binding aliases. Shared hooks can change data used by other environments.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reset_middlewares": {
+            "default": false,
+            "description": "Re-run all eligible dedicated SQL seeds. This never runs reset hooks.",
+            "type": "boolean"
+          },
+          "reset_script": {
+            "default": false,
+            "description": "Run the environment template's reset script.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "file_list": {
+      "name": "file_list",
+      "description": "List workspace files up to a depth. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "description": "levels below the directory, default 1",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "ignore_git": {
+            "description": "skip .git",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "workspace-relative directory, default the workspace root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "file_read": {
+      "name": "file_read",
+      "description": "Read a workspace file. The encoded JSON response budget is 4 MiB including metadata. Base64 adds about one third. For larger files read smaller portions with shell_exec. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "encoding": {
+            "description": "default auto-detect",
+            "enum": [
+              "utf8",
+              "base64"
+            ],
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "path": {
+            "description": "workspace-relative file path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "file_write": {
+      "name": "file_write",
+      "description": "Write a workspace file atomically. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "description": "file content",
+            "type": "string"
+          },
+          "encoding": {
+            "enum": [
+              "utf8",
+              "base64"
+            ],
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "mkdir_parents": {
+            "description": "create parent directories",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "workspace-relative file path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "path",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_attach": {
+      "name": "middleware_attach",
+      "description": "Attach a shareable middleware instance to the environment.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "optional binding alias",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "reset_hook": {
+            "description": "optional reset hook",
+            "type": "string"
+          },
+          "shared_instance_id": {
+            "description": "shared middleware instance ID",
+            "type": "integer"
+          },
+          "wait_ready": {
+            "description": "wait for the shared instance (default true)",
+            "type": "boolean"
+          },
+          "wait_timeout_sec": {
+            "description": "readiness timeout in seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shared_instance_id",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_catalog_list": {
+      "name": "middleware_catalog_list",
+      "description": "List allowed middleware kits, quota, and shareable instances.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_create": {
+      "name": "middleware_create",
+      "description": "Provision and bind a dedicated middleware without restarting the runtime Pod.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "optional binding alias",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "spec_override": {
+            "additionalProperties": true,
+            "description": "template spec overrides",
+            "type": "object"
+          },
+          "template": {
+            "description": "middleware kit template name",
+            "type": "string"
+          },
+          "wait_ready": {
+            "description": "wait for readiness (default true)",
+            "type": "boolean"
+          },
+          "wait_timeout_sec": {
+            "description": "readiness timeout in seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "template",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_detach": {
+      "name": "middleware_detach",
+      "description": "Detach a middleware binding and delete dedicated resources.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "binding alias",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_list": {
+      "name": "middleware_list",
+      "description": "List middleware bindings and live credential-free connection coordinates.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_query": {
+      "name": "middleware_query",
+      "description": "Run a statement against a bound middleware with the client preinstalled in the runtime Pod (mysql, psql, or redis-cli); credentials come from the environment, never from the arguments.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "binding alias, e.g. mysql or cache",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "query": {
+            "description": "SQL statement(s) or a Redis command",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "query",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_reset_seed": {
+      "name": "middleware_reset_seed",
+      "description": "Re-run the SQL seed for one dedicated middleware binding. For reset hooks, select aliases in env_reset.reset_hooks.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "description": "Non-empty alias of a dedicated binding with a SQL seed.",
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "middleware_status": {
+      "name": "middleware_status",
+      "description": "Report liveness of every bound middleware instance.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "pipeline_run_cancel": {
+      "name": "pipeline_run_cancel",
+      "description": "Cancel a queued or running pipeline run.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "pipeline run ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    "pipeline_run_get": {
+      "name": "pipeline_run_get",
+      "description": "Get one pipeline run by tenant.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "pipeline run ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    "pipeline_run_logs": {
+      "name": "pipeline_run_logs",
+      "description": "Read live or persisted logs for a pipeline stage.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "description": "pipeline run ID",
+            "type": "string"
+          },
+          "stage": {
+            "description": "stage ID, prefix, or service name",
+            "type": "string"
+          },
+          "tail": {
+            "description": "tail line limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      }
+    },
+    "process_list": {
+      "name": "process_list",
+      "description": "List managed background processes and their status.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "process_start": {
+      "name": "process_start",
+      "description": "Start a long-running background process (for example a dev server) in the runtime Pod; output is tailed by service_logs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "argv array, e.g. [\"npm\",\"start\"]",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "workspace-relative working directory",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "extra environment variables",
+            "type": "object"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "name": {
+            "description": "non-unique process label. Use the returned process_id for service_logs and process_stop.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "name",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "process_stop": {
+      "name": "process_stop",
+      "description": "Stop a managed background process: signal first, then SIGKILL after the grace period.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "grace_seconds": {
+            "description": "default 5",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process_id": {
+            "description": "process id from process_list",
+            "type": "string"
+          },
+          "signal": {
+            "description": "TERM (default), INT, HUP, KILL",
+            "type": "string"
+          }
+        },
+        "required": [
+          "process_id",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "project_create": {
+      "name": "project_create",
+      "description": "Create a project repository from one of the six pipeline presets.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "default_branch": {
+            "description": "default branch",
+            "type": "string"
+          },
+          "deploy_spec": {
+            "additionalProperties": true,
+            "description": "deployment and Dockerfile generation",
+            "type": "object"
+          },
+          "description": {
+            "description": "description",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "display name",
+            "type": "string"
+          },
+          "git_credential_id": {
+            "description": "Git integration credential ID",
+            "type": "integer"
+          },
+          "name": {
+            "description": "lowercase DNS-label project name",
+            "type": "string"
+          },
+          "project": {
+            "description": "project",
+            "type": "string"
+          },
+          "project_type": {
+            "description": "java, go, node, web_spa, python, or dockerfile",
+            "type": "string"
+          },
+          "registry_cred_id": {
+            "description": "container registry credential ID",
+            "type": "integer"
+          },
+          "repo_url": {
+            "description": "http(s), ssh, git, or git@ repository URL",
+            "type": "string"
+          },
+          "stages": {
+            "description": "ordered pipeline stages",
+            "items": {
+              "additionalProperties": true,
+              "description": "pipeline stage",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "subdir": {
+            "description": "repository subdirectory",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "tenant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "project_type",
+          "repo_url",
+          "tenant"
+        ],
+        "type": "object"
+      }
+    },
+    "project_delete": {
+      "name": "project_delete",
+      "description": "Delete a project repository when no application references it.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "project ID",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "project_get": {
+      "name": "project_get",
+      "description": "Get one project repository.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "project ID",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "project_list": {
+      "name": "project_list",
+      "description": "List project repositories visible to the caller.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project filter",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "tenant filter",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "project_update": {
+      "name": "project_update",
+      "description": "Update a project repository and its pipeline configuration.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "default_branch": {
+            "description": "default branch",
+            "type": "string"
+          },
+          "deploy_spec": {
+            "additionalProperties": true,
+            "description": "deployment and Dockerfile generation",
+            "type": "object"
+          },
+          "description": {
+            "description": "description",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "display name",
+            "type": "string"
+          },
+          "git_credential_id": {
+            "description": "Git integration credential ID",
+            "type": "integer"
+          },
+          "id": {
+            "description": "project ID",
+            "type": "integer"
+          },
+          "name": {
+            "description": "lowercase DNS-label project name",
+            "type": "string"
+          },
+          "project": {
+            "description": "project",
+            "type": "string"
+          },
+          "project_type": {
+            "description": "java, go, node, web_spa, python, or dockerfile",
+            "type": "string"
+          },
+          "registry_cred_id": {
+            "description": "container registry credential ID",
+            "type": "integer"
+          },
+          "repo_url": {
+            "description": "http(s), ssh, git, or git@ repository URL",
+            "type": "string"
+          },
+          "stages": {
+            "description": "ordered pipeline stages",
+            "items": {
+              "additionalProperties": true,
+              "description": "pipeline stage",
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "subdir": {
+            "description": "repository subdirectory",
+            "type": "string"
+          },
+          "tenant": {
+            "description": "tenant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "project_type",
+          "repo_url",
+          "tenant"
+        ],
+        "type": "object"
+      }
+    },
+    "service_logs": {
+      "name": "service_logs",
+      "description": "Return the last lines of a managed process's combined stdout/stderr.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "process_id": {
+            "description": "process id from process_list",
+            "type": "string"
+          },
+          "tail": {
+            "description": "number of trailing lines, default 200",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "process_id",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "shell_exec": {
+      "name": "shell_exec",
+      "description": "Run a shell command in the runtime Pod and return exit code, stdout, stderr. Runs inside the environment's runtime Pod with the workspace as cwd.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "argv array, e.g. [\"go\",\"version\"], or a shell string. Use arrays for process_start.",
+            "oneOf": [
+              {
+                "description": "",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "description": "",
+                "type": "string"
+              }
+            ]
+          },
+          "cwd": {
+            "description": "workspace-relative working directory",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "extra environment variables",
+            "type": "object"
+          },
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "description": "default 60, at most 300",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

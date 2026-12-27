@@ -120,7 +120,8 @@ type Tool struct {
 	InputSchema map[string]interface{}
 }
 
-// Catalogue is every tool, in the order a client sees them.
+// Catalogue holds the resource tool vocabulary. Sessions with an explicit
+// AgentEnv gateway grant separately select a scope-specific native catalogue.
 //
 // The order is the API's own tool list (pkg/apis/app/v1's ToolNames), so the
 // catalogue a client reads and the allowlist a session records cannot disagree
@@ -431,7 +432,7 @@ func Catalogue() []Tool {
 			Name:        "agent_environment",
 			Class:       ClassSession,
 			Tier:        TierRead,
-			Description: "Describe the isolated AI agent environment attached to this resource group and how to connect to its MCP endpoint with this session's token. The environment's composite record is not a group member; an anchor is created beside it and joins a group only when a person binds it. Its tools run only inside the isolated runtime; using it also needs this tool in the session's allowlist.",
+			Description: "Describe how to use selected resource-group environments. Use the current /mcp endpoint and session token. Only environments selected by the session can be addressed.",
 			InputSchema: schema(nil, nil),
 		},
 	}

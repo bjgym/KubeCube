@@ -40,6 +40,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 )
 
@@ -50,6 +51,11 @@ const defaultPlatformTimeout = 60 * time.Second
 // maxPlatformAnswerBytes bounds one answer, so a mistaken endpoint cannot make
 // the surface hold an unbounded body.
 const maxPlatformAnswerBytes = 4 << 20
+
+// AgentEnv accepts 300-second operations and returns screenshot data inline.
+// Bound those calls independently of ordinary resource reads.
+const environmentPlatformTimeout = 6 * time.Minute
+const maxEnvironmentAnswerBytes = 32 << 20
 
 // tokenKey is the context key a request's token travels under.
 type tokenKey struct{}
@@ -248,6 +254,12 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 		reader = bytes.NewReader(encoded)
 	}
 
+	timeout, limit := defaultPlatformTimeout, maxPlatformAnswerBytes
+	if strings.HasPrefix(path, agentapi.Prefix+environmentToolPathPrefix) {
+		timeout, limit = environmentPlatformTimeout, maxEnvironmentAnswerBytes
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	url := strings.TrimSuffix(p.BaseURL, "/") + "/" + strings.TrimPrefix(path, "/")
 	request, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
@@ -261,7 +273,7 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 
 	client := p.Client
 	if client == nil {
-		client = &http.Client{Timeout: defaultPlatformTimeout}
+		client = http.DefaultClient
 	}
 
 	response, err := client.Do(request)
@@ -270,12 +282,12 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 	}
 	defer response.Body.Close()
 
-	answer, err := io.ReadAll(io.LimitReader(response.Body, maxPlatformAnswerBytes+1))
+	answer, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
 		return &PlatformFailure{Status: response.StatusCode, Err: err}
 	}
-	if len(answer) > maxPlatformAnswerBytes {
-		return &PlatformFailure{Status: response.StatusCode, Err: fmt.Errorf("answer exceeds 4 MiB after JSON encoding, including metadata and base64 expansion. Request less output or read a smaller portion")}
+	if len(answer) > limit {
+		return &PlatformFailure{Status: response.StatusCode, Err: fmt.Errorf("answer exceeds %d MiB after JSON encoding, including metadata and base64 expansion. Request less output or read a smaller portion", limit>>20)}
 	}
 
 	if response.StatusCode < 200 || response.StatusCode > 299 {

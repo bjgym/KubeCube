@@ -86,6 +86,12 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 	if err := facts.Valid(); err != nil {
 		return Session{}, err
 	}
+	if err := ValidateGatewaySpec(&recorded.Spec); err != nil {
+		return Session{}, err
+	}
+	if err := resolveGateway(recorded.Spec.AgentEnvGateway, established.AgentEnvGateway); err != nil {
+		return Session{}, err
+	}
 	if facts.Scoped {
 		if !established.Scoped {
 			return Session{}, fmt.Errorf("the session is now scoped to %s %s, and the token was issued for an old session", facts.Scope.Kind, facts.Scope.Ref.Name)
@@ -152,6 +158,7 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 	if facts.Scoped {
 		resolved.Scoped = true
 		resolved.Scope = facts.Scope
+		resolved.AgentEnvGateway = recorded.Spec.AgentEnvGateway.DeepCopy()
 		resolved.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
 		resolved.EnvironmentCapabilities = append([]appv1.EnvironmentCapability(nil), recorded.Spec.EnvironmentCapabilities...)
 		if facts.Scope.Kind == scope.KindResourceGroup {

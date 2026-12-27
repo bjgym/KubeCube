@@ -315,13 +315,14 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:                 mode,
-			Selection:            normalizedSessionSelection(requested.Spec.Selection),
-			Capabilities:         append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
-			Tools:                tools,
-			Approval:             requested.Spec.Approval.DeepCopy(),
-			TTL:                  sessionTTL,
-			ModificationApproval: prepared,
+			Mode:                    mode,
+			Selection:               normalizedSessionSelection(requested.Spec.Selection),
+			Capabilities:            append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
+			EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), requested.Spec.EnvironmentCapabilities...),
+			Tools:                   tools,
+			Approval:                requested.Spec.Approval.DeepCopy(),
+			TTL:                     sessionTTL,
+			ModificationApproval:    prepared,
 		},
 	}
 	if rebuildFrom != nil {
@@ -337,6 +338,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		}
 		if len(session.Spec.Capabilities) == 0 && len(rebuildFrom.Spec.Capabilities) > 0 {
 			session.Spec.Capabilities = append([]appv1.SessionCapability(nil), rebuildFrom.Spec.Capabilities...)
+		}
+		if requested.Spec.EnvironmentCapabilities == nil && rebuildFrom.Spec.EnvironmentCapabilities != nil {
+			session.Spec.EnvironmentCapabilities = append([]appv1.EnvironmentCapability(nil), rebuildFrom.Spec.EnvironmentCapabilities...)
 		}
 		if session.Spec.Approval == nil && rebuildFrom.Spec.Approval != nil {
 			session.Spec.Approval = rebuildFrom.Spec.Approval.DeepCopy()

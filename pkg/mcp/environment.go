@@ -44,10 +44,8 @@ import (
 
 // Environment tool names. They are the tools the optional agentenv component
 // serves, but they are exposed through the resource MCP entry so a session has
-// one token and one tools/list surface. The names are not part of the KubeCube
-// API's ToolName enum yet: the environment capability is the gate these tools
-// are checked against, and the tool allowlist admits the family through
-// agent_environment until the enum carries them.
+// one token and one tools/list surface. A group session can grant individual
+// names or the entire family through agent_environment.
 const (
 	EnvToolDescribe           = "env_describe"
 	EnvToolEndpoints          = "env_endpoints"
@@ -150,13 +148,14 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Reset only the selected parts of an environment. Choose at least one action. All actions are off by default.",
 			InputSchema: environmentSchema(map[string]interface{}{
-				"preview":           environmentBoolProp("Set true to inspect the selected actions, repositories, seed aliases, hooks and revision without running them. Confirm scope before executing."),
-				"reset_git":         resetFlag("Discard uncommitted changes and remove untracked, non-ignored files in every configured Git checkout."),
-				"reset_middlewares": resetFlag("Re-run all eligible dedicated SQL seeds. This never runs reset hooks."),
-				"reset_browser":     resetFlag("Clear cookies, cache and storage in the browser sidecar."),
-				"reset_hooks":       environmentStringArrayProp("Run reset hooks only for the listed binding aliases. Shared hooks can change data used by other environments."),
-				"reset_script":      resetFlag("Run the environment template's reset script."),
-				"preview_revision":  environmentStringProp("Optional revision from a reset preview. If it changed, review a fresh preview before retrying."),
+				"preview":                environmentBoolProp("Set true to inspect the selected actions, repositories, seed aliases, hooks and revision without running them. Confirm scope before executing."),
+				"reset_git":              resetFlag("Discard uncommitted changes and remove untracked, non-ignored files in every configured Git checkout."),
+				"reset_middlewares":      resetFlag("Re-run all eligible dedicated SQL seeds. This never runs reset hooks."),
+				"reset_browser":          resetFlag("Clear cookies, cache and storage in the browser sidecar."),
+				"reset_hooks":            environmentStringArrayProp("Run reset hooks only for the listed binding aliases. Shared hooks can change data used by other environments."),
+				"reset_script":           resetFlag("Run the environment template's reset script."),
+				"reapply_network_policy": resetFlag("Re-render the environment NetworkPolicy from its record and template."),
+				"preview_revision":       environmentStringProp("Optional revision from a reset preview. If it changed, review a fresh preview before retrying."),
 			}, nil),
 		},
 		{
@@ -392,13 +391,20 @@ func environmentToolCatalogue() []Tool {
 // one table.
 func EnvironmentRoutes() map[string]Route {
 	routes := make(map[string]Route, len(environmentToolNames()))
-	for _, name := range environmentToolNames() {
-		tool := name
+	add := func(tool string) {
 		routes[tool] = Route{
 			Method: http.MethodPost,
 			Path: func(_ Session, _ json.RawMessage) (string, error) {
 				return agentapi.Prefix + environmentToolPathPrefix + tool, nil
 			},
+		}
+	}
+	for _, name := range environmentToolNames() {
+		add(name)
+	}
+	for _, table := range gatewayCatalogues {
+		for name := range table {
+			add(name)
 		}
 	}
 	return routes
@@ -670,9 +676,6 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 	if err != nil || !facts.Scoped || facts.Scope.Kind != scope.KindResourceGroup || !scope.HasCapability(facts.Capabilities, scope.CapabilityEnvironment) {
 		return nil
 	}
-	if !sessionAllowsAnyEnvironmentTool(session) {
-		return nil
-	}
 	allowedCaps := EffectiveEnvironmentCapabilities(session, group)
 	allowed := make(map[appv1.EnvironmentCapability]bool, len(allowedCaps))
 	for _, capability := range allowedCaps {
@@ -681,6 +684,9 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 	tools := EnvironmentTools()
 	out := make([]Tool, 0, len(tools))
 	for _, tool := range tools {
+		if !sessionAllowsEnvironmentTool(session, tool.Name) {
+			continue
+		}
 		capability, ok := EnvironmentCapabilityForTool(tool.Name)
 		if !ok {
 			continue
@@ -724,10 +730,6 @@ func environmentOperationLimitOutcome(group *appv1.ResourceGroup, tool string) (
 		return scope.OutcomeAllowed, ""
 	}
 	return scope.OutcomeForOperationLimits(operation, group.Spec.OperationLimits)
-}
-
-func sessionAllowsAnyEnvironmentTool(session *appv1.AgentSession) bool {
-	return sessionAllowsEnvironmentTool(session, "")
 }
 
 func sessionAllowsEnvironmentTool(session *appv1.AgentSession, tool string) bool {

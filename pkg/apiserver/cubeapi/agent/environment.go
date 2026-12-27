@@ -61,14 +61,14 @@ import (
 // AGENTENV_GROUP_MCP_URL, which now accepts only an internal grant.
 
 const (
-	environmentToolBodyLimit = 1 << 20
+	environmentToolBodyLimit = 4 << 20
 	environmentAnswerLimit   = 32 << 20
 )
 
 // environmentExecutionClient bounds one call into agentenv. A shell command in
 // an environment may run for up to five minutes, so the client waits that long
 // rather than cutting the tool off while the session is still valid.
-var environmentExecutionClient = &http.Client{Timeout: 5 * time.Minute}
+var environmentExecutionClient = &http.Client{Timeout: 330 * time.Second}
 
 // AddEnvironmentApisTo registers the environment tools' platform surface.
 //
@@ -86,6 +86,14 @@ func listEnvironmentTools(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if gateway := session.Spec.AgentEnvGateway; gateway != nil {
+		if err := mcp.ValidateGatewaySpec(&session.Spec); err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return
+		}
+		succeed(c, gin.H{"tools": mcp.AgentEnvGatewayTools(gateway)})
+		return
+	}
 	group, err := environmentGroupOf(c.Request.Context(), &session)
 	if err != nil {
 		fail(c, http.StatusForbidden, "%s", err.Error())
@@ -100,14 +108,31 @@ func callEnvironmentTool(c *gin.Context) {
 		return
 	}
 	tool := strings.TrimSpace(c.Param("tool"))
-	if _, known := mcp.EnvironmentCapabilityForTool(tool); !known {
+	if _, known := mcp.EnvironmentCapabilityForTool(tool); !known && session.Spec.AgentEnvGateway == nil {
 		fail(c, http.StatusBadRequest, "%s is not an environment tool", tool)
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, environmentToolBodyLimit))
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, environmentToolBodyLimit))
 	if err != nil {
 		fail(c, http.StatusBadRequest, "the environment tool arguments could not be read: %s", err.Error())
+		return
+	}
+	if session.Spec.AgentEnvGateway != nil {
+		// MCP tools/call may omit arguments for tools such as env_list.
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+			raw = []byte("{}")
+		}
+		if raw[0] != '{' || !json.Valid(raw) {
+			fail(c, http.StatusBadRequest, "the environment tool arguments must be a JSON object")
+			return
+		}
+		claims, ok := gatewayGrant(c, &session, tool, raw)
+		if !ok {
+			return
+		}
+		forwardEnvironmentCall(c, &session, nil, mcp.EnvironmentDecision{}, claims, raw)
 		return
 	}
 	arguments := map[string]json.RawMessage{}
@@ -161,6 +186,25 @@ func callEnvironmentTool(c *gin.Context) {
 		return
 	}
 
+	facts, err := scope.FactsOf(&session)
+	if err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return
+	}
+	capabilities := make([]string, 0, len(mcp.EffectiveEnvironmentCapabilities(&session, group)))
+	for _, capability := range mcp.EffectiveEnvironmentCapabilities(&session, group) {
+		capabilities = append(capabilities, string(capability))
+	}
+	claims := mcp.EnvironmentGrantClaims{
+		GroupUID: facts.Scope.Ref.UID, EnvironmentID: decision.Target.EnvironmentID, AnchorUID: decision.Target.AnchorUID, Tool: tool, Capability: string(decision.Capability), Capabilities: capabilities,
+	}
+	forwardEnvironmentCall(c, &session, group, decision, claims, forwarded)
+}
+
+// Both kinds of authorization share one short-lived grant and one cancellation path.
+func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, claims mcp.EnvironmentGrantClaims, forwarded json.RawMessage) {
+	ctx := c.Request.Context()
+	tool := claims.Tool
 	endpoint := environmentInternalEndpoint()
 	if endpoint == "" {
 		fail(c, http.StatusServiceUnavailable, "the agentenv internal environment endpoint is not configured")
@@ -171,58 +215,38 @@ func callEnvironmentTool(c *gin.Context) {
 		fail(c, http.StatusServiceUnavailable, "the platform has no internal environment signing secret")
 		return
 	}
-	facts, err := scope.FactsOf(&session)
-	if err != nil {
-		fail(c, http.StatusForbidden, "%s", err.Error())
-		return
-	}
 	now := time.Now()
 	expires := now.Add(mcp.EnvironmentGrantMaxTTL)
-	if session.Status.ExpiresAt != nil && session.Status.ExpiresAt.Time.Before(expires) {
+	if session.Status.ExpiresAt == nil || session.Status.Phase != appv1.SessionPhaseReady || session.Status.TokenJTI == "" {
+		fail(c, http.StatusUnauthorized, "an active session is required")
+		return
+	}
+	if session.Status.ExpiresAt.Time.Before(expires) {
 		expires = session.Status.ExpiresAt.Time
 	}
 	if !expires.After(now) {
 		fail(c, http.StatusUnauthorized, "the session has expired")
 		return
 	}
-	capabilities := make([]string, 0, len(mcp.EffectiveEnvironmentCapabilities(&session, group)))
-	for _, capability := range mcp.EffectiveEnvironmentCapabilities(&session, group) {
-		capabilities = append(capabilities, string(capability))
-	}
-	claims := mcp.EnvironmentGrantClaims{
-		IssuedAt:         now.Unix(),
-		ExpiresAt:        expires.Unix(),
-		SessionUID:       string(session.UID),
-		SessionNamespace: session.Namespace,
-		SessionName:      session.Name,
-		SessionTokenJTI:  session.Status.TokenJTI,
-		SessionPhase:     string(session.Status.Phase),
-		Owner:            session.Spec.Owner.User,
-		GroupUID:         facts.Scope.Ref.UID,
-		EnvironmentID:    decision.Target.EnvironmentID,
-		AnchorUID:        decision.Target.AnchorUID,
-		Tool:             tool,
-		Capability:       string(decision.Capability),
-		Capabilities:     capabilities,
-	}
-	if session.Status.ExpiresAt != nil {
-		claims.SessionExpiresAt = session.Status.ExpiresAt.Unix()
-	}
+
+	claims.IssuedAt = now.Unix()
+	claims.ExpiresAt = expires.Unix()
+	claims.SessionUID = string(session.UID)
+	claims.SessionNamespace = session.Namespace
+	claims.SessionName = session.Name
+	claims.SessionTokenJTI = session.Status.TokenJTI
+	claims.SessionPhase = string(session.Status.Phase)
+	claims.Owner = session.Spec.Owner.User
+	claims.SessionExpiresAt = session.Status.ExpiresAt.Unix()
 	grant, err := mcp.SignEnvironmentGrant(secret, claims)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "the internal environment authorization could not be issued: %s", err.Error())
 		return
 	}
 
-	callCtx := ctx
-	var cancelCall context.CancelFunc
-	if session.Status.ExpiresAt != nil {
-		callCtx, cancelCall = context.WithDeadline(ctx, session.Status.ExpiresAt.Time)
-	} else {
-		callCtx, cancelCall = context.WithCancel(ctx)
-	}
+	callCtx, cancelCall := context.WithDeadline(ctx, session.Status.ExpiresAt.Time)
 	defer cancelCall()
-	watch := startEnvironmentCallWatch(callCtx, cancelCall, &session, group, decision, tool)
+	watch := startEnvironmentCallWatch(callCtx, cancelCall, session, group, decision, tool)
 	result, status, message := callEnvironmentExecution(callCtx, endpoint, grant, tool, forwarded)
 	watch.stop()
 	if reason := watch.reason(); reason != "" {
@@ -541,6 +565,9 @@ func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSessio
 	}
 	if live.Status.ExpiresAt == nil || !time.Now().Before(live.Status.ExpiresAt.Time) {
 		return "the session expired while the environment call was running"
+	}
+	if session.Spec.AgentEnvGateway != nil {
+		return gatewayStillAllowed(ctx, session, live, tool)
 	}
 	currentGroup, err := environmentGroupOf(ctx, live)
 	if err != nil {

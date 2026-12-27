@@ -46,20 +46,22 @@ import (
 // carries the configuration a reader needs to interpret the decisions and
 // never a credential.
 type sessionSummary struct {
-	Namespace    string                  `json:"namespace,omitempty"`
-	Name         string                  `json:"name,omitempty"`
-	UID          string                  `json:"uid,omitempty"`
-	Owner        string                  `json:"owner,omitempty"`
-	Client       string                  `json:"client,omitempty"`
-	Mode         string                  `json:"mode,omitempty"`
-	Phase        string                  `json:"phase,omitempty"`
-	Scope        *appv1.SessionScope     `json:"scope,omitempty"`
-	Selection    *appv1.SessionSelection `json:"selection,omitempty"`
-	Capabilities []string                `json:"capabilities,omitempty"`
-	Tools        []string                `json:"tools,omitempty"`
-	Approval     *appv1.SessionApproval  `json:"approval,omitempty"`
-	TTL          string                  `json:"ttl,omitempty"`
-	ExpiresAt    *metav1.Time            `json:"expiresAt,omitempty"`
+	Namespace               string                        `json:"namespace,omitempty"`
+	Name                    string                        `json:"name,omitempty"`
+	UID                     string                        `json:"uid,omitempty"`
+	Owner                   string                        `json:"owner,omitempty"`
+	Client                  string                        `json:"client,omitempty"`
+	Mode                    string                        `json:"mode,omitempty"`
+	Phase                   string                        `json:"phase,omitempty"`
+	Scope                   *appv1.SessionScope           `json:"scope,omitempty"`
+	Selection               *appv1.SessionSelection       `json:"selection,omitempty"`
+	Capabilities            []string                      `json:"capabilities,omitempty"`
+	AgentEnvGateway         *appv1.AgentEnvGateway        `json:"agentEnvGateway,omitempty"`
+	EnvironmentCapabilities []appv1.EnvironmentCapability `json:"environmentCapabilities,omitempty"`
+	Tools                   []string                      `json:"tools,omitempty"`
+	Approval                *appv1.SessionApproval        `json:"approval,omitempty"`
+	TTL                     string                        `json:"ttl,omitempty"`
+	ExpiresAt               *metav1.Time                  `json:"expiresAt,omitempty"`
 }
 
 // effectiveOperationDecision is one operation evaluated against one resource.
@@ -100,20 +102,22 @@ type effectiveGroupPolicy struct {
 // the handlers use, so a preview cannot promise something an execution will
 // refuse.
 type effectivePermissionsView struct {
-	Preview      bool                      `json:"preview,omitempty"`
-	Session      sessionSummary            `json:"session"`
-	Scope        *appv1.SessionScope       `json:"scope,omitempty"`
-	Selection    *appv1.SessionSelection   `json:"selection,omitempty"`
-	Capabilities []string                  `json:"capabilities,omitempty"`
-	Tools        []string                  `json:"tools,omitempty"`
-	Operations   []string                  `json:"operations,omitempty"`
-	Approval     *appv1.SessionApproval    `json:"approval,omitempty"`
-	GroupPolicy  *effectiveGroupPolicy     `json:"groupPolicy,omitempty"`
-	Baseline     *permission.ScopeBaseline `json:"baseline,omitempty"`
-	Namespaces   []string                  `json:"namespaces,omitempty"`
-	Resources    []effectiveResourceView   `json:"resources"`
-	Truncated    bool                      `json:"truncated"`
-	GeneratedAt  string                    `json:"generatedAt"`
+	Preview                 bool                          `json:"preview,omitempty"`
+	Session                 sessionSummary                `json:"session"`
+	Scope                   *appv1.SessionScope           `json:"scope,omitempty"`
+	Selection               *appv1.SessionSelection       `json:"selection,omitempty"`
+	Capabilities            []string                      `json:"capabilities,omitempty"`
+	AgentEnvGateway         *appv1.AgentEnvGateway        `json:"agentEnvGateway,omitempty"`
+	EnvironmentCapabilities []appv1.EnvironmentCapability `json:"environmentCapabilities,omitempty"`
+	Tools                   []string                      `json:"tools,omitempty"`
+	Operations              []string                      `json:"operations,omitempty"`
+	Approval                *appv1.SessionApproval        `json:"approval,omitempty"`
+	GroupPolicy             *effectiveGroupPolicy         `json:"groupPolicy,omitempty"`
+	Baseline                *permission.ScopeBaseline     `json:"baseline,omitempty"`
+	Namespaces              []string                      `json:"namespaces,omitempty"`
+	Resources               []effectiveResourceView       `json:"resources"`
+	Truncated               bool                          `json:"truncated"`
+	GeneratedAt             string                        `json:"generatedAt"`
 }
 
 // sessionSummaryOf builds the non-secret summary of one session.
@@ -122,19 +126,21 @@ func sessionSummaryOf(session *appv1.AgentSession) sessionSummary {
 		return sessionSummary{}
 	}
 	summary := sessionSummary{
-		Namespace:    session.Namespace,
-		Name:         session.Name,
-		UID:          string(session.UID),
-		Owner:        session.Spec.Owner.User,
-		Client:       session.Spec.Owner.Client,
-		Mode:         string(session.Spec.Mode),
-		Phase:        string(session.Status.Phase),
-		Scope:        session.Spec.Scope.DeepCopy(),
-		Selection:    session.Spec.Selection.DeepCopy(),
-		Approval:     session.Spec.Approval.DeepCopy(),
-		ExpiresAt:    session.Status.ExpiresAt.DeepCopy(),
-		Capabilities: sessionCapabilityNames(session.Spec.Capabilities),
-		Tools:        sessionToolNames(session.Spec.Tools),
+		Namespace:               session.Namespace,
+		Name:                    session.Name,
+		UID:                     string(session.UID),
+		Owner:                   session.Spec.Owner.User,
+		Client:                  session.Spec.Owner.Client,
+		Mode:                    string(session.Spec.Mode),
+		Phase:                   string(session.Status.Phase),
+		Scope:                   session.Spec.Scope.DeepCopy(),
+		Selection:               session.Spec.Selection.DeepCopy(),
+		Approval:                session.Spec.Approval.DeepCopy(),
+		ExpiresAt:               session.Status.ExpiresAt.DeepCopy(),
+		Capabilities:            sessionCapabilityNames(session.Spec.Capabilities),
+		AgentEnvGateway:         session.Spec.AgentEnvGateway.DeepCopy(),
+		EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), session.Spec.EnvironmentCapabilities...),
+		Tools:                   sessionToolNames(session.Spec.Tools),
 	}
 	if session.Spec.TTL != nil {
 		summary.TTL = session.Spec.TTL.Duration.String()
@@ -185,14 +191,16 @@ func computeEffectivePermissions(
 	objects []*unstructured.Unstructured,
 ) effectivePermissionsView {
 	view := effectivePermissionsView{
-		Session:      sessionSummaryOf(session),
-		Scope:        session.Spec.Scope.DeepCopy(),
-		Selection:    session.Spec.Selection.DeepCopy(),
-		Approval:     session.Spec.Approval.DeepCopy(),
-		Tools:        sessionToolNames(session.Spec.Tools),
-		Capabilities: sessionCapabilityNames(session.Spec.Capabilities),
-		Resources:    make([]effectiveResourceView, 0),
-		GeneratedAt:  time.Now().UTC().Format(time.RFC3339),
+		Session:                 sessionSummaryOf(session),
+		Scope:                   session.Spec.Scope.DeepCopy(),
+		Selection:               session.Spec.Selection.DeepCopy(),
+		Approval:                session.Spec.Approval.DeepCopy(),
+		Tools:                   sessionToolNames(session.Spec.Tools),
+		Capabilities:            sessionCapabilityNames(session.Spec.Capabilities),
+		AgentEnvGateway:         session.Spec.AgentEnvGateway.DeepCopy(),
+		EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), session.Spec.EnvironmentCapabilities...),
+		Resources:               make([]effectiveResourceView, 0),
+		GeneratedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, operation := range candidateOperations(session) {
 		view.Operations = append(view.Operations, string(operation))

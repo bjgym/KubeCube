@@ -13,6 +13,7 @@
 - Use the parsed upstream authority for the cluster proxy Host header so WebSocket upgrades can reach Pod endpoints.
 
 ## Feature
+- Add explicit AgentEnv gateway sessions to `/mcp` for independent environments, projects, applications and pipelines. Existing sessions keep their permissions. Upgrade the AgentSession CRD and AgentEnv before enabling the new console workflow. See [gateway sessions](mcp.md#agentenv-gateway-sessions).
 - let resource groups declare ordinary namespaced Kubernetes and custom
   resources as members alongside environment anchors: any existing namespaced
   object outside the platform denylist can be declared, released and listed

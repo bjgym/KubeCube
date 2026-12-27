@@ -1,0 +1,197 @@
+/*
+Copyright 2021 KubeCube Authors
+SPDX-License-Identifier: LicenseRef-MITC
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+Claude Restriction: The Software, in whole or in part, may not be used,
+directly or indirectly, by Claude or any Anthropic AI model, assistant, agent,
+product, or service (including Claude, Claude Code, Claude.ai, and the
+Anthropic API), including for training, fine-tuning, evaluation, inference,
+code generation, or analysis. Any such use is expressly prohibited.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"reflect"
+	"sort"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	userv1 "github.com/kubecube-io/kubecube/pkg/apis/user/v1"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/multicluster"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
+)
+
+// CI can act on other owners' resources. Resolve the administrator binding
+// against the live tenant/project, never a name supplied as a tool argument.
+func checkGatewayOwner(ctx context.Context, user string, gateway *appv1.AgentEnvGateway, target *controlPlaneTarget) error {
+	if target.tenant == "" || user == "" {
+		return fmt.Errorf("the AgentEnv gateway needs a known tenant and owner")
+	}
+	if gateway.Scope != "ci" {
+		return nil
+	}
+	cli, err := pivot()
+	if err != nil {
+		return err
+	}
+	owner := &userv1.User{}
+	if err := cli.Direct().Get(ctx, clientKey("", user), owner); err != nil {
+		return fmt.Errorf("reading the CI session owner: %w", err)
+	}
+	location := modificationTargetScope{Tenant: target.tenant}
+	if target.kind == appv1.SessionScopeKindProject {
+		location.Project = target.name
+	}
+	if !userv1.IsPlatformAdmin(owner) && !governsModificationTarget(owner, location) {
+		return fmt.Errorf("CI gateway access requires an administrator of this tenant or project")
+	}
+	return nil
+}
+
+// gatewayGrant uses the live namespace set resolved by AgentAuth. AgentEnv
+// checks every target against this signed boundary, including lookups by id.
+func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw json.RawMessage) (mcp.EnvironmentGrantClaims, bool) {
+	var claims mcp.EnvironmentGrantClaims
+	spec := &session.Spec
+	gateway := spec.AgentEnvGateway
+	if err := mcp.ValidateGatewaySpec(spec); err != nil || !mcp.AgentEnvGatewayAllows(gateway, tool) {
+		fail(c, http.StatusForbidden, "this session does not grant the AgentEnv gateway tool %s", tool)
+		return claims, false
+	}
+	ctx := c.Request.Context()
+	facts, err := scope.FactsOf(session)
+	set, ok := permission.ResolverFrom(ctx).(permission.Set)
+	if err != nil || !ok || !set.ControlPlaneScope() || !set.Scope.Equal(facts.Scope) {
+		fail(c, http.StatusForbidden, "the AgentEnv session has no live tenant or project boundary")
+		return claims, false
+	}
+	target, ok := resolveControlPlaneTarget(c, spec.Scope)
+	if !ok {
+		return claims, false
+	}
+	if target.namespace != session.Namespace || target.uid != spec.Scope.Ref.UID {
+		fail(c, http.StatusForbidden, "the AgentEnv session no longer belongs to the selected scope")
+		return claims, false
+	}
+	if !authorizeNow(c, constants.LocalCluster, spec.Owner.User, constants.CreateVerb, target.namespace, "agentsessions", "") {
+		return claims, false
+	}
+	if err := checkGatewayOwner(ctx, spec.Owner.User, gateway, target); err != nil {
+		fail(c, http.StatusForbidden, "%s", err.Error())
+		return claims, false
+	}
+	cluster := spec.Scope.Ref.Cluster
+	if _, grain := multicluster.NamespaceGrainOf(cluster); grain {
+		fail(c, http.StatusForbidden, "the AgentEnv gateway requires a cluster-grain member")
+		return claims, false
+	}
+	namespaces := set.ScopeNamespaces()
+	sort.Strings(namespaces)
+	var groupUID string
+	if tool == "env_create" || tool == "app_env_create" {
+		// Only the authorized destination is delegated for provisioning.
+		ns, gid, err := gatewayCreationNamespace(ctx, session, tool, raw, namespaces)
+		if err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return claims, false
+		}
+		namespaces = []string{ns}
+		groupUID = gid
+	}
+	claims = mcp.EnvironmentGrantClaims{
+		Tool: tool, Capability: mcp.AgentEnvGatewayCapability, GatewayScope: gateway.Scope,
+		EnvironmentID: gateway.EnvironmentID, GroupUID: groupUID, Tenant: target.tenant,
+		Cluster: cluster, Namespaces: namespaces,
+	}
+	if target.kind == appv1.SessionScopeKindProject {
+		claims.Project = target.name
+	}
+	return claims, true
+}
+
+func gatewayCreationNamespace(ctx context.Context, session *appv1.AgentSession, tool string, raw json.RawMessage, allowed []string) (string, string, error) {
+	var args struct {
+		Cluster        string `json:"cluster"`
+		Namespace      string `json:"namespace"`
+		GroupName      string `json:"group_name"`
+		GroupNamespace string `json:"group_namespace"`
+		GroupUID       string `json:"group_uid"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || args.Cluster != session.Spec.Scope.Ref.Cluster {
+		return "", "", fmt.Errorf("creation must target the session cluster")
+	}
+	owner := session.Spec.Owner.User
+	var groupUID string
+	if tool == "env_create" && (args.GroupUID != "" || args.GroupName != "" || args.GroupNamespace != "") {
+		group, err := resourceGroupOf(ctx, args.GroupNamespace, args.GroupName)
+		if err != nil || group == nil || group.Spec.Cluster != args.Cluster || args.GroupUID == "" || string(group.UID) != args.GroupUID {
+			return "", "", fmt.Errorf("the requested resource group identity could not be verified")
+		}
+		ns, err := agentgrain.TargetNamespaceOfGroup(group)
+		if err != nil || ns == "" || agentgrain.IsGrainGroup(group) || (args.Namespace != "" && args.Namespace != ns) {
+			return "", "", fmt.Errorf("the resource group is outside the requested namespace")
+		}
+		if err := checkAuthorize(ctx, args.Cluster, owner, sessionAuthorizerAttributes(owner, constants.UpdateVerb, ns, "resourcegroups", "")); err != nil {
+			return "", "", fmt.Errorf("the session owner cannot bind a resource group in the requested namespace")
+		}
+		args.Namespace = ns
+		groupUID = string(group.UID)
+	}
+	i := sort.SearchStrings(allowed, args.Namespace)
+	if args.Namespace == "" || i >= len(allowed) || allowed[i] != args.Namespace {
+		return "", "", fmt.Errorf("the deployment namespace is outside the session")
+	}
+	canCreate, err := authorizeModificationRBAC(ctx, args.Cluster, owner, constants.CreateVerb, "apps", "v1", "deployments", "", args.Namespace)
+	if err != nil || !canCreate {
+		return "", "", fmt.Errorf("the session owner cannot create deployments in this namespace")
+	}
+	return args.Namespace, groupUID, nil
+}
+
+func gatewayStillAllowed(ctx context.Context, previous, live *appv1.AgentSession, tool string) string {
+	if !reflect.DeepEqual(previous.Spec, live.Spec) || !mcp.AgentEnvGatewayAllows(live.Spec.AgentEnvGateway, tool) {
+		return "the gateway session permissions changed during execution"
+	}
+	allowed, err := permissionRequestNamespaces(ctx, live)
+	if err != nil {
+		return "the gateway session scope is no longer readable"
+	}
+	set, ok := permission.ResolverFrom(ctx).(permission.Set)
+	if !ok {
+		return "the gateway session boundary is unavailable"
+	}
+	for _, namespace := range set.ScopeNamespaces() {
+		if !allowed[namespace] {
+			return "the gateway session namespace boundary changed during execution"
+		}
+	}
+	return ""
+}

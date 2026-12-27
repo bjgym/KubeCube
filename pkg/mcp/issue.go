@@ -102,6 +102,9 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 	if err := facts.Valid(); err != nil {
 		return SessionClaims{}, err
 	}
+	if err := ValidateGatewaySpec(&session.Spec); err != nil {
+		return SessionClaims{}, err
+	}
 
 	// A sandbox session writes somewhere, so it has to say where. A read-only
 	// session has no sandbox and is not asked for one.
@@ -132,6 +135,7 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 	}
 	if facts.Scoped {
 		claims.Scope = &facts.Scope
+		claims.AgentEnvGateway = session.Spec.AgentEnvGateway.DeepCopy()
 		claims.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
 		for _, capability := range session.Spec.EnvironmentCapabilities {
 			claims.EnvironmentCapabilities = append(claims.EnvironmentCapabilities, string(capability))

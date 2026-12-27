@@ -247,6 +247,7 @@ func groupRequestIdentity(c *gin.Context, requested *createSessionRequest) (clus
 // bound to. The storage namespace is the control-plane namespace that holds
 // the session object.
 type controlPlaneTarget struct {
+	tenant    string
 	kind      appv1.SessionScopeKind
 	name      string
 	uid       string
@@ -286,6 +287,7 @@ func resolveControlPlaneTarget(c *gin.Context, scope *appv1.SessionScope) (*cont
 			fail(c, http.StatusConflict, "the tenant %s has no UID yet, so a session cannot be bound to it", tenant.Name)
 			return nil, false
 		}
+		target.tenant = tenant.Name
 		target.name = tenant.Name
 		target.uid = string(tenant.UID)
 		target.namespace = tenant.Spec.Namespace
@@ -306,6 +308,7 @@ func resolveControlPlaneTarget(c *gin.Context, scope *appv1.SessionScope) (*cont
 			fail(c, http.StatusConflict, "the project %s has no UID yet, so a session cannot be bound to it", project.Name)
 			return nil, false
 		}
+		target.tenant = project.Labels[constants.TenantLabel]
 		target.name = project.Name
 		target.uid = string(project.UID)
 		target.namespace = project.Spec.Namespace
@@ -410,6 +413,12 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 	if target == nil {
 		return nil, false
 	}
+	if requested.Spec.AgentEnvGateway != nil {
+		if err := checkGatewayOwner(c.Request.Context(), user, requested.Spec.AgentEnvGateway, target); err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return nil, false
+		}
+	}
 	if !modification.SessionApprovalIsEmpty(requested.Spec.ModificationApproval) {
 		fail(c, http.StatusBadRequest, "a tenant or project session uses spec.approval, not the legacy modificationApproval field")
 		return nil, false
@@ -471,13 +480,14 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 				User:   user,
 				Client: requested.Spec.Owner.Client,
 			},
-			Scope:        &scope,
-			Mode:         sessionMode,
-			Selection:    normalizedSessionSelection(requested.Spec.Selection),
-			Capabilities: append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
-			Tools:        tools,
-			Approval:     requested.Spec.Approval.DeepCopy(),
-			TTL:          sessionTTL,
+			Scope:           &scope,
+			Mode:            sessionMode,
+			Selection:       normalizedSessionSelection(requested.Spec.Selection),
+			Capabilities:    append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
+			AgentEnvGateway: requested.Spec.AgentEnvGateway.DeepCopy(),
+			Tools:           tools,
+			Approval:        requested.Spec.Approval.DeepCopy(),
+			TTL:             sessionTTL,
 		},
 	}
 	return session, true
@@ -623,13 +633,14 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:                 mode,
-			Selection:            normalizedSessionSelection(requested.Spec.Selection),
-			Capabilities:         append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
-			Tools:                tools,
-			Approval:             requested.Spec.Approval.DeepCopy(),
-			TTL:                  sessionTTL,
-			ModificationApproval: requested.Spec.ModificationApproval.DeepCopy(),
+			Mode:                    mode,
+			Selection:               normalizedSessionSelection(requested.Spec.Selection),
+			Capabilities:            append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
+			EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), requested.Spec.EnvironmentCapabilities...),
+			Tools:                   tools,
+			Approval:                requested.Spec.Approval.DeepCopy(),
+			TTL:                     sessionTTL,
+			ModificationApproval:    requested.Spec.ModificationApproval.DeepCopy(),
 		},
 	}
 	if !grain {

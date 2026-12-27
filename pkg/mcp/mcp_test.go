@@ -284,7 +284,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "helm_uninstall", required: []string{"name", "reason", "idempotencyKey"}},
 		{tool: "env_describe", optional: []string{"env_id"}},
 		{tool: "env_endpoints", optional: []string{"env_id"}},
-		{tool: "env_reset", optional: []string{"preview", "env_id", "reset_git", "reset_middlewares", "reset_browser", "reset_hooks", "reset_script", "preview_revision"}},
+		{tool: "env_reset", optional: []string{"preview", "env_id", "reset_git", "reset_middlewares", "reset_browser", "reset_hooks", "reset_script", "reapply_network_policy", "preview_revision"}},
 		{tool: "env_delete", optional: []string{"preview", "env_id"}},
 		{tool: "env_expose", required: []string{"target_type", "target"},
 			optional: []string{"preview", "env_id", "gateway_type", "node_port", "ingress_host", "ingress_class", "ingress_tls_secret"}},
@@ -354,7 +354,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 func TestEnvironmentResetActionsAreOptIn(t *testing.T) {
 	reset, _ := Lookup(EnvToolReset)
 	properties, _ := reset.InputSchema["properties"].(map[string]interface{})
-	for _, name := range []string{"reset_git", "reset_middlewares", "reset_browser", "reset_script"} {
+	for _, name := range []string{"reset_git", "reset_middlewares", "reset_browser", "reset_script", "reapply_network_policy"} {
 		prop, _ := properties[name].(map[string]interface{})
 		if prop["type"] != "boolean" || prop["default"] != false {
 			t.Errorf("%s must default to false, got %v", name, prop)
