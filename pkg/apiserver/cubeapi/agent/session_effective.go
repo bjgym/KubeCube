@@ -100,19 +100,20 @@ type effectiveGroupPolicy struct {
 // the handlers use, so a preview cannot promise something an execution will
 // refuse.
 type effectivePermissionsView struct {
-	Preview      bool                    `json:"preview,omitempty"`
-	Session      sessionSummary          `json:"session"`
-	Scope        *appv1.SessionScope     `json:"scope,omitempty"`
-	Selection    *appv1.SessionSelection `json:"selection,omitempty"`
-	Capabilities []string                `json:"capabilities,omitempty"`
-	Tools        []string                `json:"tools,omitempty"`
-	Operations   []string                `json:"operations,omitempty"`
-	Approval     *appv1.SessionApproval  `json:"approval,omitempty"`
-	GroupPolicy  *effectiveGroupPolicy   `json:"groupPolicy,omitempty"`
-	Namespaces   []string                `json:"namespaces,omitempty"`
-	Resources    []effectiveResourceView `json:"resources"`
-	Truncated    bool                    `json:"truncated"`
-	GeneratedAt  string                  `json:"generatedAt"`
+	Preview      bool                      `json:"preview,omitempty"`
+	Session      sessionSummary            `json:"session"`
+	Scope        *appv1.SessionScope       `json:"scope,omitempty"`
+	Selection    *appv1.SessionSelection   `json:"selection,omitempty"`
+	Capabilities []string                  `json:"capabilities,omitempty"`
+	Tools        []string                  `json:"tools,omitempty"`
+	Operations   []string                  `json:"operations,omitempty"`
+	Approval     *appv1.SessionApproval    `json:"approval,omitempty"`
+	GroupPolicy  *effectiveGroupPolicy     `json:"groupPolicy,omitempty"`
+	Baseline     *permission.ScopeBaseline `json:"baseline,omitempty"`
+	Namespaces   []string                  `json:"namespaces,omitempty"`
+	Resources    []effectiveResourceView   `json:"resources"`
+	Truncated    bool                      `json:"truncated"`
+	GeneratedAt  string                    `json:"generatedAt"`
 }
 
 // sessionSummaryOf builds the non-secret summary of one session.
@@ -198,7 +199,11 @@ func computeEffectivePermissions(
 	}
 
 	if set, ok := resolver.(permission.Set); ok {
-		view.Namespaces = append([]string(nil), set.Namespaces...)
+		view.Namespaces = set.ScopeNamespaces()
+		if set.ControlPlaneScope() {
+			baseline := set.ReadBaseline()
+			view.Baseline = &baseline
+		}
 	}
 
 	if group != nil {

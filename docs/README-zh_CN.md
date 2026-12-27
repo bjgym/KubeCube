@@ -62,6 +62,10 @@ KubeCube 是一个开源的企业级容器平台，为企业提供 Kubernetes �
 
 主集群运行 `cube` 控制面。主集群和每个成员集群都部署 Warden，向控制面上报心跳。控制台通过 cube 访问目标集群的 Kubernetes API。外部智能体通过 MCP 接入，cube 按会话、工具和目标资源检查权限。
 
+租户或项目级 MCP 会话可先调用 `describe_session`，查看目标集群和范围内的命名空间。该工具沿用 `list_permissions` 权限，后者会同时列出基础读取范围和显式授权。调用 `list_resources` 时请选择返回的命名空间。有权查询但没有匹配对象时，结果为空列表。查询越界或权限不足时，cube 返回 HTTP 403，MCP 会说明拒绝原因。
+
+只读会话启用 Kubernetes 能力并选中相应读取工具后，可以在所选范围内列出或查看 Pod、Service 和 Deployment 的基础元数据。集群需支持以会话所有者身份读取，并继续校验该用户当前的 Kubernetes 权限和目标资源策略。完整清单、事件和日志需要额外授权。
+
 [![KubeCube 平台总览，展示控制面、各集群 Warden 与智能体及网络服务的调用关系](./architecture.png)](./architecture.png)
 
 从下表打开专题图。绿色箭头表示成功或已受理，红色箭头表示失败或需要处理。琥珀色虚线框标出规划中的能力。

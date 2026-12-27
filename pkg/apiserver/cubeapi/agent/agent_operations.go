@@ -172,6 +172,13 @@ func readAccessFor(c *gin.Context, session appv1.AgentSession) (*memberAccess, b
 	return access, true
 }
 
+// The metadata baseline requires a read as the session owner. A stored
+// namespace-grain credential can never stand in for the owner's RBAC.
+func (m *memberAccess) readAsOwner(session *appv1.AgentSession) bool {
+	return m.config != nil && session.Spec.Owner.User != "" &&
+		m.config.Impersonate.UserName == session.Spec.Owner.User
+}
+
 // listResources answers the objects of one fully qualified kind that this
 // session may list. The platform reads with the session's member access and
 // filters every object through the same operation decision the single-object
@@ -188,6 +195,14 @@ func listResources(c *gin.Context) {
 	if namespace == "" || apiVersion == "" || kind == "" {
 		fail(c, http.StatusBadRequest, "list_resources needs namespace, apiVersion and kind")
 		return
+	}
+	resolver := permission.ResolverFrom(c.Request.Context())
+	set, _ := resolver.(permission.Set)
+	if set.ControlPlaneScope() {
+		if err := set.ReadBoundary(sessionScopeCluster(&os.session), namespace); err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return
+		}
 	}
 	access, ok := readAccessFor(c, os.session)
 	if !ok {
@@ -207,9 +222,21 @@ func listResources(c *gin.Context) {
 		fail(c, http.StatusForbidden, "a Secret's contents are never readable by an agent session")
 		return
 	}
+	query := permission.Target{Namespace: namespace, GVK: gvk, Cluster: access.cluster, BasicView: access.readAsOwner(&os.session)}
+	if set.ControlPlaneScope() {
+		if d := set.ListAccess(query); !d.Allowed {
+			attachListAudit(c, operation, namespace, gvk, d)
+			refuseScope(c, os.tool, d, query)
+			return
+		}
+	}
 	options := metav1.ListOptions{LabelSelector: c.Query("labelSelector")}
 	list, err := access.dynamic.Resource(gvr).Namespace(namespace).List(c.Request.Context(), options)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			fail(c, http.StatusForbidden, "the session's Kubernetes permissions do not allow listing %s in %q", gvk.Kind, namespace)
+			return
+		}
 		fail(c, http.StatusInternalServerError, "listing %s in %q: %s", gvk.Kind, namespace, err.Error())
 		return
 	}
@@ -222,6 +249,8 @@ func listResources(c *gin.Context) {
 	for i := range list.Items {
 		object := &list.Items[i]
 		target := permission.Target{
+			BasicView:       query.BasicView,
+			Cluster:         access.cluster,
 			Namespace:       namespace,
 			UID:             string(object.GetUID()),
 			GVK:             gvk,
@@ -230,7 +259,7 @@ func listResources(c *gin.Context) {
 			Labels:          object.GetLabels(),
 			Annotations:     object.GetAnnotations(),
 		}
-		decision := permission.ResolverFrom(c.Request.Context()).DecideOperation(c.Request.Context(), operation, target)
+		decision := resolver.DecideOperation(c.Request.Context(), operation, target)
 		if !decision.Allowed {
 			if matched == nil {
 				denied := decision
@@ -253,6 +282,14 @@ func listResources(c *gin.Context) {
 	}
 	if matched != nil {
 		attachListAudit(c, operation, namespace, gvk, *matched)
+		if set.ControlPlaneScope() && !matched.Allowed {
+			// Do not disclose denied object names, labels or the filtered count.
+			refuseScope(c, os.tool, permission.Decision{
+				Outcome: matched.Outcome,
+				Reason:  "no items are visible under the current selection and permissions. Check list_permissions",
+			}, query)
+			return
+		}
 	}
 	succeed(c, gin.H{"items": items, "total": len(items)})
 }

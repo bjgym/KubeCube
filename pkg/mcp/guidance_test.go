@@ -34,7 +34,105 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
+
+func TestDescribeSessionDiscovery(t *testing.T) {
+	for _, kind := range []appv1.SessionScopeKind{appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject} {
+		t.Run(string(kind), func(t *testing.T) {
+			record := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
+				appv1.ToolListPermissions, appv1.ToolListResources, appv1.ToolDescribeGroup)
+			record.Spec.Scope.Kind = kind
+			session, err := Resolve(record, establishedFrom(t, record))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := &fakeHandler{result: map[string]any{
+				"active":   []any{"private-grant"},
+				"absorbed": []any{},
+				"session": map[string]any{
+					"scope": map[string]any{"kind": kind, "name": "web", "cluster": "member-a", "uid": "private-id"},
+					"mode":  "readonly", "selection": map[string]any{"mode": "All", "resources": []any{"private-object"}},
+					"namespaces": []string{"web-app"}, "capabilities": []string{"kubernetes"},
+					"baseline": map[string]any{"operations": []string{"list"}, "kinds": []string{"v1/Pod"}},
+					"guidance": "Check live RBAC.", "token": "private-token",
+				},
+			}}
+			srv := &Server{Session: session, Handler: h}
+			rpc := func(method, params string) map[string]any {
+				t.Helper()
+				raw := srv.Handle(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`))
+				reply := decode(t, raw)
+				if reply["error"] != nil {
+					t.Fatalf("%s %s: %s", method, params, raw)
+				}
+				return object(reply, "result")
+			}
+			tools := rpc("tools/list", `{"_meta":{"kubecube.io/diagnoseTool":"describe_session"}}`)
+			names := make(map[string]bool)
+			for _, tool := range array(tools, "tools") {
+				names[value(tool.(map[string]any), "name")] = true
+			}
+			if !names["describe_session"] || !names["list_permissions"] || names["describe_group"] ||
+				!strings.Contains(value(object(tools, "_meta"), "kubecube.io/diagnosis"), "Selected") {
+				t.Fatalf("unexpected discovery: %v", tools)
+			}
+			call := `{"name":"describe_session","arguments":{}}`
+			text := toolText(t, rpc("tools/call", call))
+			view := decode(t, []byte(text))
+			if h.gotTool.Name != "list_permissions" || strings.Contains(text, "private") ||
+				value(object(view, "scope"), "kind") != string(kind) || value(object(view, "selection"), "mode") != "All" ||
+				len(array(view, "namespaces")) != 1 || len(array(object(view, "baseline"), "operations")) != 1 {
+				t.Fatalf("handler tool %q, describe_session returned %s", h.gotTool.Name, text)
+			}
+			full := decode(t, []byte(toolText(t, rpc("tools/call", `{"name":"list_permissions"}`))))
+			if len(array(full, "active")) != 1 || array(full, "absorbed") == nil {
+				t.Fatalf("list_permissions lost grant information: %v", full)
+			}
+			h.result = map[string]any{"items": []any{}, "total": 0}
+			empty := rpc("tools/call", `{"name":"list_resources","arguments":{"namespace":"web-app","kind":"Pod","apiVersion":"v1"}}`)
+			info := object(object(empty, "_meta"), "kubecube.io/guide")
+			next := array(info, "next")
+			if empty["isError"] != false || len(next) != 1 || value(next[0].(map[string]any), "name") != "describe_session" {
+				t.Fatalf("empty list lost its scope guidance: %v", empty)
+			}
+			h.called = false
+			if r := rpc("tools/call", `{"name":"describe_session","arguments":{"namespace":"other"}}`); r["isError"] != true || h.called {
+				t.Fatalf("unexpected argument reached the platform: %v", r)
+			}
+			h.result = map[string]any{"active": []any{"private-grant"}}
+			if r := rpc("tools/call", call); r["isError"] != true || strings.Contains(toolText(t, r), "private") {
+				t.Fatalf("an older platform offered a session description: %v", r)
+			}
+			h.called = false
+			srv.Session.Tools = []string{"list_resources"}
+			if r := rpc("tools/call", call); r["isError"] != true || h.called {
+				t.Fatalf("describe_session bypassed the list_permissions gate: %v", r)
+			}
+			for _, tool := range srv.advertised(srv.Session) {
+				if tool["name"] == "describe_session" {
+					t.Fatal("describe_session advertised without list_permissions")
+				}
+			}
+		})
+	}
+}
+
+func TestSessionViewIsLimitedToNamespaceScopes(t *testing.T) {
+	group := scopedMCPSession(nil, nil, appv1.ToolListPermissions)
+	for _, session := range []Session{establishedFrom(t, group), sessionWithTools("list_permissions")} {
+		srv := &Server{Session: session}
+		for _, tool := range srv.advertised(session) {
+			if tool["name"] == "describe_session" {
+				t.Fatal("describe_session advertised outside a tenant or project")
+			}
+		}
+		if _, ok := session.platformTool("describe_session"); ok {
+			t.Fatal("describe_session resolved outside a tenant or project")
+		}
+	}
+}
 
 func TestExplicitSandboxTermination(t *testing.T) {
 	session := readySession()

@@ -53,6 +53,10 @@ type Target struct {
 	// against them, which is why a caller that knows it should set it.
 	Cluster string
 
+	// BasicView is set only by reads that can return metadata instead of
+	// object contents, after the member API has authorized the owner.
+	BasicView bool
+
 	// UID is the object's identity when the caller has read it. A selector that
 	// names a UID does not match a recreated object with the same name.
 	UID string
@@ -131,6 +135,9 @@ type Decision struct {
 
 	// Allowed is whether the call may proceed.
 	Allowed bool
+
+	// MetadataOnly requires the caller to omit the manifest and annotations.
+	MetadataOnly bool
 
 	// Reason says why, in the words a person reads in a refusal or an audit
 	// record.

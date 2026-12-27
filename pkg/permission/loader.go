@@ -264,6 +264,7 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 		Selection:               facts.Selection,
 		Capabilities:            facts.Capabilities,
 		Namespaces:              resolution.Namespaces,
+		basicReads:              basicReadOperations(session, facts),
 		Protection:              protection,
 		ReadPolicy:              readPolicy,
 		OperationLimits:         operationLimits,

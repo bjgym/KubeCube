@@ -62,7 +62,7 @@ func (s *Server) discovery(session Session, raw json.RawMessage) map[string]any 
 	meta := map[string]any{"kubecube.io/helmTools": helm, "kubecube.io/help": "Use params._meta[\"kubecube.io/diagnoseTool\"] with a tool name to check the session selection, mode and scope."}
 	if name := metadata.Meta.Tool; name != "" {
 		reason := "Unknown tool. Check the name and server version."
-		if tool, found := Lookup(name); found {
+		if tool, found := session.platformTool(name); found {
 			if err := session.Authorize(tool); err != nil {
 				reason = err.Error() + ". Review the session wizard before reconnecting."
 			} else {
@@ -134,7 +134,7 @@ func guidedResult(s Session, params callParams, raw []byte) map[string]any {
 }
 
 func (g *guidance) add(s Session, name string, args map[string]any) bool {
-	tool, ok := Lookup(name)
+	tool, ok := s.platformTool(name)
 	if !ok || s.Authorize(tool) != nil {
 		return false
 	}
@@ -240,9 +240,17 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 		}
 		g.Details = map[string]any{"groupPath": link}
 	case "get_resource", "list_resources":
+		if metadataOnly, _ := data["metadataOnly"].(bool); metadataOnly && name == "get_resource" {
+			g.Summary = "Only basic metadata is visible. A full manifest needs a matching get_resource grant."
+			return g
+		}
 		objects := array(data, "items")
 		if name == "get_resource" {
 			objects = []any{data}
+		} else if s.namespaceScope() && objects != nil && len(objects) == 0 {
+			g.Summary = "No objects visible to this session matched the query. Check the namespace, kind and selector."
+			g.add(s, describeSessionTool, map[string]any{})
+			return g
 		}
 		for i, item := range objects {
 			if i >= 20 {

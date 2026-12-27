@@ -168,9 +168,7 @@ func defaultScopeResolution(ctx context.Context, _ *appv1.AgentSession, sessionS
 		}
 
 		list := &corev1.NamespaceList{}
-		if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().List(
-			ctx, list, client.MatchingLabelsSelector{Selector: ownership.TenantSelector(sessionScope.Ref.Name)},
-		); err != nil {
+		if err := listScopeNamespaces(ctx, sessionScope, list, client.MatchingLabelsSelector{Selector: ownership.TenantSelector(sessionScope.Ref.Name)}); err != nil {
 			return ScopeResolution{}, fmt.Errorf("listing the tenant's namespaces: %w", err)
 		}
 		return ScopeResolution{Namespaces: businessNamespaces(list.Items)}, nil
@@ -186,9 +184,7 @@ func defaultScopeResolution(ctx context.Context, _ *appv1.AgentSession, sessionS
 		}
 
 		list := &corev1.NamespaceList{}
-		if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().List(
-			ctx, list, client.MatchingLabelsSelector{Selector: ownership.Selector(ownership.KindProject, sessionScope.Ref.Name)},
-		); err != nil {
+		if err := listScopeNamespaces(ctx, sessionScope, list, client.MatchingLabelsSelector{Selector: ownership.Selector(ownership.KindProject, sessionScope.Ref.Name)}); err != nil {
 			return ScopeResolution{}, fmt.Errorf("listing the project's namespaces: %w", err)
 		}
 		return ScopeResolution{Namespaces: businessNamespaces(list.Items)}, nil
@@ -196,6 +192,20 @@ func defaultScopeResolution(ctx context.Context, _ *appv1.AgentSession, sessionS
 	default:
 		return ScopeResolution{}, fmt.Errorf("the session scope kind %q is not supported", sessionScope.Kind)
 	}
+}
+
+// A tenant or project identity lives on the pivot. The namespaces it owns
+// must be resolved on the cluster whose objects the session will actually read.
+func listScopeNamespaces(ctx context.Context, sessionScope scope.Session, list *corev1.NamespaceList, selector client.ListOption) error {
+	cluster := sessionScope.Ref.Cluster
+	if cluster == "" {
+		cluster = constants.LocalCluster
+	}
+	cli := clients.Interface().Kubernetes(cluster)
+	if cli == nil {
+		return fmt.Errorf("the scope's cluster %q is unavailable", cluster)
+	}
+	return cli.Direct().List(ctx, list, selector)
 }
 
 // businessNamespaces drops the internal sandbox namespaces from a tenant or

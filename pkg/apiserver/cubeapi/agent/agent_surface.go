@@ -537,6 +537,10 @@ func listPermissions(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !sessionHasTool(session, appv1.ToolListPermissions) {
+		fail(c, http.StatusForbidden, "the session cannot list permissions")
+		return
+	}
 
 	// A namespace-grain session's authorizations live in the pivot storage
 	// namespace, which the agent must never see or address. Its answer presents
@@ -589,7 +593,30 @@ func listPermissions(c *gin.Context) {
 		active = append(active, presented)
 	}
 
-	succeed(c, gin.H{"active": active, "absorbed": absorbed})
+	answer := gin.H{"active": active, "absorbed": absorbed}
+	if set, ok := permission.ResolverFrom(c.Request.Context()).(permission.Set); ok && set.ControlPlaneScope() {
+		boundary := set.Scope.Ref
+		namespaces := set.ScopeNamespaces()
+		baseline := set.ReadBaseline()
+		guidance := "Choose a listed namespace. Basic reads return metadata only. The owner's current RBAC and object policies still apply."
+		switch {
+		case boundary.Cluster == "":
+			guidance = "No cluster is selected. Select a cluster when creating the session."
+		case len(namespaces) == 0:
+			guidance = "No namespace is in the current scope and selection. Check the session configuration."
+		case len(baseline.Operations) == 0 && len(active)+len(absorbed) == 0:
+			guidance = "No basic read or explicit grant is available. Check the selected tools and Kubernetes capability."
+		case sessionHasTool(session, appv1.ToolRequestPermission):
+			guidance += " For additional reads, request permission within this scope."
+		}
+		answer["session"] = gin.H{
+			"scope": gin.H{"kind": set.Scope.Kind, "name": boundary.Name, "cluster": boundary.Cluster},
+			"mode":  session.Spec.Mode, "selection": gin.H{"mode": set.Selection.Normalized().Mode},
+			"capabilities": sessionCapabilityNames(session.Spec.Capabilities), "namespaces": namespaces,
+			"baseline": baseline, "guidance": guidance,
+		}
+	}
+	succeed(c, answer)
 }
 
 // presentPermission rewrites the internal pivot address of one authorization
@@ -616,6 +643,16 @@ func getResource(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if set, ok := permission.ResolverFrom(c.Request.Context()).(permission.Set); ok && set.ControlPlaneScope() {
+		if !sessionHasTool(session, appv1.ToolGetResource) {
+			fail(c, http.StatusForbidden, "the session cannot get resources")
+			return
+		}
+		if err := set.ReadBoundary(sessionScopeCluster(&session), c.Param("namespace")); err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return
+		}
+	}
 	access, ok := agentAccess(c, session)
 	if !ok {
 		return
@@ -625,10 +662,19 @@ func getResource(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !decide(c, appv1.ToolGetResource, target) {
+	target.BasicView = access.readAsOwner(&session)
+	decision := readDecision(c, appv1.ToolGetResource, target)
+	if !decision.Allowed {
 		return
 	}
-
+	if decision.MetadataOnly {
+		succeed(c, gin.H{
+			"apiVersion": target.GVK.GroupVersion().String(), "kind": target.GVK.Kind,
+			"metadata":     gin.H{"namespace": target.Namespace, "name": target.Name, "uid": target.UID, "labels": target.Labels},
+			"metadataOnly": true,
+		})
+		return
+	}
 	succeed(c, object.Object)
 }
 
@@ -824,6 +870,7 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 	}
 
 	target := permission.Target{
+		Cluster:         access.cluster,
 		Namespace:       namespace,
 		UID:             string(object.GetUID()),
 		GVK:             gvk,
@@ -839,15 +886,18 @@ func readTarget(c *gin.Context, access *memberAccess, namespace, segment, name s
 // decide asks the session's authorizations about one target and answers the
 // request when they refuse.
 func decide(c *gin.Context, tool appv1.ToolName, target permission.Target) bool {
+	return readDecision(c, tool, target).Allowed
+}
+
+func readDecision(c *gin.Context, tool appv1.ToolName, target permission.Target) permission.Decision {
 	resolver := permission.ResolverFrom(c.Request.Context())
 	decision := resolver.Decide(c.Request.Context(), tool, target)
 	operation, _ := permission.OperationForTool(tool)
 	attachDecisionAudit(c, tool, operation, auditTargetOf(sessionClusterOf(c), target), decision)
-	if decision.Allowed {
-		return true
+	if !decision.Allowed {
+		refuseScope(c, tool, decision, target)
 	}
-	refuseScope(c, tool, decision, target)
-	return false
+	return decision
 }
 
 // refuseScope answers a refusal the caller can act on by asking for the scope it

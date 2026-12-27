@@ -161,7 +161,7 @@ func Catalogue() []Tool {
 			InputSchema: schema(map[string]interface{}{
 				"namespaces": stringArrayProp("Namespaces the requested scope covers."),
 				"target":     targetProp("What the requested scope selects inside those namespaces."),
-				"tools":      stringArrayProp("Tools the requested scope would allow, a subset of the group-reading tools."),
+				"tools":      stringArrayProp("Selected read tools to request within the current session scope."),
 				"reason":     stringProp("Why the session needs this scope. A reviewer reads it first."),
 				"ttl":        stringProp("How long the requested scope should last, for example 1h."),
 				"idempotencyKey": stringProp(
@@ -210,7 +210,7 @@ func Catalogue() []Tool {
 			Name:        "get_resource",
 			Class:       ClassResource,
 			Tier:        TierRead,
-			Description: "Read one object in the group.",
+			Description: "Read one object within the session scope.",
 			InputSchema: schema(map[string]interface{}{
 				"namespace":  stringProp("Namespace of the object."),
 				"apiVersion": stringProp("API version of the object, for example apps/v1."),
@@ -222,7 +222,7 @@ func Catalogue() []Tool {
 			Name:        "list_resources",
 			Class:       ClassResource,
 			Tier:        TierRead,
-			Description: "List objects of one fully qualified kind in a namespace that an authorization reaches. Results are filtered by the same rule a single get uses.",
+			Description: "List visible objects of one kind in a namespace within the session scope. A namespace is required. Cluster-scoped kinds such as Namespace are unsupported.",
 			InputSchema: schema(map[string]interface{}{
 				"namespace":     stringProp("Namespace of the objects."),
 				"apiVersion":    stringProp("API version of the kind, for example apps/v1."),
@@ -234,7 +234,7 @@ func Catalogue() []Tool {
 			Name:        "get_events",
 			Class:       ClassResource,
 			Tier:        TierRead,
-			Description: "Read the events recorded for one object in the group.",
+			Description: "Read the events recorded for one object within the session scope.",
 			InputSchema: schema(map[string]interface{}{
 				"namespace":  stringProp("Namespace of the object."),
 				"apiVersion": stringProp("API version of the object, for example apps/v1."),
@@ -246,7 +246,7 @@ func Catalogue() []Tool {
 			Name:        "get_logs",
 			Class:       ClassResource,
 			Tier:        TierRead,
-			Description: "Read the logs of one container of a pod in the group.",
+			Description: "Read one container's logs from a Pod within the session scope.",
 			InputSchema: schema(map[string]interface{}{
 				"namespace":  stringProp("Namespace of the pod."),
 				"apiVersion": stringProp("API version of the pod, normally v1."),

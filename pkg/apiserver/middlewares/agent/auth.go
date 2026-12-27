@@ -124,7 +124,7 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 			SessionNamespace: resolved.SessionNamespace,
 			GroupName:        session.Spec.GroupRef.Name,
 			GroupNamespace:   session.Spec.GroupRef.Namespace,
-			Cluster:          session.Spec.GroupRef.Cluster,
+			Cluster:          facts.Scope.Ref.Cluster,
 		})
 
 		// The membership a baseline is judged against is the group's full
@@ -155,7 +155,7 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 		c.Set(ContextAgentMode, string(resolved.Mode))
 		c.Set(ContextAgentSandboxNS, session.Status.SandboxNamespace)
 		c.Set(ContextAgentSandboxNSUID, resolved.SandboxNamespaceUID)
-		c.Set(ContextAgentSessionCluster, session.Spec.GroupRef.Cluster)
+		c.Set(ContextAgentSessionCluster, facts.Scope.Ref.Cluster)
 		c.Set(ContextAgentSessionTools, resolved.Tools)
 
 		c.Next()

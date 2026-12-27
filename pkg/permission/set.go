@@ -176,6 +176,9 @@ type Set struct {
 	// membership instead).
 	Namespaces []string
 
+	// basicReads is derived per request. It is never a persisted group grant.
+	basicReads []appv1.PermissionOperation
+
 	// Protection reads the target's group protection, which a tenant or
 	// project session can meet on a target outside its own group.
 	Protection TargetProtectionFunc
@@ -348,6 +351,17 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 		found = true
 	}
 
+	if !found && target.BasicView && s.basicReadAllows(operation, target) &&
+		(Set{ReadPolicy: protection.ReadPolicy}).readPolicyAllows(operation) {
+		// Denies and object selection have already run. Keep the result subject
+		// to operation ceilings, approvals and the live authorizer below.
+		best = Decision{
+			Grant:        "scope-metadata",
+			Reason:       "the scoped session can read basic object metadata",
+			MetadataOnly: true,
+		}
+		found = true
+	}
 	if !found {
 		return Decision{
 			Outcome: OutcomePermissionRequired,

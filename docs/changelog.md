@@ -1,6 +1,13 @@
 # v1.9.3
 
 ## Fix
+- Report tenant and project session boundaries and the metadata baseline in
+  `list_permissions`. Read-only sessions with the Kubernetes capability and
+  selected get or list tools can read basic Pod, Service and Deployment
+  metadata under the owner's live RBAC. Denied lists previously looked empty.
+  Upgrade cube and kubecube-mcp together, refresh the MCP tool list, then
+  call `describe_session` and use a returned namespace with `list_resources`.
+  Clients should handle permission refusals separately from empty results.
 - Use the parsed upstream authority for the cluster proxy Host header so WebSocket upgrades can reach Pod endpoints.
 
 ## Feature

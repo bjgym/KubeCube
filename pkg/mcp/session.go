@@ -121,6 +121,21 @@ type Session struct {
 	EnvironmentCapabilities []appv1.EnvironmentCapability
 }
 
+const describeSessionTool = "describe_session"
+
+func (s Session) namespaceScope() bool {
+	return s.Scoped && (s.Scope.Kind == scope.KindTenant || s.Scope.Kind == scope.KindProject)
+}
+
+// describe_session is a filtered view of list_permissions. It has no
+// independent grant, route or token claim.
+func (s Session) platformTool(name string) (Tool, bool) {
+	if name == describeSessionTool && s.namespaceScope() {
+		name = string(appv1.ToolListPermissions)
+	}
+	return Lookup(name)
+}
+
 // Refusal is why a session may not call a tool. It is a value rather than a
 // bare error so a caller can tell a refusal from a failure of the tool itself.
 type Refusal struct {

@@ -186,7 +186,7 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 		}})}
 	}
 
-	tool, ok := Lookup(params.Name)
+	tool, ok := session.platformTool(params.Name)
 	if !ok {
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{
 			Code:    codeInvalidParams,
@@ -196,6 +196,14 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 
 	if err := session.Authorize(tool); err != nil {
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+	}
+
+	if params.Name == describeSessionTool && len(params.Arguments) > 0 {
+		var args map[string]json.RawMessage
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || len(args) != 0 {
+			err := &ArgumentError{Reason: "describe_session takes no arguments"}
+			return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+		}
 	}
 
 	if tool.Name == "destroy_sandbox" {
@@ -242,11 +250,45 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 	}
 
 	text, err := json.Marshal(result)
+	if err == nil && params.Name == describeSessionTool {
+		text, err = session.description(text)
+	}
 	if err != nil {
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
 	return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: guidedResult(session, params, text)})}
+}
+
+// Return only public scope information. In particular, never fall back to
+// returning the full grants or session record during a rolling upgrade.
+func (s Session) description(raw []byte) ([]byte, error) {
+	var permissions struct {
+		Session struct {
+			Scope struct {
+				Kind    string `json:"kind"`
+				Name    string `json:"name"`
+				Cluster string `json:"cluster"`
+			} `json:"scope"`
+			Mode      string `json:"mode"`
+			Selection struct {
+				Mode string `json:"mode"`
+			} `json:"selection"`
+			Capabilities []string `json:"capabilities"`
+			Namespaces   []string `json:"namespaces"`
+			Baseline     struct {
+				Operations []string `json:"operations"`
+				Kinds      []string `json:"kinds"`
+			} `json:"baseline"`
+			Guidance string `json:"guidance"`
+		} `json:"session"`
+	}
+	view := &permissions.Session
+	if err := json.Unmarshal(raw, &permissions); err != nil || view.Scope.Kind != string(s.Scope.Kind) ||
+		view.Scope.Name != s.Scope.Ref.Name || view.Scope.Cluster != s.Scope.Ref.Cluster {
+		return nil, &PlatformFailure{Status: http.StatusServiceUnavailable, Err: errors.New("the platform did not return this session's scope")}
+	}
+	return json.Marshal(view)
 }
 
 // errorResult turns a failed call into the tool result §4.4 describes: a JSON
@@ -321,6 +363,14 @@ func (s *Server) advertised(session Session) []map[string]interface{} {
 		if tool.Name == "destroy_sandbox" && session.UID != "" {
 			tool.Description = destructionNotice(session)
 			tool.InputSchema = destructionSchema(session)
+		}
+		if tool.Name == "list_permissions" && session.namespaceScope() {
+			tool.Description = "List active and absorbed grants, the current session scope and its read baseline. Empty grant lists alone do not determine read access."
+			out = append(out, map[string]interface{}{
+				"name":        describeSessionTool,
+				"description": "Start here to discover the tenant or project, namespaces in scope, selection and read baseline. Access to each object still depends on live RBAC, grants and filters.",
+				"inputSchema": tool.InputSchema,
+			})
 		}
 		out = append(out, map[string]interface{}{
 			"name":        tool.Name,

@@ -179,7 +179,7 @@ func containsObject(objects []appv1.TargetObject, target Target) bool {
 
 func hasAll(have, want map[string]string) bool {
 	for key, value := range want {
-		if have[key] != value {
+		if actual, present := have[key]; !present || actual != value {
 			return false
 		}
 	}

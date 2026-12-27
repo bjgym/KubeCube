@@ -77,6 +77,10 @@ KubeCube is an open source enterprise-level container platform that provides ent
 
 The management cluster runs the cube control plane. Warden runs in the management cluster and every member cluster and reports heartbeats to cube. The console uses cube to reach the target Kubernetes API. External agents connect through MCP, and cube checks each call against the session, tool permissions and target resource.
 
+For a tenant or project MCP session, start with `describe_session` to find the selected cluster and namespaces. This view requires `list_permissions`, which also reports the read baseline alongside explicit grants. Choose a returned namespace for `list_resources`. An authorized query with no matches returns an empty list. A scope or permission refusal returns HTTP 403 from cube and an MCP tool error.
+
+With the Kubernetes capability and the corresponding read tools selected, a read-only session can list and get basic Pod, Service and Deployment metadata within its selection. The cluster must support reads as the session owner. The owner's current Kubernetes permissions and target policies still apply. Full manifests, events and logs require additional authorization.
+
 [![KubeCube control plane, Warden instances, agent services and network management](./docs/architecture.png)](./docs/architecture.png)
 
 Open a detailed diagram from the table below. The labels are in Chinese. Green arrows indicate success or acceptance, red arrows indicate errors or required action, and dashed amber boxes mark planned capabilities.
