@@ -64,7 +64,7 @@ const (
 // the authorization rules read them — session control, group reads, sandbox
 // writes, submission — because a session's allowlist is a subset of this one
 // list whatever class each name belongs to.
-// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;agent_environment;helm_list_releases;helm_get_release;helm_release_history;helm_release_values;helm_render_release;helm_release_diff;helm_install;helm_upgrade;helm_rollback;helm_uninstall;env_describe;env_endpoints;env_reset;env_delete;env_expose;shell_exec;process_start;process_list;process_stop;service_logs;file_list;file_read;file_write;browser_navigate;browser_click;browser_type;browser_snapshot;browser_screenshot;browser_console;browser_network;browser_eval;middleware_status;middleware_query;middleware_reset_seed;middleware_mount
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;request_create_deployment;agent_environment;helm_list_releases;helm_get_release;helm_release_history;helm_release_values;helm_render_release;helm_release_diff;helm_install;helm_upgrade;helm_rollback;helm_uninstall;env_describe;env_endpoints;env_reset;env_delete;env_expose;shell_exec;process_start;process_list;process_stop;service_logs;file_list;file_read;file_write;browser_navigate;browser_click;browser_type;browser_snapshot;browser_screenshot;browser_console;browser_network;browser_eval;middleware_status;middleware_query;middleware_reset_seed;middleware_mount
 type ToolName string
 
 const (
@@ -112,13 +112,13 @@ const (
 
 	// Modification requests: each creates one atomic ModificationRequest for a
 	// human to approve and execute. They are submission tools, not direct
-	// operations: the call writes nothing and grants no permission, and only a
-	// sandbox session is offered them.
+	// operations. Tenant Deployment submissions always require human review.
 
 	ToolRequestScaleWorkload     ToolName = "request_scale_workload"
 	ToolRequestSetContainerImage ToolName = "request_set_container_image"
 	ToolRequestRestartWorkload   ToolName = "request_restart_workload"
 	ToolRequestDeleteWorkload    ToolName = "request_delete_workload"
+	ToolRequestCreateDeployment  ToolName = "request_create_deployment"
 
 	// Agent environment: operates only inside the group's isolated agent
 	// runtime. It is a capability of the session, not an authorization over a
@@ -186,7 +186,7 @@ func ToolNames() []ToolName {
 		ToolResourceApply, ToolResourceDelete, ToolPodExec,
 		ToolSandboxApply, ToolSandboxRollback, ToolRunSmokeTest, ToolDestroySandbox,
 		ToolProposeChange,
-		ToolRequestScaleWorkload, ToolRequestSetContainerImage, ToolRequestRestartWorkload, ToolRequestDeleteWorkload,
+		ToolRequestScaleWorkload, ToolRequestSetContainerImage, ToolRequestRestartWorkload, ToolRequestDeleteWorkload, ToolRequestCreateDeployment,
 		ToolAgentEnvironment,
 		ToolHelmListReleases, ToolHelmGetRelease, ToolHelmReleaseHistory, ToolHelmReleaseValues,
 		ToolHelmRenderRelease, ToolHelmReleaseDiff, ToolHelmInstall, ToolHelmUpgrade,

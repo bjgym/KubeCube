@@ -43,6 +43,7 @@ import (
 	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
@@ -517,18 +518,28 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 	defer cancel()
 
 	target := request.Spec.Target
-	object, err := resolveModificationTarget(ctx, target.Cluster, &target)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			result.Message = "TARGET_CHANGED: the target object no longer exists"
-		} else {
-			result.Message = "TARGET_CHANGED: reading the target before execution failed: " + err.Error()
+	var object *unstructured.Unstructured
+	var err error
+	if request.Spec.Operation.Tool == appv1.ToolRequestCreateDeployment || (request.Spec.GroupRef == (appv1.GroupRef{}) && request.Spec.Operation.Tool == appv1.ToolRequestDeleteWorkload) {
+		object, err = reviewedTenantObject(ctx, request)
+		if err != nil {
+			result.Message = "TARGET_CHANGED: " + err.Error()
+			return result
 		}
-		return result
-	}
-	if string(object.GetUID()) != target.UID || object.GetResourceVersion() != target.ResourceVersion {
-		result.Message = "TARGET_CHANGED: the target UID or resourceVersion no longer matches the approved request"
-		return result
+	} else {
+		object, err = resolveModificationTarget(ctx, target.Cluster, &target)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				result.Message = "TARGET_CHANGED: the target object no longer exists"
+			} else {
+				result.Message = "TARGET_CHANGED: reading the target before execution failed: " + err.Error()
+			}
+			return result
+		}
+		if string(object.GetUID()) != target.UID || object.GetResourceVersion() != target.ResourceVersion {
+			result.Message = "TARGET_CHANGED: the target UID or resourceVersion no longer matches the approved request"
+			return result
+		}
 	}
 	if request.Status.DefaultApproval != nil && request.Spec.GroupRef.UID != "" {
 		memberOfGroup, err := objectIsGroupMember(ctx, target.Cluster, request.Spec.GroupRef.UID, object)
@@ -574,7 +585,9 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 	}
 	result.MemberRequestUID = uuid.New().String()
 
-	if request.Spec.Operation.Tool == appv1.ToolRequestDeleteWorkload {
+	if request.Spec.Operation.Tool == appv1.ToolRequestCreateDeployment {
+		_, err = access.dynamic.Resource(gvr).Namespace(target.Namespace).Create(ctx, object, metav1.CreateOptions{FieldManager: "kubecube-modification"})
+	} else if request.Spec.Operation.Tool == appv1.ToolRequestDeleteWorkload {
 		preconditions, propagation := modification.DeletePreconditions(target)
 		err = access.dynamic.Resource(gvr).Namespace(target.Namespace).Delete(ctx, target.Name, metav1.DeleteOptions{
 			Preconditions:     preconditions,

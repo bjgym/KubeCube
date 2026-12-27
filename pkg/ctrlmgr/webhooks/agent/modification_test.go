@@ -219,6 +219,78 @@ func TestValidateModificationRequestCreate(t *testing.T) {
 	}
 }
 
+func TestScopedDeploymentApproval(t *testing.T) {
+	updateDigest := func(request *appv1.ModificationRequest) {
+		t.Helper()
+		spec := &request.Spec
+		var err error
+		spec.RequestDigest, err = modification.RequestDigest(request.Name, spec.Target, spec.Operation, spec.Preview, spec.RequestedTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := validModificationRequest(appv1.EnvironmentProd, 2)
+	create.Spec.GroupRef = appv1.GroupRef{}
+	if err := ValidateModificationRequest(create); err == nil {
+		t.Fatal("a group-less request must not authorize scaling")
+	}
+	create.Spec.Target.UID = "namespace:shop-uid"
+	create.Spec.Target.ResourceVersion = "absent"
+	create.Spec.Operation = appv1.ModificationOperation{
+		Tool: appv1.ToolRequestCreateDeployment, Version: "v1", Replicas: int32Value(0),
+		Image: "registry.k8s.io/pause:3.10", Container: "pause",
+	}
+	desired, err := modification.DeploymentForCreate(create.Spec.Operation, create.Spec.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create.Spec.Preview, err = modification.BuildPreview(create.Spec.Operation.Tool, create.Spec.Operation, create.Spec.Target, desired, create.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateDigest(create)
+	remove := validModificationRequest(appv1.EnvironmentProd, 2)
+	remove.Spec.GroupRef = appv1.GroupRef{}
+	remove.Spec.Operation = appv1.ModificationOperation{Tool: appv1.ToolRequestDeleteWorkload, Version: "v1"}
+	remove.Spec.Preview = appv1.ModificationPreview{Summary: "删除 shop/Deployment web"}
+	updateDigest(remove)
+
+	for _, request := range []*appv1.ModificationRequest{create, remove} {
+		t.Run(string(request.Spec.Operation.Tool), func(t *testing.T) {
+			if err := ValidateModificationRequest(request); err != nil {
+				t.Fatalf("manual approval request refused: %v", err)
+			}
+			fresh := request.DeepCopy()
+			fresh.Status = appv1.ModificationRequestStatus{}
+			if err := ValidateModificationRequestUpdate(fresh, request); err != nil {
+				t.Fatalf("manual approval initialization refused: %v", err)
+			}
+			auto := request.DeepCopy()
+			autoApproveRequest(auto, "alice")
+			if err := ValidateModificationRequestUpdate(fresh, auto); err == nil {
+				t.Fatal("accepted group-less standing approval")
+			}
+			partial := request.DeepCopy()
+			partial.Spec.GroupRef.Name = "partial"
+			if err := ValidateModificationRequest(partial); err == nil {
+				t.Fatal("partial group reference accepted")
+			}
+			other := request.DeepCopy()
+			other.Spec.Target.Kind = "StatefulSet"
+			updateDigest(other)
+			if err := ValidateModificationRequest(other); err == nil {
+				t.Fatal("non-Deployment accepted outside a group")
+			}
+		})
+	}
+	forged := create.DeepCopy()
+	forged.Spec.Preview.Changes[2].To = "example.invalid/other:v1"
+	updateDigest(forged)
+	if err := ValidateModificationRequest(forged); err == nil {
+		t.Fatal("accepted forged image preview even with a matching digest")
+	}
+}
+
 func TestOwnerConsentEscalatesAndAuthorityExecutes(t *testing.T) {
 	initial := validModificationRequest(appv1.EnvironmentProd, 2)
 	if err := ValidateModificationRequest(initial); err != nil {

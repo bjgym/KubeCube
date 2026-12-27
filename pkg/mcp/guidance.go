@@ -184,6 +184,12 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 				g.Summary += " Executor " + actor + "."
 			}
 			switch phase {
+			case "PendingUser":
+				g.Summary += " Waiting for the session owner to consent."
+			case "PendingAuthority":
+				g.Summary += " Waiting for an authorized reviewer to approve this request."
+			case "Executing":
+				g.Summary += " Await the execution result before retrying."
 			case "Applied":
 				g.Summary += " Already executed. Verify the result before any further change."
 			case "Rejected", "TimedOut", "Cancelled":
@@ -191,7 +197,11 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 			case "Failed", "Unknown":
 				g.Summary += " Inspect the target and audit record before retrying."
 			default:
-				g.Summary += " Human review or automatic execution may follow session policy."
+				if s.tenantScope() && (name == "request_create_deployment" || name == "request_delete_workload") {
+					g.Summary += " This Deployment request requires human approval."
+				} else {
+					g.Summary += " Human review or automatic execution may follow session policy."
+				}
 			}
 		}
 		if data["nextAction"] != "done" {
@@ -304,8 +314,10 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 		g.Details = map[string]any{"returnedLines": count, "tailLimit": data["tailLines"]}
 	case "render_member":
 		if manifests := array(data, "manifests"); len(manifests) > 0 {
-			g.Summary = "Rendered only. Review the output and use the manifests array as validate_change input."
-			g.add(s, "validate_change", map[string]any{"manifests": manifests})
+			g.Summary = "Rendered only. Review the output before proposing changes."
+			if g.add(s, "validate_change", map[string]any{"manifests": manifests}) {
+				g.Summary = "Rendered only. Review the output and use the manifests array as validate_change input."
+			}
 		}
 	case "validate_change":
 		answer := object(data, "answer")

@@ -335,7 +335,7 @@ func NormalizeOperation(operation string) string {
 		return string(appv1.ApprovalOperationRestart)
 	case "request_delete_workload", "delete", "delete_workload", "resource_delete":
 		return string(appv1.ApprovalOperationDelete)
-	case "resource_apply", "apply", "create", "update", "patch":
+	case "request_create_deployment", "resource_apply", "apply", "create", "update", "patch":
 		return string(appv1.ApprovalOperationApply)
 	case "pod_exec", "exec":
 		return string(appv1.ApprovalOperationExec)
@@ -356,7 +356,7 @@ func ApprovalOperationForTool(tool appv1.ToolName) (appv1.ApprovalOperation, boo
 		return appv1.ApprovalOperationRestart, true
 	case appv1.ToolRequestDeleteWorkload, appv1.ToolResourceDelete:
 		return appv1.ApprovalOperationDelete, true
-	case appv1.ToolResourceApply:
+	case appv1.ToolRequestCreateDeployment, appv1.ToolResourceApply:
 		return appv1.ApprovalOperationApply, true
 	case appv1.ToolPodExec:
 		return appv1.ApprovalOperationExec, true

@@ -31,10 +31,14 @@ package modification
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
@@ -74,6 +78,123 @@ func testTarget() appv1.ModificationTarget {
 }
 
 func replicas(v int32) *int32 { return &v }
+
+func createDeploymentInputs() (appv1.ModificationOperation, appv1.ModificationTarget) {
+	target := testTarget()
+	target.UID, target.ResourceVersion = "namespace:shop-uid", "absent"
+	return appv1.ModificationOperation{
+		Tool: appv1.ToolRequestCreateDeployment, Version: "v1", Replicas: replicas(0),
+		Container: "web", Image: "registry.k8s.io/pause:3.10",
+	}, target
+}
+
+func TestCreateDeploymentPin(t *testing.T) {
+	op, target := createDeploymentInputs()
+	if err := ValidateStored(target, op, "mr-1"); err != nil {
+		t.Fatalf("a deployment creation must pin the namespace and absence: %v", err)
+	}
+	if err := ValidateStored(testTarget(), op, "mr-1"); err == nil {
+		t.Fatal("creation must refuse an existing object's identity")
+	}
+	deleteOp := appv1.ModificationOperation{Tool: appv1.ToolRequestDeleteWorkload, Version: ToolVersion}
+	if err := ValidateStored(target, deleteOp, "mr-1"); err == nil {
+		t.Fatal("deletion must not accept a creation pin")
+	}
+	for _, change := range []func(*appv1.ModificationTarget){
+		func(t *appv1.ModificationTarget) { t.UID = "namespace:" },
+		func(t *appv1.ModificationTarget) { t.UID = "uid-1" },
+		func(t *appv1.ModificationTarget) { t.ResourceVersion = "5" },
+		func(t *appv1.ModificationTarget) { t.Kind = "StatefulSet" },
+		func(t *appv1.ModificationTarget) { t.Name = "../invalid" },
+	} {
+		bad := target
+		change(&bad)
+		if _, err := DeploymentForCreate(op, bad); err == nil {
+			t.Errorf("creation with invalid target %+v was accepted", bad)
+		}
+	}
+}
+
+func TestCreateDeploymentReviewMaterial(t *testing.T) {
+	op, target := createDeploymentInputs()
+	desired, err := DeploymentForCreate(op, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deployment apps.Deployment
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(desired.Object, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	pod := deployment.Spec.Template.Spec
+	if deployment.Name != target.Name || deployment.Namespace != target.Namespace ||
+		deployment.UID != "" || deployment.ResourceVersion != "" || deployment.Spec.Replicas == nil ||
+		*deployment.Spec.Replicas != 0 || len(deployment.Spec.Selector.MatchLabels) != 1 ||
+		!reflect.DeepEqual(deployment.Spec.Selector.MatchLabels, deployment.Spec.Template.Labels) {
+		t.Fatalf("unexpected Deployment identity, size or selector: %+v", deployment)
+	}
+	if len(pod.Containers) != 1 || pod.Containers[0].Name != op.Container || pod.Containers[0].Image != op.Image ||
+		pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken ||
+		pod.SecurityContext == nil || pod.SecurityContext.RunAsNonRoot == nil || !*pod.SecurityContext.RunAsNonRoot {
+		t.Fatalf("unexpected Pod spec: %+v", pod)
+	}
+	sc := pod.Containers[0].SecurityContext
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation ||
+		sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != core.Capability("ALL") {
+		t.Fatalf("unexpected security context: %+v", sc)
+	}
+	preview, err := BuildPreview(op.Tool, op, target, desired, "mr-1")
+	if err != nil || len(preview.Changes) != 3 || preview.Changes[0].To != "0" ||
+		preview.Changes[1].To != op.Container || preview.Changes[2].To != op.Image {
+		t.Fatalf("unexpected creation preview: %+v, %v", preview, err)
+	}
+	snapshot, err := BuildSnapshot(op.Tool, op, target, desired, "mr-1")
+	if err != nil || snapshot.Before != "" || !strings.Contains(snapshot.After, op.Image) ||
+		!strings.Contains(snapshot.Diff, "--- /dev/null") || !strings.Contains(snapshot.Diff, "+kind: Deployment") {
+		t.Fatalf("unexpected creation snapshot: %+v, %v", snapshot, err)
+	}
+	desired.Object["spec"].(map[string]interface{})["replicas"] = int64(1)
+	if _, err := BuildPreview(op.Tool, op, target, desired, "mr-1"); err == nil {
+		t.Fatal("accepted a changed desired object in the preview")
+	}
+	if _, err := BuildSnapshot(op.Tool, op, target, desired, "mr-1"); err == nil {
+		t.Fatal("accepted a changed desired object in the snapshot")
+	}
+}
+
+func TestCreateDeploymentValidationAndPolicy(t *testing.T) {
+	op, target := createDeploymentInputs()
+	for _, change := range []func(*appv1.ModificationOperation){
+		func(op *appv1.ModificationOperation) { op.Replicas = nil },
+		func(op *appv1.ModificationOperation) { op.Replicas = replicas(-1) },
+		func(op *appv1.ModificationOperation) { op.Replicas = replicas(MaxReplicas + 1) },
+		func(op *appv1.ModificationOperation) { op.Image = "space in name" },
+		func(op *appv1.ModificationOperation) { op.Image = "" },
+		func(op *appv1.ModificationOperation) { op.Container = "" },
+		func(op *appv1.ModificationOperation) { op.Container = "INVALID" },
+	} {
+		bad := op
+		change(&bad)
+		if err := ValidateOperation(bad); err == nil {
+			t.Errorf("invalid creation operation accepted: %+v", bad)
+		}
+	}
+	if verb, res, sub, err := RBACAction(op.Tool, target.Kind); err != nil || verb != "create" || res != "deployments" || sub != "" {
+		t.Errorf("unexpected RBAC action: %q/%q/%q, %v", verb, res, sub, err)
+	}
+	if operation, ok := ApprovalOperationForTool(op.Tool); !ok || operation != appv1.ApprovalOperationApply ||
+		NormalizeOperation(string(op.Tool)) != string(operation) {
+		t.Errorf("unexpected approval operation: %q", operation)
+	}
+	member := appv1.ModificationDefaultApproval{Cluster: target.Cluster, Kind: target.Kind, Namespace: target.Namespace,
+		Name: target.Name, UID: target.UID, Tools: []appv1.ToolName{op.Tool}}
+	if err := validateDefaultApprovedMembers("", nil, []appv1.ModificationDefaultApproval{member}, true); err == nil {
+		t.Fatal("creation must not be eligible for standing approval")
+	}
+	resolution := PolicyResolution{DefaultApprovals: []ResolvedDefaultApproval{{Member: member}}}
+	if _, found := DefaultApprovalFor(op.Tool, target, resolution); found {
+		t.Fatal("a stale standing approval cannot approve a new Deployment")
+	}
+}
 
 func decodePatch(t *testing.T, raw []byte) []map[string]interface{} {
 	t.Helper()

@@ -459,7 +459,7 @@ func ToolCapability(tool appv1.ToolName) (Capability, bool) {
 		appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec,
 		appv1.ToolProposeChange,
 		appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage,
-		appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload:
+		appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload, appv1.ToolRequestCreateDeployment:
 		return CapabilityKubernetes, true
 	case appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest,
 		appv1.ToolDestroySandbox:
@@ -508,6 +508,9 @@ func IsMutatingOperation(operation appv1.PermissionOperation) bool {
 func ScopeAllowsTool(kind Kind, tool appv1.ToolName) bool {
 	if !kind.Valid() {
 		return false
+	}
+	if tool == appv1.ToolRequestCreateDeployment {
+		return kind == KindTenant
 	}
 	if kind == KindResourceGroup {
 		return true

@@ -69,6 +69,7 @@ var requestTools = []appv1.ToolName{
 	appv1.ToolRequestSetContainerImage,
 	appv1.ToolRequestRestartWorkload,
 	appv1.ToolRequestDeleteWorkload,
+	appv1.ToolRequestCreateDeployment,
 }
 
 // RequestTools returns the closed list of tools a modification request may
@@ -93,6 +94,8 @@ func IsRequestTool(name appv1.ToolName) bool {
 // KindsFor returns the workload kinds a tool may target.
 func KindsFor(tool appv1.ToolName) ([]string, bool) {
 	switch tool {
+	case appv1.ToolRequestCreateDeployment:
+		return []string{"Deployment"}, true
 	case appv1.ToolRequestScaleWorkload:
 		return []string{"Deployment", "StatefulSet"}, true
 	case appv1.ToolRequestSetContainerImage, appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload:
@@ -134,6 +137,8 @@ func ValidateOperation(op appv1.ModificationOperation) error {
 		return fmt.Errorf("the tool version %q is not supported; this platform serves %q", op.Version, ToolVersion)
 	}
 	switch op.Tool {
+	case appv1.ToolRequestCreateDeployment:
+		return validateDeploymentCreate(op)
 	case appv1.ToolRequestScaleWorkload:
 		if op.Replicas == nil {
 			return fmt.Errorf("request_scale_workload needs replicas")
@@ -164,9 +169,8 @@ func ValidateOperation(op appv1.ModificationOperation) error {
 	return nil
 }
 
-// ValidateStored checks the identity pins the executor requires. It is what a
-// creation webhook and the executor both rely on: a stored request without a
-// target UID and resourceVersion is not a decision about one observed object.
+// ValidateStored binds a change to one observed object. A create instead binds
+// an absent name to its namespace UID, so namespace replacement invalidates it.
 func ValidateStored(target appv1.ModificationTarget, op appv1.ModificationOperation, requestName string) error {
 	if target.Cluster == "" || target.UID == "" || target.ResourceVersion == "" {
 		return fmt.Errorf("the target must carry cluster, UID and resourceVersion")
@@ -176,6 +180,12 @@ func ValidateStored(target appv1.ModificationTarget, op appv1.ModificationOperat
 	}
 	if err := ValidateOperation(op); err != nil {
 		return err
+	}
+	if op.Tool == appv1.ToolRequestCreateDeployment {
+		return validateCreationPin(target)
+	}
+	if strings.HasPrefix(target.UID, CreationNamespacePrefix) || target.ResourceVersion == CreationResourceVersion {
+		return fmt.Errorf("only a create request may target an absent object")
 	}
 	if requestName == "" && op.Tool == appv1.ToolRequestRestartWorkload {
 		return fmt.Errorf("a restart request needs its request name for the annotation value")
@@ -206,6 +216,11 @@ func RBACAction(tool appv1.ToolName, kind string) (verb, resource string, subres
 		return "", "", "", err
 	}
 	switch tool {
+	case appv1.ToolRequestCreateDeployment:
+		if kind != "Deployment" {
+			return "", "", "", fmt.Errorf("only a Deployment may be created")
+		}
+		return "create", gvr.Resource, "", nil
 	case appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage, appv1.ToolRequestRestartWorkload:
 		return "patch", gvr.Resource, "", nil
 	case appv1.ToolRequestDeleteWorkload:
@@ -219,6 +234,15 @@ func RBACAction(tool appv1.ToolName, kind string) (verb, resource string, subres
 // decision basis. The result never includes Secret content and never trusts
 // caller-authored prose.
 func BuildPreview(tool appv1.ToolName, op appv1.ModificationOperation, target appv1.ModificationTarget, object *unstructured.Unstructured, requestName string) (appv1.ModificationPreview, error) {
+	if tool != op.Tool {
+		return appv1.ModificationPreview{}, fmt.Errorf("the preview tool does not match the operation")
+	}
+	if tool == appv1.ToolRequestCreateDeployment {
+		if err := checkCreateObject(op, target, object); err != nil {
+			return appv1.ModificationPreview{}, err
+		}
+		return deploymentCreatePreview(op, target), nil
+	}
 	if err := ValidateTargetRef(tool, target); err != nil {
 		return appv1.ModificationPreview{}, err
 	}

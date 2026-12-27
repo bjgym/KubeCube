@@ -104,9 +104,10 @@ var modificationRoutes = []struct {
 	{"set-container-image", appv1.ToolRequestSetContainerImage},
 	{"restart", appv1.ToolRequestRestartWorkload},
 	{"delete", appv1.ToolRequestDeleteWorkload},
+	{agentapi.ModificationActionCreateDeployment, appv1.ToolRequestCreateDeployment},
 }
 
-// AddModificationRequestApisTo registers the four request-only tools. Each
+// AddModificationRequestApisTo registers the request-only tools. Each
 // tool has its own route so the agent audit middleware attributes the exact tool
 // without trusting a body field.
 func AddModificationRequestApisTo(group *gin.RouterGroup) {
@@ -295,8 +296,9 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the session is %s, and a modification is proposed from a %s session", session.Status.Phase, appv1.SessionPhaseReady)
 		return
 	}
-	if !session.WantsSandbox() {
-		fail(c, http.StatusForbidden, "modification requests require a sandbox session; a readonly session cannot submit them")
+	tenantRequest := tenantDeploymentTool(&session, tool)
+	if !tenantRequest && (!session.WantsSandbox() || tool == appv1.ToolRequestCreateDeployment) {
+		fail(c, http.StatusForbidden, "this modification requires a sandbox session or a tenant Deployment request")
 		return
 	}
 	if !sessionHasTool(session, tool) {
@@ -378,6 +380,12 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 
+	if tenantRequest {
+		if err := checkTenantDeploymentScope(ctx, &session, target); err != nil {
+			failModificationSubmit(c, err)
+			return
+		}
+	}
 	targetNS, err := readMemberNamespace(ctx, target.Cluster, target.Namespace)
 	if err != nil {
 		failTargetRead(c, err)
@@ -420,13 +428,16 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 
-	object, err := resolveModificationTarget(ctx, target.Cluster, &target)
+	object, err := resolveRequestObject(ctx, operation, &target, targetNS.UID)
 	if err != nil {
-		failTargetRead(c, err)
+		var failure *modificationFailure
+		if errors.As(err, &failure) {
+			failModificationSubmit(c, err)
+		} else {
+			failTargetRead(c, err)
+		}
 		return
 	}
-	target.UID = string(object.GetUID())
-	target.ResourceVersion = object.GetResourceVersion()
 	c = audit.SetChain(c, audit.Chain{Target: &audit.Target{
 		Cluster: target.Cluster, APIVersion: target.APIVersion, Kind: target.Kind,
 		Namespace: target.Namespace, Name: target.Name,
@@ -436,18 +447,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
 		return
 	}
-	approvalDecision, err := DecideSessionModification(ctx, &session, ModificationImpact{
-		Operation:  appv1.ApprovalOperation(modification.NormalizeOperation(string(tool))),
-		Tool:       tool,
-		Cluster:    target.Cluster,
-		APIVersion: target.APIVersion,
-		Kind:       target.Kind,
-		Namespace:  target.Namespace,
-		Name:       target.Name,
-		UID:        target.UID,
-		Exists:     true,
-		Object:     object,
-	})
+	approvalDecision, err := DecideSessionModification(ctx, &session, requestImpact(tool, target, object))
 	if err != nil {
 		// The decision itself could not be reached (a scope, RBAC or policy read
 		// failed). No rule refused the submission and no request exists, so the
@@ -707,22 +707,16 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 		status.ApprovalSnapshot.Digest = existing.Spec.RequestDigest
 	}
 	if !resolution.Reject {
-		targetObject, err := resolveModificationTarget(ctx, target.Cluster, &target)
+		if tenantDeploymentTool(session, typeName) {
+			if err := checkTenantDeploymentScope(ctx, session, target); err != nil {
+				return nil, err
+			}
+		}
+		targetObject, err := resolveRequestObject(ctx, operation, &target, targetNS.UID)
 		if err != nil {
 			return nil, modFail(http.StatusConflict, "reading the target before initializing the request: %s", err.Error())
 		}
-		approvalDecision, err := DecideSessionModification(ctx, session, ModificationImpact{
-			Operation:  appv1.ApprovalOperation(modification.NormalizeOperation(string(typeName))),
-			Tool:       typeName,
-			Cluster:    target.Cluster,
-			APIVersion: target.APIVersion,
-			Kind:       target.Kind,
-			Namespace:  target.Namespace,
-			Name:       target.Name,
-			UID:        target.UID,
-			Exists:     true,
-			Object:     targetObject,
-		})
+		approvalDecision, err := DecideSessionModification(ctx, session, requestImpact(typeName, target, targetObject))
 		if err != nil {
 			return nil, err
 		}

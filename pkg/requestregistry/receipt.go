@@ -45,8 +45,6 @@ import (
 	"net/url"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
@@ -78,7 +76,7 @@ func ReceiptOfPermissionRequest(request *appv1.PermissionRequest) agentapi.Recei
 		RequestID: request.Name,
 		Kind:      agentapi.RequestKindPermission,
 		Phase:     phase,
-		ExpiresAt: expiresAt(request.CreationTimestamp.Time, request.Spec.TTL),
+		ExpiresAt: PermissionRequestDeadline(request),
 		Message:   request.Status.Message,
 	})
 	if grant := request.Status.GrantRef; grant != nil {
@@ -101,7 +99,6 @@ func ReceiptOfChangeRequest(request *appv1.ChangeRequest) agentapi.Receipt {
 		RequestID: request.Name,
 		Kind:      agentapi.RequestKindChange,
 		Phase:     phase,
-		ExpiresAt: expiresAt(request.CreationTimestamp.Time, nil),
 		Message:   request.Status.Message,
 	})
 }
@@ -139,7 +136,8 @@ func ReceiptOfModificationRequest(request *appv1.ModificationRequest) agentapi.R
 		receipt.ApprovalMode = "automatic"
 	case request.Status.RejectedByPolicy != nil:
 		receipt.ApprovalMode = "policy-rejected"
-	case request.Status.Consent != nil || len(request.Status.Approvals) > 0:
+	case request.Status.Consent != nil || len(request.Status.Approvals) > 0 ||
+		request.Status.Phase == appv1.ModificationRequestPhasePendingUser:
 		receipt.ApprovalMode = "manual"
 	}
 	// The console detail URL is the same stable `request=namespace/name` deep
@@ -192,16 +190,13 @@ func receipt(base agentapi.Receipt) agentapi.Receipt {
 	return base
 }
 
-// expiresAt is when a record stops being answerable, from the moment it was
-// written and the TTL it asked for.
-//
-// The expiry is derived rather than stored so that editing the record cannot
-// extend its own life, and it is absent when the record asked for no TTL: a
-// record with no expiry is one a person decides, not one the clock decides.
-func expiresAt(created time.Time, ttl *metav1.Duration) *time.Time {
-	if ttl == nil || ttl.Duration <= 0 {
+// PermissionRequestDeadline is the same cutoff for the receipt, the review
+// ledger and the controller. A partial approval never resets the clock.
+func PermissionRequestDeadline(request *appv1.PermissionRequest) *time.Time {
+	ttl := request.Spec.TTL
+	if ttl == nil || ttl.Duration <= 0 || request.CreationTimestamp.IsZero() {
 		return nil
 	}
-	at := created.Add(ttl.Duration)
+	at := request.CreationTimestamp.Add(ttl.Duration)
 	return &at
 }

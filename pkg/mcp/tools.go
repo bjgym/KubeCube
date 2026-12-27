@@ -259,7 +259,7 @@ func Catalogue() []Tool {
 			Name:        "render_member",
 			Class:       ClassResource,
 			Tier:        TierPropose,
-			Description: "Render one member with proposed values, without applying anything. Pass the returned manifests unchanged to validate_change.",
+			Description: "Render a readable namespace/kind/name with proposed values, including values.apiVersion, without applying anything.",
 			InputSchema: schema(map[string]interface{}{
 				"member": stringProp("Member to render."),
 				"values": objectProp("Values to render it with."),
@@ -269,7 +269,7 @@ func Catalogue() []Tool {
 			Name:        "validate_change",
 			Class:       ClassResource,
 			Tier:        TierPropose,
-			Description: "Validate a change: server-side dry-run, the policy check, a quota estimate and a diff against what is deployed.",
+			Description: "Validate manifests in this session's live sandbox with a server-side dry run, policy check, quota estimate and diff.",
 			InputSchema: schema(map[string]interface{}{
 				"manifests": arrayProp("The manifests to validate, as YAML documents."),
 			}, []string{"manifests"}),
@@ -413,8 +413,19 @@ func Catalogue() []Tool {
 			Name:        "request_delete_workload",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Create a single atomic modification request to delete one allowlisted workload, subject to session policy. A human may review it or automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
+			Description: "Create a single atomic modification request to delete one allowlisted workload. Tenant sessions can request deletion only of an apps/v1 Deployment, always with human review. In a resource-group sandbox, automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
 			InputSchema: modificationRequestSchema(nil),
+		},
+		{
+			Name:        "request_create_deployment",
+			Class:       ClassSubmit,
+			Tier:        TierSubmit,
+			Description: "Submit a single atomic modification request for a new apps/v1 Deployment in the session's tenant. A human must approve before creation. The server builds a restricted single-container template. This request never updates an existing Deployment and does not grant permission for later calls. Track requestId with get_request.",
+			InputSchema: modificationRequestSchema(map[string]interface{}{
+				"replicas":  integerProp("Initial replica count. Use zero for an approval test without starting Pods."),
+				"container": stringProp("Name of the single container."),
+				"image":     stringProp("Container image including its tag or digest."),
+			}, "replicas", "container", "image"),
 		},
 		{
 			Name:        "agent_environment",

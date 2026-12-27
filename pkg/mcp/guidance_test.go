@@ -215,6 +215,16 @@ func TestGuidedToolResults(t *testing.T) {
 	if len(auto.Next) != 0 || !strings.Contains(auto.Summary, "alice") || auto.Details["approvalMode"] != "automatic" || object(auto.Details, "target")["name"] != "selected" {
 		t.Fatal(auto)
 	}
+	for _, tt := range []struct{ phase, expected string }{
+		{"PendingUser", "session owner"},
+		{"PendingAuthority", "reviewer"},
+		{"Executing", "execution"},
+	} {
+		receipt := result("get_request", `{"kind":"ModificationRequest","requestId":"r7","phase":"`+tt.phase+`"}`)
+		if !strings.Contains(receipt.Summary, tt.expected) || strings.Contains(receipt.Summary, "automatic") {
+			t.Errorf("%s: unexpected guidance %q", tt.phase, receipt.Summary)
+		}
+	}
 	info := result("get_request", `{"kind":"SmokeTest","requestId":"r1","phase":"Succeeded","nextAction":"done"}`)
 	if len(info.Next) > 0 || !strings.Contains(info.Summary, "Succeeded") {
 		t.Fatal(info)

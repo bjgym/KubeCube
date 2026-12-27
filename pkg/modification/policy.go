@@ -257,6 +257,9 @@ func validateDefaultApprovedMembers(action appv1.ModificationPolicyDefaultAction
 		}
 		seenTools := make(map[appv1.ToolName]bool, len(member.Tools))
 		for _, tool := range member.Tools {
+			if tool == appv1.ToolRequestCreateDeployment {
+				return fmt.Errorf("a new Deployment has no existing member for standing approval")
+			}
 			if !IsRequestTool(tool) {
 				return fmt.Errorf("the default-approved member names %q, which is not a request-only modification tool", tool)
 			}
@@ -404,6 +407,9 @@ func AllowedTool(tool appv1.ToolName, resolution PolicyResolution) bool {
 // treating the grant as effective. The first match wins; duplicate entries are
 // rejected when the policy is validated.
 func DefaultApprovalFor(tool appv1.ToolName, target appv1.ModificationTarget, resolution PolicyResolution) (*ResolvedDefaultApproval, bool) {
+	if tool == appv1.ToolRequestCreateDeployment {
+		return nil, false
+	}
 	for i := range resolution.DefaultApprovals {
 		entry := &resolution.DefaultApprovals[i]
 		if entry.Member.Cluster != target.Cluster || entry.Member.Namespace != target.Namespace ||

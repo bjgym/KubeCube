@@ -376,7 +376,7 @@ func TestAcceptance18GrainReadonlySession(t *testing.T) {
 	for _, tool := range []appv1.ToolName{
 		appv1.ToolSandboxApply, appv1.ToolProposeChange,
 		appv1.ToolRequestPermission, appv1.ToolValidateChange,
-		appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload,
+		appv1.ToolRequestScaleWorkload, appv1.ToolRequestDeleteWorkload, appv1.ToolRequestCreateDeployment,
 	} {
 		if err := resolved.Authorize(mustTool(t, string(tool))); err == nil {
 			t.Errorf("%s = nil, want the grain readonly session to refuse it", tool)

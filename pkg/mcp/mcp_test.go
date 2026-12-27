@@ -116,6 +116,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"request_set_container_image", ClassSubmit, TierSubmit},
 		{"request_restart_workload", ClassSubmit, TierSubmit},
 		{"request_delete_workload", ClassSubmit, TierSubmit},
+		{"request_create_deployment", ClassSubmit, TierSubmit},
 		{"agent_environment", ClassSession, TierRead},
 		{"helm_list_releases", ClassResource, TierRead},
 		{"helm_get_release", ClassResource, TierRead},
@@ -193,7 +194,7 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 }
 
 // The class counts are the design's own arithmetic:
-// S 34 + R 13 + O 3 + W 4 + T 9 = 63, the base catalogue plus the ten Helm
+// S 34 + R 13 + O 3 + W 4 + T 10 = 64, the base catalogue plus the ten Helm
 // tools and the twenty-five environment tools. They are asserted separately
 // because a wrong class can still leave the total right, and a class misfiled
 // under the wrong rule is exactly the bug the table exists to prevent.
@@ -203,7 +204,7 @@ func TestCatalogueClassCounts(t *testing.T) {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 34, ClassResource: 13, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 9}
+	want := map[Class]int{ClassSession: 34, ClassResource: 13, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 10}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -214,8 +215,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 63 {
-		t.Errorf("the catalogue has %d tools, want 63", total)
+	if total != 64 {
+		t.Errorf("the catalogue has %d tools, want 64", total)
 	}
 }
 
@@ -266,6 +267,9 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 			optional: []string{"requestedTimeout"}},
 		{tool: "request_delete_workload",
 			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey"},
+			optional: []string{"requestedTimeout"}},
+		{tool: "request_create_deployment",
+			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey", "replicas", "container", "image"},
 			optional: []string{"requestedTimeout"}},
 		{tool: "agent_environment"},
 		{tool: "helm_list_releases"},
@@ -419,6 +423,11 @@ func TestModificationRequestToolsAreTypedSubmissions(t *testing.T) {
 		},
 		{tool: appv1.ToolRequestRestartWorkload},
 		{tool: appv1.ToolRequestDeleteWorkload},
+		{
+			tool:     appv1.ToolRequestCreateDeployment,
+			required: []string{"replicas", "container", "image"},
+			typed:    map[string]string{"replicas": "integer", "container": "string", "image": "string"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -430,7 +439,11 @@ func TestModificationRequestToolsAreTypedSubmissions(t *testing.T) {
 			if tool.Class != ClassSubmit || tool.Tier != TierSubmit {
 				t.Errorf("%s is class %q at tier %q, want a submission at the submit tier", tool.Name, tool.Class, tool.Tier)
 			}
-			for _, phrase := range []string{"single atomic modification request", "human", "automatic approval may execute it immediately", "does not grant permission"} {
+			approval := "automatic approval may execute it immediately"
+			if tt.tool == appv1.ToolRequestCreateDeployment {
+				approval = "human must approve"
+			}
+			for _, phrase := range []string{"single atomic modification request", "human", approval, "does not grant permission"} {
 				if !strings.Contains(tool.Description, phrase) {
 					t.Errorf("%s description does not say %q: %s", tool.Name, phrase, tool.Description)
 				}
@@ -504,12 +517,12 @@ func TestAuthorize(t *testing.T) {
 			tool: "describe_group",
 		},
 		{
-			name: "a readonly session may propose",
+			name: "a readonly session may render a member",
 			session: Session{
 				UID: "sess-1", Mode: ModeReadOnly,
-				Tools: []string{"validate_change"}, ExpiresAt: time.Now().Add(time.Hour),
+				Tools: []string{"render_member"}, ExpiresAt: time.Now().Add(time.Hour),
 			},
-			tool: "validate_change",
+			tool: "render_member",
 		},
 		{
 			name: "a readonly session may not write in a sandbox",
@@ -604,6 +617,127 @@ func TestAuthorize(t *testing.T) {
 			}
 			if !tt.refused && err != nil {
 				t.Fatalf("Authorize = %v, want the call allowed", err)
+			}
+		})
+	}
+}
+
+func TestValidationRequiresLiveSandbox(t *testing.T) {
+	group := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
+		appv1.ToolRenderMember, appv1.ToolValidateChange)
+	readOnly := establishedFrom(t, group)
+	sandbox := readOnly
+	sandbox.Mode, sandbox.SandboxNamespaceUID = ModeSandbox, "sandbox-uid"
+	expired := sandbox
+	expired.SandboxExpiresAt = time.Now().Add(-time.Minute)
+	replaced := sandbox
+	replaced.SandboxNamespaceUID = ""
+	tenant, project := readOnly, readOnly
+	tenant.Scope.Kind, project.Scope.Kind = "Tenant", "Project"
+	legacy := readySession()
+	legacy.Tools = []string{"render_member", "validate_change"}
+	legacyRead := legacy
+	legacyRead.Mode, legacyRead.SandboxNamespaceUID = ModeReadOnly, ""
+
+	for _, tc := range []struct {
+		name    string
+		session Session
+		allowed bool
+	}{
+		{"tenant", tenant, false},
+		{"project", project, false},
+		{"readonly group", readOnly, false},
+		{"expired sandbox", expired, false},
+		{"replaced sandbox", replaced, false},
+		{"live sandbox", sandbox, true},
+		{"legacy readonly", legacyRead, false},
+		{"legacy sandbox", legacy, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &fakeHandler{result: map[string]any{"manifests": []string{"kind: Pod"}}}
+			s := &Server{Session: tc.session, Handler: h}
+			rpc := func(method, params string) map[string]any {
+				t.Helper()
+				raw := s.Handle(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":`+params+`}`))
+				return object(decode(t, raw), "result")
+			}
+			discovery := rpc("tools/list", `{"_meta":{"kubecube.io/diagnoseTool":"validate_change"}}`)
+			names := make(map[string]bool)
+			for _, tool := range array(discovery, "tools") {
+				names[value(tool.(map[string]any), "name")] = true
+			}
+			diagnosis := value(object(discovery, "_meta"), "kubecube.io/diagnosis")
+			if !names["render_member"] || names["validate_change"] != tc.allowed || strings.Contains(diagnosis, "Selected") != tc.allowed {
+				t.Errorf("unexpected preview tools %v, diagnosis %q", names, diagnosis)
+			}
+			render := rpc("tools/call", `{"name":"render_member","arguments":{"member":"ns/Pod/web","values":{"apiVersion":"v1"}}}`)
+			guide := object(object(render, "_meta"), "kubecube.io/guide")
+			if !h.called || (len(array(guide, "next")) > 0) != tc.allowed || strings.Contains(value(guide, "summary"), "validate_change") != tc.allowed {
+				t.Errorf("unexpected render guidance: %v", render)
+			}
+			h.called = false
+			result := rpc("tools/call", `{"name":"validate_change","arguments":{"manifests":["kind: Pod"]}}`)
+			if h.called != tc.allowed || result["isError"] != !tc.allowed {
+				t.Errorf("validate_change dispatched = %t, result %v", h.called, result)
+			}
+		})
+	}
+}
+
+func TestDeploymentRequestScope(t *testing.T) {
+	record := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
+		appv1.ToolRequestCreateDeployment, appv1.ToolRequestDeleteWorkload)
+	group := establishedFrom(t, record)
+	tenant, project := group, group
+	tenant.Scope.Kind, project.Scope.Kind = "Tenant", "Project"
+	unselected, noCapability := tenant, tenant
+	unselected.Tools = []string{"request_permission"}
+	noCapability.Capabilities = nil
+	sandbox := group
+	sandbox.Mode, sandbox.SandboxNamespaceUID = ModeSandbox, "sandbox-uid"
+	expired := sandbox
+	expired.SandboxExpiresAt = time.Now().Add(-time.Minute)
+	legacy := readySession()
+	legacy.Tools = group.Tools
+	legacyRead := legacy
+	legacyRead.Mode, legacyRead.SandboxNamespaceUID = ModeReadOnly, ""
+
+	for _, tc := range []struct {
+		name    string
+		session Session
+		create  bool
+		remove  bool
+	}{
+		{"tenant", tenant, true, true},
+		{"tenant without selection", unselected, false, false},
+		{"tenant without Kubernetes", noCapability, false, false},
+		{"project", project, false, false},
+		{"readonly group", group, false, false},
+		{"group sandbox", sandbox, false, true},
+		{"expired sandbox", expired, false, false},
+		{"legacy readonly", legacyRead, false, false},
+		{"legacy sandbox", legacy, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &fakeHandler{result: map[string]any{"requestId": "test", "phase": "Pending"}}
+			s := &Server{Session: tc.session, Handler: h}
+			seen := map[string]bool{}
+			for _, tool := range s.advertised(tc.session) {
+				seen[tool["name"].(string)] = true
+			}
+			for name, allowed := range map[string]bool{"request_create_deployment": tc.create, "request_delete_workload": tc.remove} {
+				h.called = false
+				raw := s.Handle(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":{}}}`))
+				result := object(decode(t, raw), "result")
+				if seen[name] != allowed || h.called != allowed || result["isError"] != !allowed {
+					t.Errorf("%s listed %v, dispatched %v, want %v, result %v", name, seen[name], h.called, allowed, result)
+				}
+				if allowed && tc.create {
+					guide := object(object(result, "_meta"), "kubecube.io/guide")
+					if !strings.Contains(value(guide, "summary"), "requires human approval") {
+						t.Errorf("%s does not explain tenant review: %v", name, guide)
+					}
+				}
 			}
 		})
 	}

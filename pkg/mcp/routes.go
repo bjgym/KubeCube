@@ -190,6 +190,10 @@ func RoutesFor() map[string]Route {
 			Method: http.MethodPost,
 			Path:   modificationRequestRoute(agentapi.ModificationActionDelete),
 		},
+		string(appv1.ToolRequestCreateDeployment): {
+			Method: http.MethodPost,
+			Path:   modificationRequestRoute(agentapi.ModificationActionCreateDeployment),
+		},
 		string(appv1.ToolAgentEnvironment): {
 			Method: http.MethodGet,
 			Path:   constantPath(agentapi.AgentEnvironment),

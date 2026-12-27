@@ -128,6 +128,7 @@ spec:
                     - request_set_container_image
                     - request_restart_workload
                     - request_delete_workload
+                    - request_create_deployment
                     - agent_environment
                     - helm_list_releases
                     - helm_get_release
@@ -612,6 +613,7 @@ spec:
                     - request_set_container_image
                     - request_restart_workload
                     - request_delete_workload
+                    - request_create_deployment
                     - agent_environment
                     - helm_list_releases
                     - helm_get_release

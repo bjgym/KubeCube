@@ -56,11 +56,11 @@ func TestDefaultSessionToolsRespectMode(t *testing.T) {
 		sandboxSet[name] = true
 	}
 
-	if len(sandbox) != len(appv1.ToolNames()) {
-		t.Errorf("the sandbox default list has %d tools, want all %d", len(sandbox), len(appv1.ToolNames()))
+	if want := len(appv1.ToolNames()) - 1; len(sandbox) != want || sandboxSet[appv1.ToolRequestCreateDeployment] || readonlySet[appv1.ToolRequestCreateDeployment] {
+		t.Errorf("group defaults must omit tenant-only deployment creation, got %d sandbox tools, want %d", len(sandbox), want)
 	}
 
-	excluded := len(permission.SandboxOnlyRequestTools())
+	excluded := len(permission.SandboxOnlyRequestTools()) + 1
 	for _, name := range appv1.ToolNames() {
 		if class := permission.ClassOf(name); class == permission.ClassSandboxWrite || class == permission.ClassOperation {
 			excluded++

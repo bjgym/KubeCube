@@ -127,6 +127,7 @@ func TestGrainTokenCarriesStoredSessionAndResolvesItsFacts(t *testing.T) {
 		string(appv1.ToolRequestSetContainerImage),
 		string(appv1.ToolRequestRestartWorkload),
 		string(appv1.ToolRequestDeleteWorkload),
+		string(appv1.ToolRequestCreateDeployment),
 	} {
 		if err := resolved.Authorize(mustTool(t, tool)); err == nil {
 			t.Errorf("Authorize(%s) for a grain readonly session = nil, want a refusal", tool)

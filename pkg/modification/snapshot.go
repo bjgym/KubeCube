@@ -60,14 +60,14 @@ const (
 	snapshotConfigMapNameLimit = 63
 	snapshotBeforeFile         = "before.yaml"
 	snapshotAfterFile          = "after.yaml"
-	snapshotDeletedFile        = "/dev/null"
+	snapshotAbsentFile         = "/dev/null"
 )
 
 // Snapshot is the server-generated technical evidence for one modification
 // request. It is supplementary, read-only review material: execution uses the
 // typed operation and pinned target, never this YAML or diff.
 type Snapshot struct {
-	// Before is the normalized live workload YAML the request pinned.
+	// Before is the normalized live workload YAML, empty for a create.
 	Before string `json:"before"`
 
 	// After is the normalized workload YAML after the typed operation. It is
@@ -115,6 +115,16 @@ func BuildSnapshot(tool appv1.ToolName, op appv1.ModificationOperation, target a
 	if tool != op.Tool {
 		return Snapshot{}, fmt.Errorf("the snapshot tool %q does not match the operation %q", tool, op.Tool)
 	}
+	if tool == appv1.ToolRequestCreateDeployment {
+		if err := checkCreateObject(op, target, object); err != nil {
+			return Snapshot{}, err
+		}
+		desired, err := yaml.Marshal(object.Object)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("rendering the new Deployment YAML: %w", err)
+		}
+		return snapshotFromYAML("", string(desired))
+	}
 	if err := ValidateStored(target, op, requestName); err != nil {
 		return Snapshot{}, err
 	}
@@ -147,8 +157,6 @@ func BuildSnapshot(tool appv1.ToolName, op appv1.ModificationOperation, target a
 	}
 
 	afterYAML := ""
-	diffTo := snapshotAfterFile
-	afterLines := []string(nil)
 	if tool != appv1.ToolRequestDeleteWorkload {
 		after := before.DeepCopy()
 		if err := applySnapshotOperation(after, tool, op, object, requestName); err != nil {
@@ -159,12 +167,11 @@ func BuildSnapshot(tool appv1.ToolName, op appv1.ModificationOperation, target a
 			return Snapshot{}, fmt.Errorf("rendering the resulting YAML: %w", err)
 		}
 		afterYAML = string(afterYAMLBytes)
-		afterLines = snapshotDiffLines(afterYAML)
-	} else {
-		// A delete removes the entire object; diff against /dev/null.
-		diffTo = snapshotDeletedFile
 	}
+	return snapshotFromYAML(string(beforeYAML), afterYAML)
+}
 
+func snapshotFromYAML(beforeYAML, afterYAML string) (Snapshot, error) {
 	// Refuse to spend the diff budget on a target that cannot fit even before
 	// the unified diff is rendered.
 	if len(beforeYAML) > MaxSnapshotBytes || len(afterYAML) > MaxSnapshotBytes ||
@@ -172,10 +179,17 @@ func BuildSnapshot(tool appv1.ToolName, op appv1.ModificationOperation, target a
 		return Snapshot{Truncated: true}, nil
 	}
 
+	diffFrom, diffTo := snapshotBeforeFile, snapshotAfterFile
+	if beforeYAML == "" {
+		diffFrom = snapshotAbsentFile
+	}
+	if afterYAML == "" {
+		diffTo = snapshotAbsentFile
+	}
 	diff, err := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
-		A:        snapshotDiffLines(string(beforeYAML)),
-		B:        afterLines,
-		FromFile: snapshotBeforeFile,
+		A:        snapshotDiffLines(beforeYAML),
+		B:        snapshotDiffLines(afterYAML),
+		FromFile: diffFrom,
 		ToFile:   diffTo,
 		Context:  3,
 	})
@@ -184,7 +198,7 @@ func BuildSnapshot(tool appv1.ToolName, op appv1.ModificationOperation, target a
 	}
 
 	snapshot := Snapshot{
-		Before: string(beforeYAML),
+		Before: beforeYAML,
 		After:  afterYAML,
 		Diff:   diff,
 	}

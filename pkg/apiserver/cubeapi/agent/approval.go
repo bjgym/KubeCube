@@ -278,6 +278,12 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	// checks all three, so its check is the auto-approval's live re-check. It
 	// also runs when a name-matched grant became stale by UID: that is a
 	// refusal, never a silent fallback to manual approval.
+	if tenantDeploymentTool(session, tool) && (decision.Action == appv1.ApprovalActionAuto || decision.Action == appv1.ApprovalActionManual) {
+		result.Action = appv1.ApprovalActionManual
+		result.Source = "tenant-deployment"
+		result.Reason = "tenant Deployment requests always require human approval"
+		return result, nil
+	}
 	checkedDefaultApproval := false
 	if modification.IsRequestTool(tool) && (decision.Action == appv1.ApprovalActionAuto || decision.Action == appv1.ApprovalActionManual) {
 		if candidate, ok := modification.DefaultApprovalFor(tool, target, resolution); ok &&

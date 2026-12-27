@@ -224,6 +224,12 @@ func TestRoutesBuildPaths(t *testing.T) {
 			path:      agentapi.Prefix + "/modification-requests/delete",
 		},
 		{
+			tool:      appv1.ToolRequestCreateDeployment,
+			arguments: `{"namespace":"demo-space1","apiVersion":"apps/v1","kind":"Deployment","name":"probe","reason":"test creation","idempotencyKey":"mr-5","replicas":0,"container":"app","image":"registry.example.com/app:1.0"}`,
+			method:    http.MethodPost,
+			path:      agentapi.Prefix + "/modification-requests/create-deployment",
+		},
+		{
 			tool:      appv1.ToolGetResource,
 			arguments: `{"namespace":"kubecube-project-demo-space1","apiVersion":"v1","kind":"ConfigMap","name":"a/b"}`,
 			method:    http.MethodGet,

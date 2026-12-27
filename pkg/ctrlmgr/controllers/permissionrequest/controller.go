@@ -163,6 +163,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		})
 	}
 
+	deadline := requestregistry.PermissionRequestDeadline(request)
+	if deadline != nil && !r.now().Before(*deadline) {
+		return ctrl.Result{}, r.expire(ctx, request, session)
+	}
+
 	// The bar is what a reviewer is asked for, and it is read from the scope the
 	// session is really bound to rather than from its legacy groupRef. A
 	// resource-group session reads it from its group's environment. A tenant or
@@ -177,20 +182,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	if held != nil {
-		// A TTL that already ran out outranks any wait: the request is over, and
-		// holding it would keep re-evaluating a record that can no longer be
-		// granted however long the scope stays unreadable.
-		if expired(request, r.now()) {
-			return ctrl.Result{}, r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
-				status.Requester = session.Spec.Owner.User
-				status.Phase = appv1.PermissionRequestPhaseExpired
-				status.Message = expiredMessage
-			})
-		}
 		return r.holdRequest(ctx, request, session, held)
 	}
-
-	now := r.now()
 
 	// A request covered by an authorization already in force needs no decision.
 	// The approval path is the fallback rather than the first answer: asking a
@@ -201,8 +194,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	switch {
-	case covered != nil:
+	// Looking up the scope and matching grants may have crossed the deadline.
+	now := r.now()
+	if deadline != nil && !now.Before(*deadline) {
+		return ctrl.Result{}, r.expire(ctx, request, session)
+	}
+	if covered != nil {
 		return ctrl.Result{}, r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
 			status.Requester = session.Spec.Owner.User
 			status.RequiredApprovers = approval.Approvers
@@ -212,14 +209,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			// TODO(audit): send audit.ApprovePermissionRequest here once the
 			// controller has an audit handler; the human API already records the
 			// manual decisions, and this one is the platform's own.
-		})
-
-	case expired(request, now):
-		return ctrl.Result{}, r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
-			status.Requester = session.Spec.Owner.User
-			status.RequiredApprovers = approval.Approvers
-			status.Phase = appv1.PermissionRequestPhaseExpired
-			status.Message = expiredMessage
 		})
 	}
 
@@ -234,14 +223,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if len(approvers) < approval.Approvers {
 		// Still under review: the identity fields are still worth recording, so a
 		// reviewer can see who asked and how many people the request needs.
-		return ctrl.Result{}, r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
+		if err := r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
 			status.Requester = session.Spec.Owner.User
 			status.RequiredApprovers = approval.Approvers
 			status.Phase = appv1.PermissionRequestPhasePending
-		})
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.pendingResult(request, 0), nil
 	}
 
-	grant, err := r.grantFor(ctx, request, session)
+	grant, err := r.grantFor(ctx, request, session, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -460,7 +452,27 @@ func (r *Reconciler) holdRequest(ctx context.Context, request *appv1.PermissionR
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: held.requeue}, nil
+	if held.phase != appv1.PermissionRequestPhasePending {
+		return ctrl.Result{}, nil
+	}
+	return r.pendingResult(request, held.requeue), nil
+}
+
+// pendingResult wakes the controller even when nobody updates the ledger.
+// Keep an earlier retry for a scope whose environment is still unknown.
+func (r *Reconciler) pendingResult(request *appv1.PermissionRequest, after time.Duration) ctrl.Result {
+	if deadline := requestregistry.PermissionRequestDeadline(request); deadline != nil {
+		remaining := deadline.Sub(r.now())
+		if remaining <= 0 {
+			// A status write can outlast the TTL. A nonpositive RequeueAfter
+			// alone would drop the request from the queue.
+			return ctrl.Result{Requeue: true}
+		}
+		if after == 0 || remaining < after {
+			after = remaining
+		}
+	}
+	return ctrl.Result{RequeueAfter: after}
 }
 
 // readScopeFacts reads the live boundary and environment of a tenant or project
@@ -731,13 +743,13 @@ func grantClusterOf(session *appv1.AgentSession) (string, error) {
 
 // grantFor creates the authorization an approved request produces, or answers the
 // one a previous pass already created.
-func (r *Reconciler) grantFor(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession) (*appv1.AgentPermission, error) {
+func (r *Reconciler) grantFor(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession, now time.Time) (*appv1.AgentPermission, error) {
 	tools := authorizableSubset(request.Spec.Tools)
 	if len(tools) == 0 {
 		return nil, fmt.Errorf("the request %s/%s names no tool an authorization may grant", request.Namespace, request.Name)
 	}
 
-	ttl := grantTTL(request, session, r.now())
+	ttl := grantTTL(request, session, now)
 	cluster, err := grantClusterOf(session)
 	if err != nil {
 		return nil, err
@@ -838,6 +850,9 @@ func (r *Reconciler) writeStatus(ctx context.Context, request *appv1.PermissionR
 		if err := r.Get(ctx, key, latest); err != nil {
 			return client.IgnoreNotFound(err)
 		}
+		if latest.UID != request.UID || latest.DeletionTimestamp != nil || terminal(latest.Status.Phase) {
+			return nil
+		}
 
 		before := latest.Status
 		status := latest.Status
@@ -873,18 +888,12 @@ func terminal(phase appv1.PermissionRequestPhase) bool {
 	}
 }
 
-// expired reports whether the request's TTL has run out.
-func expired(request *appv1.PermissionRequest, now time.Time) bool {
-	if request.Spec.TTL == nil || request.Spec.TTL.Duration <= 0 {
-		return false
-	}
-	// A record whose creation time is missing cannot be aged: the age is measured
-	// from that timestamp, and a zero one would make every such request look
-	// ancient.
-	if request.CreationTimestamp.IsZero() {
-		return false
-	}
-	return !now.Before(request.CreationTimestamp.Add(request.Spec.TTL.Duration))
+func (r *Reconciler) expire(ctx context.Context, request *appv1.PermissionRequest, session *appv1.AgentSession) error {
+	return r.writeStatus(ctx, request, func(status *appv1.PermissionRequestStatus) {
+		status.Requester = session.Spec.Owner.User
+		status.Phase = appv1.PermissionRequestPhaseExpired
+		status.Message = expiredMessage
+	})
 }
 
 // requesterOf is who asked: the session's owner.

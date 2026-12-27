@@ -132,6 +132,8 @@ func ToolOf(method, path string) appv1.ToolName {
 			return appv1.ToolRequestRestartWorkload
 		case agentapi.ModificationActionDelete:
 			return appv1.ToolRequestDeleteWorkload
+		case agentapi.ModificationActionCreateDeployment:
+			return appv1.ToolRequestCreateDeployment
 		default:
 			return ""
 		}

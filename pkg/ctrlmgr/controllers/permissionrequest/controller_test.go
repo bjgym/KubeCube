@@ -302,6 +302,97 @@ func TestCoveredRequestIsApprovedWithoutANewGrant(t *testing.T) {
 	}
 }
 
+func TestPermissionRequestRequeuesUntilDeadline(t *testing.T) {
+	created := time.Now().Truncate(time.Second)
+	request := scopedRequestObject(scopeNamespace)
+	request.CreationTimestamp = metav1.NewTime(created)
+	request.Spec.TTL = &metav1.Duration{Duration: 10 * time.Minute}
+	session := scopedSessionObject(appv1.SessionScopeKindTenant, scopeTenantName, scopeTenantUID, time.Hour)
+	r, c := scopedReconciler(t,
+		ScopeFacts{Namespaces: []string{scopeNamespace}, Environment: appv1.EnvironmentProd},
+		session, request)
+	now := created
+	r.Now = func() time.Time { return now }
+	key := client.ObjectKeyFromObject(request)
+	check := func(want appv1.PermissionRequestPhase, after time.Duration) {
+		t.Helper()
+		result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := &appv1.PermissionRequest{}
+		if err := c.Get(context.Background(), key, stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status.Phase != want || result.RequeueAfter != after || result.Requeue {
+			t.Errorf("phase %q and requeue %+v, want %q and %v", stored.Status.Phase, result, want, after)
+		}
+	}
+
+	check(appv1.PermissionRequestPhasePending, 10*time.Minute)
+	now = created.Add(9 * time.Minute)
+	addApproval(t, c, request, "reviewer-a")
+	check(appv1.PermissionRequestPhasePending, time.Minute)
+	now = created.Add(10 * time.Minute)
+	check(appv1.PermissionRequestPhaseExpired, 0)
+	addApproval(t, c, request, "reviewer-b")
+	check(appv1.PermissionRequestPhaseExpired, 0)
+	grants := &appv1.AgentPermissionList{}
+	if err := c.List(context.Background(), grants); err != nil || len(grants.Items) != 0 {
+		t.Fatalf("expected no grant after expiry, got %d, err = %v", len(grants.Items), err)
+	}
+}
+
+func TestPermissionRequestExpiresDuringScopeLookup(t *testing.T) {
+	request := scopedRequestObject(scopeNamespace)
+	request.CreationTimestamp = metav1.NewTime(time.Now().Truncate(time.Second))
+	request.Status.Approvals = []appv1.ApprovalRecord{{User: "reviewer-a", At: metav1.Now()}}
+	session := scopedSessionObject(appv1.SessionScopeKindTenant, scopeTenantName, scopeTenantUID, 2*time.Hour)
+	r, c := testReconciler(t, session, request)
+	now := request.CreationTimestamp.Time
+	r.Now = func() time.Time { return now }
+	r.ScopeFacts = func(context.Context, *appv1.AgentSession) (ScopeFacts, error) {
+		now = request.CreationTimestamp.Add(request.Spec.TTL.Duration)
+		return ScopeFacts{Namespaces: []string{scopeNamespace}, Environment: appv1.EnvironmentStaging}, nil
+	}
+	if stored := reconcileScopedRequest(t, r); stored.Status.Phase != appv1.PermissionRequestPhaseExpired {
+		t.Errorf("phase = %s, want Expired before issuing a grant", stored.Status.Phase)
+	}
+	grants := &appv1.AgentPermissionList{}
+	if err := c.List(context.Background(), grants); err != nil || len(grants.Items) != 0 {
+		t.Fatalf("expected no grant after expiry, got %d, err = %v", len(grants.Items), err)
+	}
+}
+
+func TestPermissionRequestRequeueBounds(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	for _, tc := range []struct {
+		name        string
+		environment appv1.Environment
+		ttl         time.Duration
+		want        time.Duration
+	}{
+		{"unobserved group near deadline", "", time.Second, time.Second},
+		{"unobserved group with time left", "", time.Hour, unobservedGroupRequeue},
+		{"no TTL", appv1.EnvironmentProd, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := testRequestObject("pr-review")
+			req.CreationTimestamp = metav1.NewTime(now)
+			req.Spec.TTL = nil
+			if tc.ttl > 0 {
+				req.Spec.TTL = &metav1.Duration{Duration: tc.ttl}
+			}
+			r, _ := testReconciler(t, testGroupObject(tc.environment), testSessionObject(time.Hour), req)
+			r.Now = func() time.Time { return now }
+			result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(req)})
+			if err != nil || result.Requeue || result.RequeueAfter != tc.want {
+				t.Errorf("requeue %+v, err %v, want %v", result, err, tc.want)
+			}
+		})
+	}
+}
+
 // A request whose TTL ran out before anybody decided it expires rather than waits
 // forever.
 func TestRequestExpiresWithItsTTL(t *testing.T) {

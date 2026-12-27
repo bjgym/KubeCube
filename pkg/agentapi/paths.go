@@ -234,6 +234,7 @@ const (
 	ModificationActionSetContainerImage = "set-container-image"
 	ModificationActionRestart           = "restart"
 	ModificationActionDelete            = "delete"
+	ModificationActionCreateDeployment  = "create-deployment"
 )
 
 // ModificationRequests is where a session asks for one atomic modification to

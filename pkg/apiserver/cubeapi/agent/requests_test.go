@@ -907,6 +907,30 @@ func TestApprovePermissionRequestRecordsTheLedger(t *testing.T) {
 	}
 }
 
+func TestExpiredPermissionRequestRefusesLateDecision(t *testing.T) {
+	request := pendingRequestForReview(testUser)
+	request.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	request.Spec.TTL = &metav1.Duration{Duration: 10 * time.Minute}
+	startPlatform(t, []client.Object{
+		request,
+		tenantAdminUser("reviewer-a", testTenant),
+		tenantNamespace(testNamespace, testTenant),
+	}, nil)
+	withAuthorize(t, allowAll)
+	router := newManualRouter()
+	for _, action := range []string{"approve", "reject"} {
+		path := "/api/v1/cube/permissionrequests/" + testNamespace + "/pr-review/" + action
+		recorder := perform(router, http.MethodPost, path, "reviewer-a", []byte(`{}`))
+		if recorder.Code != http.StatusConflict || !strings.Contains(recorder.Body.String(), "expired") {
+			t.Errorf("%s = %d: %s, want 409 with expiry reason", action, recorder.Code, recorder.Body.String())
+		}
+	}
+	stored := readPermissionRequestObject(t, testNamespace, request.Name)
+	if len(stored.Status.Approvals) != 0 || stored.Status.Phase != appv1.PermissionRequestPhasePending {
+		t.Fatalf("a late decision modified the ledger: %+v", stored.Status)
+	}
+}
+
 func TestRejectPermissionRequestEndsIt(t *testing.T) {
 	startPlatform(t, []client.Object{
 		pendingRequestForReview(testUser),

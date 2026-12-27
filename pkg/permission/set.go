@@ -654,6 +654,8 @@ func approvalOperationForTool(tool appv1.ToolName) (appv1.ApprovalOperation, boo
 		return appv1.ApprovalOperationRestart, true
 	case appv1.ToolRequestDeleteWorkload:
 		return appv1.ApprovalOperationDelete, true
+	case appv1.ToolRequestCreateDeployment:
+		return appv1.ApprovalOperationApply, true
 	case appv1.ToolProposeChange:
 		return "", false
 	default:

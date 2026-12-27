@@ -160,7 +160,14 @@ func validateModificationSpec(request *appv1.ModificationRequest) error {
 	if spec.SessionRef.Namespace == "" || spec.SessionRef.Name == "" || spec.SessionRef.UID == "" {
 		return fmt.Errorf("a modification request names its session by namespace, name and UID")
 	}
-	if spec.GroupRef.Namespace == "" || spec.GroupRef.Name == "" || spec.GroupRef.Cluster == "" || spec.GroupRef.UID == "" {
+	if spec.GroupRef == (appv1.GroupRef{}) {
+		if spec.Target.Kind != "Deployment" || (spec.Operation.Tool != appv1.ToolRequestCreateDeployment && spec.Operation.Tool != appv1.ToolRequestDeleteWorkload) {
+			return fmt.Errorf("a request outside a resource group may only create or delete a Deployment")
+		}
+		if request.Status.DefaultApproval != nil {
+			return fmt.Errorf("a request outside a resource group requires human approval")
+		}
+	} else if spec.GroupRef.Namespace == "" || spec.GroupRef.Name == "" || spec.GroupRef.Cluster == "" || spec.GroupRef.UID == "" {
 		return fmt.Errorf("a modification request names its group by namespace, name, cluster and UID")
 	}
 	if err := modification.ValidateStored(spec.Target, spec.Operation, request.Name); err != nil {
@@ -210,6 +217,23 @@ func validateModificationPreview(request *appv1.ModificationRequest) error {
 	changes := preview.Changes
 	op := request.Spec.Operation
 	switch op.Tool {
+	case appv1.ToolRequestCreateDeployment:
+		if request.Status.DefaultApproval != nil {
+			return fmt.Errorf("creating a Deployment requires human approval")
+		}
+		target := request.Spec.Target
+		object, err := modification.DeploymentForCreate(op, target)
+		if err != nil {
+			return err
+		}
+		expected, err := modification.BuildPreview(op.Tool, op, target, object, request.Name)
+		if err != nil {
+			return err
+		}
+		expected.SnapshotRef = preview.SnapshotRef
+		if !reflect.DeepEqual(expected, preview) {
+			return fmt.Errorf("the creation preview must match the generated Deployment")
+		}
 	case appv1.ToolRequestScaleWorkload:
 		if len(changes) != 1 || changes[0].Field != "spec.replicas" {
 			return fmt.Errorf("a scale preview carries exactly the spec.replicas change")

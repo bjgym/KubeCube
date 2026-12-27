@@ -144,6 +144,7 @@ var classOf = map[appv1.ToolName]Class{
 	appv1.ToolRequestSetContainerImage: ClassSubmit,
 	appv1.ToolRequestRestartWorkload:   ClassSubmit,
 	appv1.ToolRequestDeleteWorkload:    ClassSubmit,
+	appv1.ToolRequestCreateDeployment:  ClassSubmit,
 
 	// The group's isolated agent environment. A session capability: the
 	// environment's composite record is not a group member (its anchor joins a

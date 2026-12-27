@@ -1145,7 +1145,13 @@ func (h *Handler) decidePermissionRequest(c *gin.Context, approve bool) {
 			}
 		}
 
-		latest.Status.Approvals = append(latest.Status.Approvals, appv1.ApprovalRecord{User: user, At: metav1.Now()})
+		// The controller may still be processing the timer. Recheck against
+		// the latest record on every conflict retry before writing the ledger.
+		at := metav1.Now()
+		if deadline := requestregistry.PermissionRequestDeadline(latest); deadline != nil && !at.Time.Before(*deadline) {
+			return &decisionConflict{reason: "the permission request has expired"}
+		}
+		latest.Status.Approvals = append(latest.Status.Approvals, appv1.ApprovalRecord{User: user, At: at})
 		if approve {
 			latest.Status.Requester = requester
 		} else {
