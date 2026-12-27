@@ -1,6 +1,8 @@
 # v1.9.3
 
 ## Fix
+- Exclude Secrets from resource group counts using the same discovery rules as
+  the member list. Existing groups refresh on the next controller reconciliation.
 - Report tenant and project session boundaries and the metadata baseline in
   `list_permissions`. Read-only sessions with the Kubernetes capability and
   selected get or list tools can read basic Pod, Service and Deployment

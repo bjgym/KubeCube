@@ -32,11 +32,31 @@ package resourcegroup
 import (
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
+
+func TestListableMemberResource(t *testing.T) {
+	for _, tt := range []struct {
+		name, kind string
+		verbs      metav1.Verbs
+		want       bool
+	}{
+		{"pods", "Pod", metav1.Verbs{"get", "list"}, true},
+		{"pods/log", "Pod", metav1.Verbs{"list"}, false},
+		{"secrets", "Secret", metav1.Verbs{"list"}, false},
+		{"events", "Event", metav1.Verbs{"list"}, false},
+		{"bindings", "Binding", metav1.Verbs{"create"}, false},
+	} {
+		resource := metav1.APIResource{Name: tt.name, Kind: tt.kind, Verbs: tt.verbs}
+		if got := ListableMemberResource(resource); got != tt.want {
+			t.Errorf("ListableMemberResource(%s) = %t, want %t", tt.name, got, tt.want)
+		}
+	}
+}
 
 func labelled(apiVersion, kind, namespace, name, uid string) *unstructured.Unstructured {
 	return obj(apiVersion, kind, namespace, name, map[string]string{Label: uid})

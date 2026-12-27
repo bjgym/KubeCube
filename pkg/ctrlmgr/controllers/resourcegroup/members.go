@@ -32,25 +32,22 @@ package resourcegroup
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/clog"
+	rg "github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
-// MemberLister reads every object of one namespace from one cluster.
+// MemberLister reads eligible objects of one namespace from one cluster.
 //
-// It returns the whole namespace rather than the labelled objects, because the
-// membership is not only what carries the label: an object a declared member
-// owns is reached through its ownerReference chain, and those children (a
-// ReplicaSet, a Pod) cannot be labelled by whoever created their owner.
+// It includes unlabelled objects so the inventory can follow ownerReferences
+// from a declared member to its children, such as ReplicaSets and Pods.
 //
 // It is an interface because the pivot's own client cannot read a member
 // cluster, and because a unit test supplies the objects directly instead of
@@ -66,7 +63,7 @@ type ClusterLister struct {
 	Clients clients.Clients
 }
 
-// List returns every object of one namespace of one cluster.
+// List returns objects eligible for the group's membership inventory.
 func (l ClusterLister) List(ctx context.Context, cluster, namespace string) ([]*unstructured.Unstructured, error) {
 	if l.Clients == nil {
 		return nil, fmt.Errorf("no client set is configured")
@@ -108,7 +105,7 @@ func (l ClusterLister) List(ctx context.Context, cluster, namespace string) ([]*
 			continue
 		}
 		for _, resource := range list.APIResources {
-			if !listable(resource) {
+			if !rg.ListableMemberResource(resource) {
 				continue
 			}
 
@@ -134,22 +131,4 @@ func (l ClusterLister) List(ctx context.Context, cluster, namespace string) ([]*
 		return nil, fmt.Errorf("cannot list any resource of namespace %q in cluster %q: %w", namespace, cluster, lastErr)
 	}
 	return objects, nil
-}
-
-// listable reports whether a resource can be listed as an object.
-func listable(resource metav1.APIResource) bool {
-	// A name with a slash is a subresource (pods/log), not an object of its own.
-	if strings.Contains(resource.Name, "/") {
-		return false
-	}
-	// Events are neither members nor owners, and a busy namespace holds many.
-	if resource.Kind == "Event" {
-		return false
-	}
-	for _, verb := range resource.Verbs {
-		if verb == "list" {
-			return true
-		}
-	}
-	return false
 }

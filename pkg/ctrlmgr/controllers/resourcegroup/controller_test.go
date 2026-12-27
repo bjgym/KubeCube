@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -50,6 +51,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	clusterclient "github.com/kubecube-io/kubecube/pkg/multicluster/client"
 	rg "github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -158,6 +160,48 @@ func readGroup(t *testing.T, c client.Client) *appv1.ResourceGroup {
 		t.Fatalf("cannot read the group back: %v", err)
 	}
 	return group
+}
+
+type inventoryCluster struct {
+	clusterclient.Client
+	direct client.Client
+}
+
+func (c inventoryCluster) Kubernetes(string) clusterclient.Client { return c }
+func (c inventoryCluster) Direct() client.Client                  { return c.direct }
+func (c inventoryCluster) CacheDiscovery() discovery.CachedDiscoveryInterface {
+	return inventoryDiscovery{}
+}
+
+type inventoryDiscovery struct {
+	discovery.CachedDiscoveryInterface
+}
+
+func (inventoryDiscovery) ServerPreferredNamespacedResources() ([]*metav1.APIResourceList, error) {
+	return []*metav1.APIResourceList{
+		{GroupVersion: "app.kubecube.io/v1", APIResources: []metav1.APIResource{
+			{Name: "agentenvironments", Kind: "AgentEnvironment", Verbs: metav1.Verbs{"list"}},
+		}},
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "configmaps", Kind: "ConfigMap", Verbs: metav1.Verbs{"list"}},
+			{Name: "secrets", Kind: "Secret", Verbs: metav1.Verbs{"list"}},
+			{Name: "events", Kind: "Event", Verbs: metav1.Verbs{"list"}},
+		}},
+	}, nil
+}
+
+func TestReconcileCountsOnlyInventoryResources(t *testing.T) {
+	env := anchor("env", "env-uid", "default")
+	child := func(kind, name string) *unstructured.Unstructured {
+		return owned("v1", kind, name, name+"-uid", env.GetAPIVersion(), env.GetKind(), env.GetName(), string(env.GetUID()))
+	}
+	direct := fake.NewClientBuilder().WithObjects(env, child("ConfigMap", "settings"),
+		child("Secret", "one"), child("Secret", "two"), child("Secret", "three"), child("Event", "started")).Build()
+	r, store, _ := newReconciler(t, ClusterLister{Clients: inventoryCluster{direct: direct}})
+	mustReconcile(t, r)
+	if got := readGroup(t, store).Status.Members; got.Declared != 1 || got.Derived != 1 {
+		t.Fatalf("members = %+v, want the environment and only its ConfigMap", got)
+	}
 }
 
 // A declared member and the two objects it owns through its owner chain are the

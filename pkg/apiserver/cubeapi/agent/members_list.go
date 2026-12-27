@@ -33,7 +33,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,7 +41,6 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
-	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	rg "github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -182,12 +180,7 @@ func readMemberObjects(ctx context.Context, group *appv1.ResourceGroup, user str
 			continue
 		}
 		for _, resource := range resourceList.APIResources {
-			if strings.Contains(resource.Name, "/") || !lists(resource.Verbs) {
-				continue
-			}
-			// A Secret's contents are never part of a group's membership view,
-			// and an Event is a record about an object rather than one.
-			if resource.Kind == "Secret" || resource.Kind == "Event" {
+			if !rg.ListableMemberResource(resource) {
 				continue
 			}
 
@@ -219,7 +212,3 @@ func readMemberObjects(ctx context.Context, group *appv1.ResourceGroup, user str
 
 	return objects, nil
 }
-
-// The resourcegroup import carries the membership classes; the blank reference
-// keeps the alias meaningful until a second use lands.
-var _ = resourcegroup.ClassDerived

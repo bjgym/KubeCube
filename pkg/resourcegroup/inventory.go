@@ -30,8 +30,26 @@ SOFTWARE.
 package resourcegroup
 
 import (
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
+
+// ListableMemberResource keeps the controller and member views on the same
+// discovery rules. Skip Secrets before fetching any data. Events describe
+// objects and subresources expose operations on them, so neither is a member.
+func ListableMemberResource(resource metav1.APIResource) bool {
+	if resource.Kind == "Secret" || resource.Kind == "Event" || strings.Contains(resource.Name, "/") {
+		return false
+	}
+	for _, verb := range resource.Verbs {
+		if verb == "list" {
+			return true
+		}
+	}
+	return false
+}
 
 // Inventory is what one group holds, as the platform observed it.
 type Inventory struct {

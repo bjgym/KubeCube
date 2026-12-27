@@ -33,7 +33,6 @@ import (
 	"context"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
@@ -274,10 +273,7 @@ func candidateResourcesFor(resourceLists []*metav1.APIResourceList, group *appv1
 			continue
 		}
 		for _, resource := range resourceList.APIResources {
-			if strings.Contains(resource.Name, "/") || !lists(resource.Verbs) {
-				continue
-			}
-			if resource.Kind == "Secret" || resource.Kind == "Event" {
+			if !resourcegroup.ListableMemberResource(resource) {
 				continue
 			}
 			gk := schema.GroupKind{Group: groupVersion.Group, Kind: resource.Kind}

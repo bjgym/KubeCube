@@ -437,12 +437,7 @@ func listGroupObjects(ctx context.Context, session appv1.AgentSession) ([]*unstr
 			continue
 		}
 		for _, resource := range resourceList.APIResources {
-			if strings.Contains(resource.Name, "/") || !lists(resource.Verbs) {
-				continue
-			}
-			// A Secret's contents are not part of what an agent may see, and an
-			// Event is a record about an object rather than a member of a group.
-			if resource.Kind == "Secret" || resource.Kind == "Event" {
+			if !resourcegroup.ListableMemberResource(resource) {
 				continue
 			}
 
@@ -466,16 +461,6 @@ func listGroupObjects(ctx context.Context, session appv1.AgentSession) ([]*unstr
 	}
 
 	return objects, nil
-}
-
-// lists reports whether a kind can be listed.
-func lists(verbs []string) bool {
-	for _, verb := range verbs {
-		if verb == "list" {
-			return true
-		}
-	}
-	return false
 }
 
 // describeGroup answers what the session's group is and what the session may do
