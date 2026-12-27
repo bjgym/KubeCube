@@ -46,8 +46,8 @@ fi
 
 K8S_API="$1"
 
-REPO_ROOT=$(git rev-parse --show-toplevel)
-cd "${REPO_ROOT}"
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
+cd "${REPO_ROOT}" || exit 1
 
 # The chart is the only source of the platform's manifests.
 #
