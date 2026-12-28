@@ -204,6 +204,22 @@ func callEnvironmentTool(c *gin.Context) {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
 	}
+	// A tool that writes inside the environment is a side effect on a group
+	// resource, so it passes the same approval predicate as the direct writers
+	// (Pod exec, apply, delete): session rules, guardrails and operation limits
+	// answer it, and an Auto rule still leaves a ModificationRequest when the
+	// limits demand one. A read-only environment tool is not a write.
+	if mcp.EnvironmentToolWritesState(tool) {
+		approved, reason, err := environmentWriteApproval(c.Request.Context(), &session, group.Spec.Cluster, decision.Capability, decision.Target)
+		if err != nil {
+			directDecisionError(c, err)
+			return
+		}
+		if !approved {
+			refuseDirectWrite(c, reason)
+			return
+		}
+	}
 	capabilities := make([]string, 0, len(mcp.EffectiveEnvironmentCapabilities(&session, group)))
 	for _, capability := range mcp.EffectiveEnvironmentCapabilities(&session, group) {
 		capabilities = append(capabilities, string(capability))
@@ -212,6 +228,35 @@ func callEnvironmentTool(c *gin.Context) {
 		GroupUID: facts.Scope.Ref.UID, EnvironmentID: decision.Target.EnvironmentID, AnchorUID: decision.Target.AnchorUID, Tool: tool, Capability: string(decision.Capability), Capabilities: capabilities,
 	}
 	forwardEnvironmentCall(c, &session, group, decision, claims, forwarded)
+}
+
+// environmentWriteApproval applies the direct writers' approval predicate to one
+// environment side effect. It reads the session's approval rules, the
+// administrator guardrails and the group's operation limits through the shared
+// path, so an environment write cannot take a flow of its own.
+//
+// The target is the environment anchor the caller actually resolved from the
+// member cluster: its UID, name, namespace and labels are the live ones, and no
+// label or membership fact is invented here. The object itself is left unread,
+// so a dynamic selection that needs the target's labels is refused by the shared
+// selection check rather than assumed to match.
+func environmentWriteApproval(ctx context.Context, session *appv1.AgentSession, cluster string, capability appv1.EnvironmentCapability, target mcp.EnvironmentTarget) (bool, string, error) {
+	operation, ok := scope.ApprovalOperationForEnvironmentCapability(capability)
+	if !ok {
+		// A capability with no approval operation is a read or a state the
+		// platform does not gate; the environment decision already allowed it.
+		return true, "", nil
+	}
+	return directWriteDecision(ctx, session, ModificationImpact{
+		Operation:  operation,
+		Cluster:    cluster,
+		APIVersion: appv1.GroupVersion.Group + "/" + appv1.GroupVersion.Version,
+		Kind:       resourcegroup.AnchorKind,
+		Namespace:  target.Namespace,
+		Name:       target.Name,
+		UID:        target.AnchorUID,
+		Exists:     true,
+	})
 }
 
 // Both kinds of authorization share one short-lived grant and one cancellation path.

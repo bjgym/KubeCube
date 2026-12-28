@@ -187,6 +187,43 @@ func modTestDeploymentIn(namespace, name string, replicas int32) *appsv1.Deploym
 	}
 }
 
+func modTestApprovalSessionRef() appv1.ObjectRef {
+	return appv1.ObjectRef{Namespace: modTestNamespace, Name: "sess-1", UID: modTestSessionUID}
+}
+
+func modTestResourceRule(action appv1.ApprovalAction, name, uid string, operations ...appv1.ApprovalOperation) appv1.ResourceApprovalRule {
+	return appv1.ResourceApprovalRule{
+		Cluster: testCluster, APIVersion: "apps/v1", Kind: "Deployment", Namespace: modTestNamespace,
+		Name: name, UID: uid, Operations: operations, Action: action,
+	}
+}
+
+func modTestResourceApproval(action appv1.ApprovalAction, name, uid string, operations ...appv1.ApprovalOperation) *appv1.SessionApproval {
+	return &appv1.SessionApproval{ResourceRules: []appv1.ResourceApprovalRule{
+		modTestResourceRule(action, name, uid, operations...),
+	}}
+}
+
+// modTestSetSessionApproval updates the stored session and the in-memory
+// object the agent middleware carries, mirroring an owner's edit of a live
+// session's spec.approval.
+func modTestSetSessionApproval(t *testing.T, session *appv1.AgentSession, approval *appv1.SessionApproval) {
+	t.Helper()
+	session.Spec.Approval = approval
+	cli, err := pivot()
+	if err != nil {
+		t.Fatalf("pivot: %v", err)
+	}
+	stored := &appv1.AgentSession{}
+	if err := cli.Direct().Get(context.Background(), clientKey(session.Namespace, session.Name), stored); err != nil {
+		t.Fatalf("reading seeded session: %v", err)
+	}
+	stored.Spec.Approval = approval
+	if err := cli.Direct().Update(context.Background(), stored); err != nil {
+		t.Fatalf("updating seeded session approval: %v", err)
+	}
+}
+
 func modTestPlatform(t *testing.T, environment appv1.Environment, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
 	return modTestPlatformWithTarget(t, environment, modTestDeploymentIn(modTestNamespace, "web", 2), extraPivot, extraMember)
@@ -201,12 +238,12 @@ func modTestPlatformWithTarget(t *testing.T, environment appv1.Environment, targ
 }
 
 // modTestPlatformWithApproval seeds a ready sandbox session carrying the given
-// embedded modification-approval policy. There is no standalone session policy
-// object: the policy travels with the session.
-func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, approval *appv1.SessionModificationApproval, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
+// spec.approval rules. There is no standalone session policy object: the rules
+// travel with the session.
+func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, approval *appv1.SessionApproval, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
 	session := modTestSession()
-	session.Spec.ModificationApproval = approval
+	session.Spec.Approval = approval
 	return modTestPlatformWithSession(t, environment, target, session, extraPivot, extraMember)
 }
 
@@ -821,6 +858,37 @@ func TestModificationSubmissionRefusesKindTheGroupDenies(t *testing.T) {
 		if request.Spec.SessionRef.Name != "" {
 			t.Errorf("the refused submission created the modification request %s", request.Name)
 		}
+	}
+}
+
+// A session that turned the sandbox off but states its own resource-group scope
+// and holds the Kubernetes capability may still submit a typed modification. The
+// scope alone does not authorize the object: the target must really be a declared
+// member of that group, which is what refuses an outside object.
+func TestExplicitGroupSessionWithoutSandboxSubmitsOnlyGroupMembers(t *testing.T) {
+	session := modTestSession()
+	session.Spec.Mode = appv1.SessionModeReadOnly
+	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
+	session.Spec.Scope = &appv1.SessionScope{
+		Kind: appv1.SessionScopeKindResourceGroup,
+		Ref:  appv1.ScopeRef{Name: testGroupName, UID: testGroupUID, Cluster: testCluster, Namespace: modTestNamespace},
+	}
+	_, session = modTestPlatformWithSession(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, nil,
+		[]client.Object{modTestDeploymentIn(modTestNamespace, "stranger", 1)})
+	withModificationRBAC(t, func(string, string, string, string) bool { return true })
+
+	submitted := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale, scaleBody("explicit-group-ok", 3))
+	if submitted.Code != http.StatusAccepted {
+		t.Fatalf("explicit group submission = %d, want 202: %s", submitted.Code, submitted.Body.String())
+	}
+
+	// The same session scope pointed at an object the group does not declare is
+	// refused before any rule resolves.
+	outside := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale,
+		fmt.Sprintf(`{"namespace":%q,"apiVersion":"apps/v1","kind":"Deployment","name":"stranger","replicas":2,"reason":"outside the group","idempotencyKey":"explicit-group-outside"}`, modTestNamespace))
+	if outside.Code != http.StatusForbidden {
+		t.Fatalf("outside-group submission = %d, want 403: %s", outside.Code, outside.Body.String())
 	}
 }
 

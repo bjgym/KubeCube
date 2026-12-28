@@ -222,22 +222,17 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 		return nil, err
 	}
 	owner := session.Spec.Owner.User
-	resolution := modification.ResolvePolicies(policies, modification.SessionPolicyOf(session), modification.PolicyMatch{
+	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
 		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
-	if resolution.Reject {
-		reason := "an administrator modification policy rejects this operation"
-		if resolution.RejectedBy != nil {
-			reason = fmt.Sprintf("rejected by modification approval policy %s/%s", resolution.RejectedBy.Namespace, resolution.RejectedBy.Name)
-		}
-		return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: reason, Source: "policy", Resolution: resolution}, nil
-	}
-
+	// An administrator's default action is the inherited default, not a
+	// prohibition above the session: a session that may write this target and
+	// states an explicit rule for it may relax a Reject, because the owner
+	// decided for their own session. The tool catalogue, the group ceilings,
+	// the forced change request, the scope and the live RBAC below stay hard
+	// constraints no session rule can lift.
 	sessionForbidden := false
 	if modification.IsRequestTool(tool) && !modification.AllowedTool(tool, resolution) {
-		sessionForbidden = true
-	}
-	if session.Spec.ModificationApproval != nil && session.Spec.ModificationApproval.DefaultAction == appv1.ModificationPolicyDefaultActionReject {
 		sessionForbidden = true
 	}
 
@@ -254,12 +249,16 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	// generic spelling, which only the legacy apply rule covers.
 	operation = modification.ResolveApplyOperation(operation, impact.Exists)
 
+	inheritedDefault := appv1.ApprovalActionManual
+	if resolution.Reject {
+		inheritedDefault = appv1.ApprovalActionDeny
+	}
 	constraints := modification.ApprovalConstraints{
 		SessionForbidden: sessionForbidden,
 		GroupLimits:      groupLimits,
 		ForceChange:      impact.Incomplete,
 		Session:          effectiveSessionApproval(session),
-		Default:          appv1.ApprovalActionManual,
+		Default:          inheritedDefault,
 	}
 	decision := modification.DecideApproval(constraints, modification.ApprovalTarget{
 		Cluster:    cluster,
@@ -277,11 +276,13 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 		Resolution: resolution,
 	}
 
-	// A standing member grant is bound to the object instance, to declared
-	// group membership and to the owner's live RBAC. resolveDefaultApproval
-	// checks all three, so its check is the auto-approval's live re-check. It
-	// also runs when a name-matched grant became stale by UID: that is a
-	// refusal, never a silent fallback to manual approval.
+	// An auto approval is a standing authorization, never a substitute for live
+	// facts. Whether it came from an explicit session rule or from the session's
+	// own default action, resolveDefaultApproval pins it to the submitted
+	// target (group cluster, declared membership and UID) and re-checks the
+	// owner's live RBAC for this exact operation; a target that no longer
+	// satisfies those facts is refused rather than silently downgraded to
+	// manual approval.
 	if tenantDeploymentTool(session, tool) && (decision.Action == appv1.ApprovalActionAuto || decision.Action == appv1.ApprovalActionManual) {
 		result.Action = appv1.ApprovalActionManual
 		result.Source = "tenant-deployment"
@@ -289,33 +290,45 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 		return result, nil
 	}
 	checkedDefaultApproval := false
-	if modification.IsRequestTool(tool) && (decision.Action == appv1.ApprovalActionAuto || decision.Action == appv1.ApprovalActionManual) {
-		if candidate, ok := modification.DefaultApprovalFor(tool, target, resolution); ok &&
-			(decision.Action == appv1.ApprovalActionAuto || candidate.Member.UID != target.UID) {
-			object := impact.Object
-			if object == nil {
-				object, err = resolveModificationTarget(ctx, cluster, &target)
-				if err != nil {
-					return nil, fmt.Errorf("reading the default-approved target: %w", err)
-				}
-			}
-			match, err := resolveDefaultApproval(ctx, session, tool, &target, object, resolution, impact.ReviewRequest)
+	groupRequest := impact.ReviewRequest && effective.Kind == appv1.SessionScopeKindResourceGroup
+	// Auto checks live membership in resolveDefaultApproval. A manual request
+	// outside the sandbox needs the same check on submission and consent.
+	if groupRequest && !session.WantsSandbox() && decision.Action == appv1.ApprovalActionManual {
+		member, err := objectIsGroupMember(ctx, cluster, session.Spec.GroupRef.UID, impact.Object)
+		if err != nil {
+			return nil, fmt.Errorf("checking the submitted target's group membership: %w", err)
+		}
+		if !member {
+			return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Source: "group", Reason: "the target is not a declared member of this session's resource group"}, nil
+		}
+	}
+	if modification.IsRequestTool(tool) && decision.Action == appv1.ApprovalActionAuto && groupRequest {
+		object := impact.Object
+		if object == nil {
+			object, err = resolveModificationTarget(ctx, cluster, &target)
 			if err != nil {
-				status := 0
-				var failure *modificationFailure
-				if errors.As(err, &failure) {
-					status = failure.code
-				}
-				return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: modificationFailureReason(err), Source: "default-approval", Status: status, Resolution: resolution}, nil
+				return nil, fmt.Errorf("reading the auto-approved target: %w", err)
 			}
-			if match != nil && decision.Action == appv1.ApprovalActionAuto {
-				result.DefaultApproval = match
-				checkedDefaultApproval = true
-			} else if match == nil && decision.Action == appv1.ApprovalActionAuto {
-				result.Action = appv1.ApprovalActionManual
-				result.Reason = fmt.Sprintf("the standing grant for %s %s/%s no longer applies", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
-				result.Source = "default-approval"
+		}
+		match, err := resolveDefaultApproval(ctx, session, tool, &target, object, impact.ReviewRequest)
+		if err != nil {
+			status := 0
+			var failure *modificationFailure
+			if errors.As(err, &failure) {
+				status = failure.code
 			}
+			return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: modificationFailureReason(err), Source: "default-approval", Status: status, Resolution: resolution}, nil
+		}
+		if match != nil {
+			result.DefaultApproval = match
+			checkedDefaultApproval = true
+		} else {
+			// The live facts no longer support automatic execution. The
+			// submission may still proceed as a request needing a person, but
+			// never as an auto approval.
+			result.Action = appv1.ApprovalActionManual
+			result.Source = "default-approval"
+			result.Reason = fmt.Sprintf("the auto approval for %s %s/%s no longer holds live authority", target.Kind, target.Namespace, target.Name)
 		}
 	}
 	if result.Action != appv1.ApprovalActionAuto || checkedDefaultApproval {
@@ -324,7 +337,9 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 
 	// Auto approval from a session kind/resource rule or a direct-writer rule
 	// is a standing authorization, not a substitute for live RBAC. The owner
-	// is re-checked at the moment the write would happen.
+	// is re-checked at the moment the write would happen. An auto approval that
+	// already passed the target and membership checks above fell through here
+	// only when it was not a request tool.
 	allowed, err := authorizeModificationImpactRBAC(ctx, cluster, owner, impact, tool)
 	if err != nil {
 		return nil, fmt.Errorf("checking the session owner's live RBAC: %w", err)

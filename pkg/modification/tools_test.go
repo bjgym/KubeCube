@@ -185,15 +185,6 @@ func TestCreateDeploymentValidationAndPolicy(t *testing.T) {
 		NormalizeOperation(string(op.Tool)) != string(operation) {
 		t.Errorf("unexpected approval operation: %q", operation)
 	}
-	member := appv1.ModificationDefaultApproval{Cluster: target.Cluster, Kind: target.Kind, Namespace: target.Namespace,
-		Name: target.Name, UID: target.UID, Tools: []appv1.ToolName{op.Tool}}
-	if err := validateDefaultApprovedMembers("", nil, []appv1.ModificationDefaultApproval{member}, true); err == nil {
-		t.Fatal("creation must not be eligible for standing approval")
-	}
-	resolution := PolicyResolution{DefaultApprovals: []ResolvedDefaultApproval{{Member: member}}}
-	if _, found := DefaultApprovalFor(op.Tool, target, resolution); found {
-		t.Fatal("a stale standing approval cannot approve a new Deployment")
-	}
 }
 
 func decodePatch(t *testing.T, raw []byte) []map[string]interface{} {

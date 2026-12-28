@@ -147,6 +147,14 @@ func environmentToolTier(tool string) Tier {
 	return TierEnvironmentWrite
 }
 
+// EnvironmentToolWritesState reports whether one environment tool changes the
+// environment rather than only observing it. It is the same classification the
+// catalogue's tier uses, exported so the platform's approval gate and the tool
+// listing cannot disagree about which calls are side effects.
+func EnvironmentToolWritesState(tool string) bool {
+	return environmentToolTier(tool) == TierEnvironmentWrite
+}
+
 // environmentToolCatalogue is the family's schema table. It carries no tier:
 // EnvironmentTools derives each tier from the tool's own name, so the
 // classification cannot drift from the schema beside it.

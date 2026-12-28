@@ -56,6 +56,20 @@ func tenantDeploymentTool(s *appv1.AgentSession, tool appv1.ToolName) bool {
 		(tool == appv1.ToolRequestCreateDeployment || tool == appv1.ToolRequestDeleteWorkload)
 }
 
+// An explicit resource-group scope bound to the session's own declared group
+// lets a session submit typed operations without the sandbox mode when it holds
+// the Kubernetes capability. The scope only says which group the session works
+// on; the decision entry still requires the target to be a real declared member.
+func explicitGroupRequestSession(s *appv1.AgentSession) bool {
+	if s == nil {
+		return false
+	}
+	scope, explicit := s.EffectiveScope()
+	return explicit && scope.Kind == appv1.SessionScopeKindResourceGroup &&
+		s.Spec.GroupRef.UID != "" && s.Spec.GroupRef.UID == scope.Ref.UID &&
+		sessionHasCapability(s.Spec.Capabilities, permscope.CapabilityKubernetes)
+}
+
 func checkTenantDeploymentScope(ctx context.Context, s *appv1.AgentSession, t appv1.ModificationTarget) error {
 	if t.APIVersion != "apps/v1" || t.Kind != "Deployment" || t.Cluster == "" || t.Cluster != sessionScopeCluster(s) {
 		return modFail(http.StatusForbidden, "a tenant request must name an apps/v1 Deployment in the session cluster")
@@ -129,7 +143,8 @@ func reviewedModificationObject(ctx context.Context, r *appv1.ModificationReques
 		if err := checkTenantDeploymentScope(ctx, s, t); err != nil {
 			return nil, err
 		}
-	} else if !s.WantsSandbox() || tool == appv1.ToolRequestCreateDeployment || s.Spec.GroupRef.UID == "" {
+	} else if tool == appv1.ToolRequestCreateDeployment ||
+		(!s.WantsSandbox() && !explicitGroupRequestSession(s)) || s.Spec.GroupRef.UID == "" {
 		return nil, fmt.Errorf("the session no longer supports this modification")
 	}
 	ns, err := readMemberNamespace(ctx, t.Cluster, t.Namespace)

@@ -48,7 +48,6 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
-	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -419,8 +418,8 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 			return nil, false
 		}
 	}
-	if !modification.SessionApprovalIsEmpty(requested.Spec.ModificationApproval) {
-		fail(c, http.StatusBadRequest, "a tenant or project session uses spec.approval, not the legacy modificationApproval field")
+	if err := validateSessionApprovalShape(requested.Spec.Approval); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return nil, false
 	}
 
@@ -640,7 +639,6 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 			Tools:                   tools,
 			Approval:                requested.Spec.Approval.DeepCopy(),
 			TTL:                     sessionTTL,
-			ModificationApproval:    requested.Spec.ModificationApproval.DeepCopy(),
 		},
 	}
 	if !grain {

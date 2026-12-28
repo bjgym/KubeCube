@@ -32,8 +32,8 @@ package v1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // ModificationPolicyScope is the scope an administrator guardrail governs.
-// Session policies are not standalone objects: they live on the AgentSession
-// itself (SessionModificationApproval) and are managed by its owner.
+// Session approval is not a standalone object: it lives on the AgentSession
+// itself (spec.approval) and is managed by its owner.
 // +kubebuilder:validation:Enum=tenant;project;platform
 type ModificationPolicyScope string
 
@@ -45,9 +45,8 @@ const (
 
 // ModificationPolicyDefaultAction is what happens when nobody explicitly acts.
 // "Manual" still means deny by inaction; "Reject" makes that denial immediate
-// and records the policy identity. A session's embedded policy may additionally
-// list default-approved members, whose matching requests execute once as the
-// owner.
+// and records the policy identity. A session's own approval rules sit above
+// this inherited default and may relax it.
 // +kubebuilder:validation:Enum=Manual;Reject
 type ModificationPolicyDefaultAction string
 
@@ -56,63 +55,11 @@ const (
 	ModificationPolicyDefaultActionReject ModificationPolicyDefaultAction = "Reject"
 )
 
-// ModificationDefaultApproval is one declared group member an owner has
-// pre-approved for specific modification tools in one session. The UID binds
-// the approval to the object instance; a replacement object needs a new grant.
-type ModificationDefaultApproval struct {
-	// Cluster is the member cluster the target lives in.
-	Cluster string `json:"cluster"`
-
-	// Namespace is the target's namespace.
-	Namespace string `json:"namespace"`
-
-	// Kind is the target's workload kind.
-	Kind string `json:"kind"`
-
-	// Name is the target's name.
-	Name string `json:"name"`
-
-	// UID is the target object's UID.
-	UID string `json:"uid"`
-
-	// Tools are the request-only modification tools this member is
-	// default-approved for.
-	Tools []ToolName `json:"tools"`
-}
-
-// SessionModificationApproval is the modification-approval policy a session
-// owner configures on one AgentSession (spec.modificationApproval). It travels
-// with that session: creating a session may configure it, a clone/rebuild
-// copies it, and deleting the session removes it. It is the only policy that
-// may pre-approve declared group members; administrator guardrails still win.
-type SessionModificationApproval struct {
-	// DefaultAction is Manual or Reject. An omitted value is treated as Manual,
-	// which already denies by inaction.
-	// +optional
-	DefaultAction ModificationPolicyDefaultAction `json:"defaultAction,omitempty"`
-
-	// DecisionTimeout shortens the absolute decision deadline for covered
-	// requests. It can never lengthen the platform maximum.
-	// +optional
-	DecisionTimeout *metav1.Duration `json:"decisionTimeout,omitempty"`
-
-	// AllowedTools intersects the request-tool catalogue for this session's
-	// covered requests. An empty list means no additional restriction.
-	// +optional
-	AllowedTools []ToolName `json:"allowedTools,omitempty"`
-
-	// DefaultApprovedMembers are declared group members whose matching
-	// modification requests skip human approval and execute once as the session
-	// owner. A policy with DefaultAction Reject cannot also list them.
-	// +optional
-	DefaultApprovedMembers []ModificationDefaultApproval `json:"defaultApprovedMembers,omitempty"`
-}
-
 // ModificationApprovalPolicySpec is an administrator guardrail for modification
-// requests. Guardrails only restrict; applicable policies combine
-// conservatively: Reject wins, allowed tools intersect and the shortest
-// timeout wins. They cannot pre-approve members or override a session's
-// embedded policy in the permissive direction.
+// requests. Applicable guardrails combine conservatively: the shortest decision
+// timeout wins and allowed tools intersect. A session's own explicit rules sit
+// above this inherited default, so an owner with live authority over the target
+// may relax a default action, never the tool catalogue or the live checks.
 type ModificationApprovalPolicySpec struct {
 	// Scope is the level at which this policy applies.
 	Scope ModificationPolicyScope `json:"scope"`

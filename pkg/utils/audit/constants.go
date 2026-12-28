@@ -99,7 +99,7 @@ var (
 	RotateAgentSession = &EventInfo{"AgentSession.Rotate", "AgentSession.Rotate", "agentsession"}
 	RevokeAgentSession = &EventInfo{"AgentSession.Revoke", "AgentSession.Revoke", "agentsession"}
 	// AgentSession modification-approval policy events. A session policy is
-	// stored on the AgentSession itself (spec.modificationApproval); these
+	// stored on the AgentSession itself (spec.approval); these
 	// records name the session's namespace, name and UID alongside the spec.
 	CreateAgentSessionModificationApproval = &EventInfo{"AgentSession.CreateModificationApproval", "AgentSession.CreateModificationApproval", "agentsession"}
 	UpdateAgentSessionModificationApproval = &EventInfo{"AgentSession.UpdateModificationApproval", "AgentSession.UpdateModificationApproval", "agentsession"}

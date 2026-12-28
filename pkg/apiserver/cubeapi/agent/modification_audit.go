@@ -516,39 +516,32 @@ func auditPolicyMutation(c *gin.Context, event *auditutils.EventInfo, caller, ac
 	auditutils.SetChain(c, auditutils.Chain{Decision: decision, Result: result})
 }
 
-// sessionPolicyAudit is the structured record of a session's embedded
-// modification-approval policy change. The policy is part of the session, so
-// the record names the session itself; the spec is configuration, not Secret
-// content, and can be reconstructed from the audit trail.
+// sessionPolicyAudit is the structured record of a session approval-policy
+// change. The policy is part of the session's `spec.approval`, so the record
+// names the session itself; the block is configuration, not Secret content, and
+// can be reconstructed from the audit trail.
 type sessionPolicyAudit struct {
-	Event            string                             `json:"event"`
-	Actor            string                             `json:"actor,omitempty"`
-	SessionNamespace string                             `json:"sessionNamespace,omitempty"`
-	SessionName      string                             `json:"sessionName,omitempty"`
-	SessionUID       string                             `json:"sessionUID,omitempty"`
-	Owner            string                             `json:"owner,omitempty"`
-	Spec             *appv1.SessionModificationApproval `json:"spec,omitempty"`
-	// Approval is the session's unified approval block when a PATCH changed it.
-	Approval *appv1.SessionApproval `json:"approval,omitempty"`
-	Outcome  string                 `json:"outcome,omitempty"`
-	Reason   string                 `json:"reason,omitempty"`
+	Event            string                 `json:"event"`
+	Actor            string                 `json:"actor,omitempty"`
+	SessionNamespace string                 `json:"sessionNamespace,omitempty"`
+	SessionName      string                 `json:"sessionName,omitempty"`
+	SessionUID       string                 `json:"sessionUID,omitempty"`
+	Owner            string                 `json:"owner,omitempty"`
+	Approval         *appv1.SessionApproval `json:"approval,omitempty"`
+	Outcome          string                 `json:"outcome,omitempty"`
+	Reason           string                 `json:"reason,omitempty"`
 }
 
-// auditSessionApprovalMutation records a create/update/clear of the policy
-// embedded in one session, or a refused attempt. The session supplied is the
-// one being changed; spec is the requested policy (nil when cleared).
-// auditSessionApprovalMutation records a create/update/clear of the policy
-// embedded in one session, or a refused attempt. The session supplied is the
-// one being changed; spec is the requested policy (nil when cleared). A PATCH
-// that changes the session's unified approval block passes that block as
-// unified instead, so both routes write one payload shape.
-func auditSessionApprovalMutation(c *gin.Context, event *auditutils.EventInfo, caller, action, outcome, reason string, session *appv1.AgentSession, spec *appv1.SessionModificationApproval, unified ...*appv1.SessionApproval) {
+// auditSessionApprovalMutation records a create/update/clear of the approval
+// block on one session, or a refused attempt. The session supplied is the one
+// being changed; approval is the requested block (nil when cleared).
+func auditSessionApprovalMutation(c *gin.Context, event *auditutils.EventInfo, caller, action, outcome, reason string, session *appv1.AgentSession, approval *appv1.SessionApproval) {
 	if c == nil || event == nil {
 		return
 	}
 	payload := sessionPolicyAudit{Event: action, Actor: caller, Outcome: outcome, Reason: reason}
-	if len(unified) > 0 && unified[0] != nil {
-		payload.Approval = unified[0]
+	if approval != nil {
+		payload.Approval = approval.DeepCopy()
 	}
 	name := ""
 	if session != nil {
@@ -557,9 +550,6 @@ func auditSessionApprovalMutation(c *gin.Context, event *auditutils.EventInfo, c
 		payload.SessionName = session.Name
 		payload.SessionUID = string(session.UID)
 		payload.Owner = session.Spec.Owner.User
-	}
-	if spec != nil {
-		payload.Spec = spec.DeepCopy()
 	}
 	decision, result := "allow", "ok"
 	if outcome == "refused" {
@@ -573,20 +563,20 @@ func auditSessionApprovalMutation(c *gin.Context, event *auditutils.EventInfo, c
 // one. The old session UID is retained in the record because the object itself
 // is removed to free the name.
 type sessionRebuildAudit struct {
-	Event            string                             `json:"event"`
-	Actor            string                             `json:"actor,omitempty"`
-	SessionNamespace string                             `json:"sessionNamespace,omitempty"`
-	SessionName      string                             `json:"sessionName,omitempty"`
-	PreviousUID      string                             `json:"previousUID,omitempty"`
-	PreviousPhase    string                             `json:"previousPhase,omitempty"`
-	SessionUID       string                             `json:"sessionUID,omitempty"`
-	Owner            string                             `json:"owner,omitempty"`
-	Spec             *appv1.SessionModificationApproval `json:"spec,omitempty"`
-	Outcome          string                             `json:"outcome,omitempty"`
-	Reason           string                             `json:"reason,omitempty"`
+	Event            string                 `json:"event"`
+	Actor            string                 `json:"actor,omitempty"`
+	SessionNamespace string                 `json:"sessionNamespace,omitempty"`
+	SessionName      string                 `json:"sessionName,omitempty"`
+	PreviousUID      string                 `json:"previousUID,omitempty"`
+	PreviousPhase    string                 `json:"previousPhase,omitempty"`
+	SessionUID       string                 `json:"sessionUID,omitempty"`
+	Owner            string                 `json:"owner,omitempty"`
+	Approval         *appv1.SessionApproval `json:"approval,omitempty"`
+	Outcome          string                 `json:"outcome,omitempty"`
+	Reason           string                 `json:"reason,omitempty"`
 }
 
-func auditSessionRebuild(c *gin.Context, caller, outcome, reason string, previous, current *appv1.AgentSession, spec *appv1.SessionModificationApproval) {
+func auditSessionRebuild(c *gin.Context, caller, outcome, reason string, previous, current *appv1.AgentSession, approval *appv1.SessionApproval) {
 	if c == nil {
 		return
 	}
@@ -606,8 +596,8 @@ func auditSessionRebuild(c *gin.Context, caller, outcome, reason string, previou
 		payload.SessionUID = string(current.UID)
 		payload.Owner = current.Spec.Owner.User
 	}
-	if spec != nil {
-		payload.Spec = spec.DeepCopy()
+	if approval != nil {
+		payload.Approval = approval.DeepCopy()
 	}
 	decision, result := "allow", "ok"
 	if outcome == "refused" {

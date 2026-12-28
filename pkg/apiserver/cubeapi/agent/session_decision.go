@@ -52,8 +52,7 @@ func sessionUsesApprovalModel(session *appv1.AgentSession) bool {
 	return session.Spec.Scope != nil ||
 		session.Spec.Selection != nil ||
 		len(session.Spec.Capabilities) > 0 ||
-		session.Spec.Approval != nil ||
-		session.Spec.ModificationApproval != nil
+		session.Spec.Approval != nil
 }
 
 // directWriteDecision applies the one approval predicate shared by the direct

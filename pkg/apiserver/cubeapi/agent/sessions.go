@@ -46,7 +46,6 @@ import (
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
-	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
@@ -56,9 +55,8 @@ import (
 // createSessionRequest is the human create body. Recreate is a create-time
 // option, not a field of the stored session: when true and a terminal
 // same-name session exists in the same group, that old record is replaced by a
-// new one with the same name. The new session inherits the old embedded
-// modification-approval policy unless the request carries an explicit one
-// (including {} to clear it).
+// new one with the same name. The new session inherits the old session's
+// `spec.approval` block unless the request states its own.
 type createSessionRequest struct {
 	APIVersion string                 `json:"apiVersion,omitempty"`
 	Kind       string                 `json:"kind,omitempty"`
@@ -101,7 +99,7 @@ func (r *createSessionRequest) UnmarshalJSON(data []byte) error {
 // The owner is the logged-in user and nothing in the body can change that. A
 // body that could name another owner would let anyone who may create a session
 // create one with somebody else's authority. The modification-approval policy
-// is part of the session (spec.modificationApproval): it may be configured here
+// is part of the session (spec.approval): it may be configured here
 // and is copied by default when a terminal session is rebuilt or when a clone
 // sends the source session's policy.
 func (h *Handler) createSession(c *gin.Context) {
@@ -214,10 +212,18 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 				"namespace-grain sessions have no sandbox, so sandbox.ttl does not apply; the session lifetime is bounded by the platform and the group's maxSessionTTL")
 			return
 		}
-		if !modification.SessionApprovalIsEmpty(requested.Spec.ModificationApproval) {
-			auditCreateSessionApprovalRefused(c, user, addr.StorageNamespace, requested.Metadata.Name,
-				"namespace-grain workspaces do not support modification approval policies", group, requested.Spec.ModificationApproval)
-			fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support modification approval policies")
+		if requested.Spec.Approval != nil {
+			auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "refused",
+				"namespace-grain workspaces do not support approval policies",
+				&appv1.AgentSession{
+					ObjectMeta: metav1.ObjectMeta{Namespace: addr.StorageNamespace, Name: requested.Metadata.Name},
+					Spec: appv1.AgentSessionSpec{
+						Owner:    appv1.SessionOwner{User: user},
+						GroupRef: appv1.GroupRef{Name: group.Name, UID: string(group.UID), Cluster: group.Spec.Cluster, Namespace: group.Namespace},
+						Approval: requested.Spec.Approval,
+					},
+				}, requested.Spec.Approval)
+			fail(c, http.StatusBadRequest, "namespace-grain workspaces do not support approval policies")
 			return
 		}
 	} else if err := permission.ValidateSandboxTTL(requested.Spec.Sandbox.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
@@ -243,28 +249,24 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		return
 	}
 	var rebuildFrom *appv1.AgentSession
-	requestedApproval := requested.Spec.ModificationApproval
 	ownerClient := requested.Spec.Owner.Client
 	sandboxSpec := requested.Spec.Sandbox
 	if oldExists && requested.Recreate {
 		switch {
 		case previous.Spec.GroupRef.UID != string(group.UID) || previous.Spec.GroupRef.Cluster != group.Spec.Cluster:
-			auditSessionRebuild(c, user, "refused", "the same-name session belongs to another group", previous, nil, requestedApproval)
+			auditSessionRebuild(c, user, "refused", "the same-name session belongs to another group", previous, nil, requested.Spec.Approval)
 			fail(c, http.StatusConflict, "the session %s/%s belongs to another group and cannot be rebuilt here", addr.MemberNamespace, requested.Metadata.Name)
 			return
 		case previous.Spec.Owner.User != user:
-			auditSessionRebuild(c, user, "refused", "only the owner of the terminal session may rebuild it", previous, nil, requestedApproval)
+			auditSessionRebuild(c, user, "refused", "only the owner of the terminal session may rebuild it", previous, nil, requested.Spec.Approval)
 			fail(c, http.StatusForbidden, "only the owner of the terminal session may rebuild it")
 			return
 		case previous.Status.Phase != appv1.SessionPhaseRevoked && previous.Status.Phase != appv1.SessionPhaseExpired:
-			auditSessionRebuild(c, user, "refused", "only a terminal session may be rebuilt; revoke it first or wait for expiry", previous, nil, requestedApproval)
+			auditSessionRebuild(c, user, "refused", "only a terminal session may be rebuilt; revoke it first or wait for expiry", previous, nil, requested.Spec.Approval)
 			fail(c, http.StatusConflict, "the session %s/%s is %s; only a terminal session may be rebuilt (revoke it first or wait for expiry)", addr.MemberNamespace, requested.Metadata.Name, previous.Status.Phase)
 			return
 		}
 		rebuildFrom = previous.DeepCopy()
-		if requestedApproval == nil {
-			requestedApproval = previous.Spec.ModificationApproval.DeepCopy()
-		}
 		if ownerClient == "" {
 			ownerClient = rebuildFrom.Spec.Owner.Client
 		}
@@ -298,15 +300,25 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		}
 	}
 
-	prepared, err := prepareSessionApprovalForGroup(c.Request.Context(), group, user, requestedApproval)
-	if err != nil {
+	// Permission is checked, never widened: a resource-group create already
+	// required the create verb above. The approval block is shape-validated here
+	// and by the webhook; its live member facts are resolved on the write path
+	// so a refusal cannot store a policy the caller may not hold.
+	if err := validateSessionApprovalShape(requested.Spec.Approval); err != nil {
 		if rebuildFrom != nil {
-			auditSessionRebuild(c, user, "refused", modificationFailureReason(err), rebuildFrom, nil, requestedApproval)
+			auditSessionRebuild(c, user, "refused", err.Error(), rebuildFrom, nil, requested.Spec.Approval)
 		} else {
-			auditCreateSessionApprovalRefused(c, user, addr.StorageNamespace, requested.Metadata.Name,
-				modificationFailureReason(err), group, requestedApproval)
+			auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "refused", err.Error(),
+				&appv1.AgentSession{
+					ObjectMeta: metav1.ObjectMeta{Namespace: addr.StorageNamespace, Name: requested.Metadata.Name},
+					Spec: appv1.AgentSessionSpec{
+						Owner:    appv1.SessionOwner{User: user},
+						GroupRef: appv1.GroupRef{Name: group.Name, UID: string(group.UID), Cluster: group.Spec.Cluster, Namespace: group.Namespace},
+						Approval: requested.Spec.Approval,
+					},
+				}, requested.Spec.Approval)
 		}
-		writeModificationError(c, err)
+		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
 
@@ -338,7 +350,6 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			Tools:                   tools,
 			Approval:                requested.Spec.Approval.DeepCopy(),
 			TTL:                     sessionTTL,
-			ModificationApproval:    prepared,
 		},
 	}
 	if rebuildFrom != nil {
@@ -395,7 +406,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 	if rebuildFrom != nil {
 		uid := rebuildFrom.UID
 		if err := cli.Direct().Delete(c.Request.Context(), rebuildFrom, client.Preconditions{UID: &uid}); err != nil {
-			auditSessionRebuild(c, user, "refused", "deleting the terminal session failed: "+err.Error(), rebuildFrom, nil, requestedApproval)
+			auditSessionRebuild(c, user, "refused", "deleting the terminal session failed: "+err.Error(), rebuildFrom, nil, requested.Spec.Approval)
 			if apierrors.IsConflict(err) {
 				fail(c, http.StatusConflict, "the terminal session changed while rebuilding; refresh and retry")
 				return
@@ -422,7 +433,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			}
 			if time.Now().After(deadline) {
 				reason := "the old session is still being cleaned up; retry the rebuild"
-				auditSessionRebuild(c, user, "refused", reason, rebuildFrom, nil, requestedApproval)
+				auditSessionRebuild(c, user, "refused", reason, rebuildFrom, nil, requested.Spec.Approval)
 				fail(c, http.StatusConflict, "%s", reason)
 				return
 			}
@@ -437,7 +448,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 
 	if err := cli.Direct().Create(c.Request.Context(), session); err != nil {
 		if rebuildFrom != nil {
-			auditSessionRebuild(c, user, "refused", "creating the replacement session failed: "+err.Error(), rebuildFrom, nil, requestedApproval)
+			auditSessionRebuild(c, user, "refused", "creating the replacement session failed: "+err.Error(), rebuildFrom, nil, requested.Spec.Approval)
 		}
 		if apierrors.IsAlreadyExists(err) {
 			fail(c, http.StatusConflict, "the session %s/%s already exists", addr.MemberNamespace, session.Name)
@@ -453,9 +464,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 	session.Status.Phase = appv1.SessionPhasePending
 	presentSession(addr, session)
 	if rebuildFrom != nil {
-		auditSessionRebuild(c, user, "ok", "", rebuildFrom, session, prepared)
-	} else if prepared != nil {
-		auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "ok", "", session, prepared)
+		auditSessionRebuild(c, user, "ok", "", rebuildFrom, session, session.Spec.Approval)
+	} else if session.Spec.Approval != nil {
+		auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "ok", "", session, session.Spec.Approval)
 	}
 	succeedAccepted(c, gin.H{"session": session})
 }

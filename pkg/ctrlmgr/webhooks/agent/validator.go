@@ -52,7 +52,6 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
-	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/ownership"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 )
@@ -404,9 +403,6 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 		return err
 	}
 	if err := validateSessionApproval(session.Spec.Approval); err != nil {
-		return err
-	}
-	if err := modification.ValidateSessionApproval(session.Spec.ModificationApproval); err != nil {
 		return err
 	}
 	if err := checkSessionTTL(ctx, client, session); err != nil {

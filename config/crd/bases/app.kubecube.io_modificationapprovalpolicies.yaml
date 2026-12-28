@@ -49,10 +49,11 @@ spec:
             type: object
           spec:
             description: 'ModificationApprovalPolicySpec is an administrator guardrail
-              for modification requests. Guardrails only restrict; applicable policies
-              combine conservatively: Reject wins, allowed tools intersect and the
-              shortest timeout wins. They cannot pre-approve members or override a
-              session''s embedded policy in the permissive direction.'
+              for modification requests. Applicable guardrails combine conservatively:
+              the shortest decision timeout wins and allowed tools intersect. A session''s
+              own explicit rules sit above this inherited default, so an owner with
+              live authority over the target may relax a default action, never the
+              tool catalogue or the live checks.'
             properties:
               allowedTools:
                 description: AllowedTools intersects the request-tool catalogue for

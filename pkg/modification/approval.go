@@ -75,8 +75,10 @@ type ApprovalConstraints struct {
 	// session-specific rule set.
 	Session *appv1.SessionApproval
 
-	// Default is the platform default when neither a rule nor the session's
-	// default applies. Empty is treated as Manual.
+	// Default is the inherited administrator default, applied when neither an
+	// explicit rule nor the session's own default decides. It is the lowest
+	// layer, so a session that may write this target and states a rule for it
+	// can relax an administrator Reject. Empty is treated as Manual.
 	Default appv1.ApprovalAction
 }
 
@@ -100,12 +102,14 @@ func (d ApprovalDecision) Allowed() bool {
 //	system forbid > parent forbid > group forbid > session forbid >
 //	group forced change > group forced manual > forced change > forced manual >
 //	resource+operation > resource > kind+operation > kind > session default >
-//	platform default (Manual)
+//	inherited administrator default > platform default (Manual)
 //
 // Explicit Deny rules win over every more specific allow. Group limits are
 // ceilings: a session rule cannot lower ChangeRequest or Manual, and cannot
 // override Deny. Ordinary Manual and Auto rules are resolved by specificity; a
-// tie is resolved conservatively.
+// tie is resolved conservatively. An administrator's default action sits below
+// the session's own rules, so the session owner's explicit decision prevails
+// there; every prohibition above it stays absolute.
 func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, operation appv1.ApprovalOperation) ApprovalDecision {
 	if constraints.SystemForbidden {
 		return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: "system", Reason: "the platform forbids this modification"}

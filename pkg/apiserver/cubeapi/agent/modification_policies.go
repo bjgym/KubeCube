@@ -52,7 +52,7 @@ import (
 
 // ModificationApprovalPolicy objects are administrator guardrails only.
 // Session-scoped policies live on the AgentSession itself
-// (spec.modificationApproval) and never appear in this collection.
+// (spec.approval) and never appear in this collection.
 func canManageModificationPolicy(user *userv1.User, policy *appv1.ModificationApprovalPolicy) bool {
 	if user == nil || policy == nil {
 		return false
@@ -142,7 +142,7 @@ func (h *Handler) createModificationPolicy(c *gin.Context) {
 	if body.Spec.Scope == "session" {
 		auditPolicyMutation(c, audit.CreateModificationApprovalPolicy, caller, "create", "refused",
 			"session policies are configured on the AgentSession", &appv1.ModificationApprovalPolicy{Spec: *body.Spec})
-		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.modificationApproval), not as standalone policies")
+		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.approval), not as standalone policies")
 		return
 	}
 	policy := &appv1.ModificationApprovalPolicy{
@@ -205,7 +205,7 @@ func (h *Handler) updateModificationPolicy(c *gin.Context) {
 	if existing.Spec.Scope == "session" {
 		auditPolicyMutation(c, audit.UpdateModificationApprovalPolicy, caller, "update", "refused",
 			"session policies are configured on the AgentSession", existing)
-		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.modificationApproval), not as standalone policies")
+		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.approval), not as standalone policies")
 		return
 	}
 	if !canManageModificationPolicy(user, existing) {
@@ -231,7 +231,7 @@ func (h *Handler) updateModificationPolicy(c *gin.Context) {
 	if body.Spec.Scope == "session" {
 		auditPolicyMutation(c, audit.UpdateModificationApprovalPolicy, caller, "update", "refused",
 			"session policies are configured on the AgentSession", updated)
-		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.modificationApproval), not as standalone policies")
+		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.approval), not as standalone policies")
 		return
 	}
 	if err := modification.ValidatePolicy(updated); err != nil {
@@ -290,7 +290,7 @@ func (h *Handler) deleteModificationPolicy(c *gin.Context) {
 	if existing.Spec.Scope == "session" {
 		auditPolicyMutation(c, audit.DeleteModificationApprovalPolicy, caller, "delete", "refused",
 			"session policies are configured on the AgentSession", existing)
-		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.modificationApproval), not as standalone policies")
+		fail(c, http.StatusBadRequest, "session policies are configured on the AgentSession (spec.approval), not as standalone policies")
 		return
 	}
 	if !canManageModificationPolicy(user, existing) {

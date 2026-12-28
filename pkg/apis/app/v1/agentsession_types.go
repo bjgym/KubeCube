@@ -327,14 +327,6 @@ type AgentSessionSpec struct {
 	// maxSessionTTL when the session is group-scoped.
 	// +optional
 	TTL *metav1.Duration `json:"ttl,omitempty"`
-
-	// ModificationApproval is the owner's standing modification-approval policy
-	// for this session. It is part of the session: creating the session may
-	// configure it, cloning or rebuilding a session copies it by default, and
-	// deleting the session removes it. Only this policy may list
-	// default-approved members; administrator guardrails still take precedence.
-	// +optional
-	ModificationApproval *SessionModificationApproval `json:"modificationApproval,omitempty"`
 }
 
 // SmokeTestRecord is one smoke test a session ran in its sandbox. The name is

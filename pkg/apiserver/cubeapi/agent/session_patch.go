@@ -55,6 +55,11 @@ import (
 // approval rules may be changed; a tightening takes effect on the next call,
 // and a widening the current token did not carry is refused by the token
 // verifier until the credential is rotated.
+//
+// The approval block is an authorization policy: changing it needs the session
+// owner's own identity plus the create/patch permission the session surface
+// already requires, and a namespace-grain workspace has no modification
+// requests to approve at all.
 func (h *Handler) patchAgentSession(c *gin.Context) {
 	user, ok := requireCaller(c)
 	if !ok {
@@ -93,30 +98,39 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
-	// Metadata, status and the legacy approval policy have their own routes or
-	// are platform-owned; a PATCH must not become a second way to write them.
+	// Metadata and status are platform-owned; a PATCH must not become a second
+	// way to write them.
 	patched.ObjectMeta = *session.ObjectMeta.DeepCopy()
 	patched.Status = session.Status
 	patched.Spec.Owner.User = session.Spec.Owner.User
 	patched.Spec.GroupRef = session.Spec.GroupRef
 	patched.Spec.Scope = session.Spec.Scope.DeepCopy()
-	patched.Spec.ModificationApproval = session.Spec.ModificationApproval.DeepCopy()
 	if !reflect.DeepEqual(session.Spec.TTL, patched.Spec.TTL) {
 		delete(patched.Annotations, aiTTLAnnotation)
 	}
-	// A PATCH may carry the unified approval block. It is an authorization
-	// policy, so a change is audited on the same event and channel the
-	// dedicated policy route uses; an unchanged block records nothing. The
-	// outcome follows the response code, so a refusal cannot read as a success.
+	// The approval block is an authorization policy: editing it is an owner act
+	// on a surface that already requires the create/patch permission, and a
+	// namespace-grain workspace has no modification requests to approve. Clearing
+	// it is an explicit `approval: null`, which restores the platform default.
 	approvalChanged := !reflect.DeepEqual(session.Spec.Approval, patched.Spec.Approval)
 	if approvalChanged {
+		if addr.Grain {
+			fail(c, http.StatusForbidden, "namespace-grain workspaces do not support session approval policies")
+			return
+		}
+		if session.Spec.Owner.User != user {
+			fail(c, http.StatusForbidden, "only the session owner may change this session's approval policy")
+			return
+		}
+		// A change is audited on the events the create path emits; the outcome
+		// follows the response code, so a refusal cannot read as a success.
 		defer func() {
 			event, action := approvalMutation(session.Spec.Approval, patched.Spec.Approval)
 			outcome, reason := "ok", ""
 			if c.Writer.Status() >= http.StatusBadRequest {
 				outcome, reason = "refused", http.StatusText(c.Writer.Status())
 			}
-			auditSessionApprovalMutation(c, event, user, action, outcome, reason, session, nil, patched.Spec.Approval)
+			auditSessionApprovalMutation(c, event, user, action, outcome, reason, session, patched.Spec.Approval)
 		}()
 	}
 
@@ -195,8 +209,8 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 }
 
 // approvalMutation names the event and action a PATCH performs on the unified
-// approval block, using the create/update/delete vocabulary and the events the
-// dedicated session-policy route already emits.
+// approval block, using the create/update/delete vocabulary the create path
+// already emits.
 func approvalMutation(previous, next *appv1.SessionApproval) (*auditutils.EventInfo, string) {
 	switch {
 	case next == nil:

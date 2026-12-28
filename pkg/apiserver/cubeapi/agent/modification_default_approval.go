@@ -39,57 +39,48 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
-	"github.com/kubecube-io/kubecube/pkg/modification"
 )
 
-// defaultApprovalMatch is a session policy's standing grant that matched the
-// submitted target and tool. Live membership and owner RBAC are checked before
-// the match becomes effective.
+// defaultApprovalMatch is a standing grant that matched the submitted target
+// and tool. The grant is the target itself; live membership and owner RBAC are
+// checked before the match becomes effective.
 type defaultApprovalMatch struct {
 	Policy appv1.ObjectRef
-	Member appv1.ModificationDefaultApproval
+	Member appv1.ModificationTarget
 }
 
-// resolveDefaultApproval decides whether a submission is covered by its
-// session policy's standing approval. It returns (nil, nil) when no grant names
-// this tool and target identity, or when another applicable policy rejects the
-// whose target identity or membership has changed is always refused. Loss of
-// owner RBAC also prevents automatic execution. Only an explicit request can
-// fall back to private owner review.
+// resolveDefaultApproval validates a standing auto-approval the shared decision
+// produced from the session's own explicit rules. The grant is bound to the
+// submitted target itself, not to a parallel member table: the target must be
+// a declared member of the session's group, carry the pinned UID and belong to
+// the group's cluster, and the owner must still hold live RBAC for this exact
+// operation. Only an explicit request may fall back to private owner review.
 func resolveDefaultApproval(
 	ctx context.Context,
 	session *appv1.AgentSession,
 	tool appv1.ToolName,
 	target *appv1.ModificationTarget,
 	object *unstructured.Unstructured,
-	resolution modification.PolicyResolution,
 	reviewRequest bool,
 ) (*defaultApprovalMatch, error) {
 	if session == nil || target == nil {
 		return nil, nil
 	}
-	if resolution.Reject {
-		return nil, nil
-	}
-	candidate, ok := modification.DefaultApprovalFor(tool, *target, resolution)
-	if !ok {
-		return nil, nil
-	}
 	if session.Spec.GroupRef.UID == "" || session.Spec.GroupRef.Cluster == "" {
 		return nil, modFail(http.StatusForbidden, "the session names no resource group cluster and UID, so its default approval cannot be applied")
 	}
-	if target.Cluster != session.Spec.GroupRef.Cluster || candidate.Member.Cluster != session.Spec.GroupRef.Cluster {
-		return nil, modFail(http.StatusConflict, "the default-approved member %s/%s is not in the session group's cluster %q", candidate.Member.Kind, candidate.Member.Name, session.Spec.GroupRef.Cluster)
+	if target.Cluster != session.Spec.GroupRef.Cluster {
+		return nil, modFail(http.StatusConflict, "the target %s %s/%s is not in the session group's cluster %q", target.Kind, target.Namespace, target.Name, session.Spec.GroupRef.Cluster)
 	}
-	if target.UID == "" || candidate.Member.UID != target.UID {
-		return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s was replaced (UID mismatch); update the session's approval policy and submit again", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
+	if target.UID == "" {
+		return nil, modFail(http.StatusConflict, "the target %s %s/%s has no UID, so an auto approval cannot be pinned to it", target.Kind, target.Namespace, target.Name)
 	}
 	memberOfGroup, err := objectIsGroupMember(ctx, target.Cluster, session.Spec.GroupRef.UID, object)
 	if err != nil {
-		return nil, modFail(http.StatusServiceUnavailable, "checking membership of the default-approved %s %s/%s: %s", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name, err.Error())
+		return nil, modFail(http.StatusServiceUnavailable, "checking membership of the auto-approved %s %s/%s: %s", target.Kind, target.Namespace, target.Name, err.Error())
 	}
 	if !memberOfGroup {
-		return nil, modFail(http.StatusConflict, "the default-approved %s %s/%s is no longer a declared member of this session's resource group; update the session's approval policy", candidate.Member.Kind, candidate.Member.Namespace, candidate.Member.Name)
+		return nil, modFail(http.StatusConflict, "the auto-approved %s %s/%s is no longer a declared member of this session's resource group; update the session's approval policy", target.Kind, target.Namespace, target.Name)
 	}
 	owner := session.Spec.Owner.User
 	if owner == "" {
@@ -105,7 +96,10 @@ func resolveDefaultApproval(
 		}
 		return nil, modFail(http.StatusForbidden, "the session owner %s no longer holds live modification RBAC for this operation; update the session's approval policy or use normal approval", owner)
 	}
-	return &defaultApprovalMatch{Policy: candidate.Policy, Member: candidate.Member}, nil
+	return &defaultApprovalMatch{
+		Policy: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+		Member: *target,
+	}, nil
 }
 
 // applyDefaultApprovalStatus makes a request Executing immediately, owned by

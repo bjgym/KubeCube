@@ -308,6 +308,10 @@ type ResourceApprovalRule struct {
 //	resource + operation, resource, kind + operation, kind, defaultAction,
 //	platform default (Manual).
 //
+// This is the session's only approval policy: its owner may set, tighten, relax
+// or clear it. Administrator guardrails are a floor in the restrictive fields,
+// never a cap on every session decision.
+//
 // The fields exist on the rule shapes so that all five levels below the forced
 // ones are expressible without a separate priority field.
 type SessionApproval struct {
