@@ -50,6 +50,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
@@ -204,20 +205,19 @@ func callEnvironmentTool(c *gin.Context) {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
 	}
-	// A tool that writes inside the environment is a side effect on a group
-	// resource, so it passes the same approval predicate as the direct writers
-	// (Pod exec, apply, delete): session rules, guardrails and operation limits
-	// answer it, and an Auto rule still leaves a ModificationRequest when the
-	// limits demand one. A read-only environment tool is not a write.
-	if mcp.EnvironmentToolWritesState(tool) {
-		approved, reason, err := environmentWriteApproval(c.Request.Context(), &session, group.Spec.Cluster, decision.Capability, decision.Target)
-		if err != nil {
-			directDecisionError(c, err)
+	if operation, ok := scope.ApprovalOperationForEnvironmentCapability(decision.Capability); ok && (mcp.EnvironmentToolWritesState(tool) || modification.IsDirectTool(appv1.ToolName(tool))) {
+		t := decision.Target
+		impact := ModificationImpact{Operation: operation, Tool: appv1.ToolName(tool), Cluster: group.Spec.Cluster, APIVersion: appv1.GroupVersion.String(), Kind: resourcegroup.AnchorKind, Namespace: t.Namespace, Name: t.Name, UID: t.AnchorUID, Exists: true}
+		approved, ok := approveCall(c, &session, impact, t.ResourceVersion, forwarded)
+		if !ok {
 			return
 		}
-		if !approved {
-			refuseDirectWrite(c, reason)
-			return
+		if approved != nil {
+			defer finishCall(c, approved)
+			if reason := environmentCallStillAllowed(c.Request.Context(), &session, group, decision, tool); reason != "" {
+				refuseDirectWrite(c, reason)
+				return
+			}
 		}
 	}
 	capabilities := make([]string, 0, len(mcp.EffectiveEnvironmentCapabilities(&session, group)))
@@ -228,35 +228,6 @@ func callEnvironmentTool(c *gin.Context) {
 		GroupUID: facts.Scope.Ref.UID, EnvironmentID: decision.Target.EnvironmentID, AnchorUID: decision.Target.AnchorUID, Tool: tool, Capability: string(decision.Capability), Capabilities: capabilities,
 	}
 	forwardEnvironmentCall(c, &session, group, decision, claims, forwarded)
-}
-
-// environmentWriteApproval applies the direct writers' approval predicate to one
-// environment side effect. It reads the session's approval rules, the
-// administrator guardrails and the group's operation limits through the shared
-// path, so an environment write cannot take a flow of its own.
-//
-// The target is the environment anchor the caller actually resolved from the
-// member cluster: its UID, name, namespace and labels are the live ones, and no
-// label or membership fact is invented here. The object itself is left unread,
-// so a dynamic selection that needs the target's labels is refused by the shared
-// selection check rather than assumed to match.
-func environmentWriteApproval(ctx context.Context, session *appv1.AgentSession, cluster string, capability appv1.EnvironmentCapability, target mcp.EnvironmentTarget) (bool, string, error) {
-	operation, ok := scope.ApprovalOperationForEnvironmentCapability(capability)
-	if !ok {
-		// A capability with no approval operation is a read or a state the
-		// platform does not gate; the environment decision already allowed it.
-		return true, "", nil
-	}
-	return directWriteDecision(ctx, session, ModificationImpact{
-		Operation:  operation,
-		Cluster:    cluster,
-		APIVersion: appv1.GroupVersion.Group + "/" + appv1.GroupVersion.Version,
-		Kind:       resourcegroup.AnchorKind,
-		Namespace:  target.Namespace,
-		Name:       target.Name,
-		UID:        target.AnchorUID,
-		Exists:     true,
-	})
 }
 
 // Both kinds of authorization share one short-lived grant and one cancellation path.
@@ -544,7 +515,7 @@ func environmentTargetsOf(ctx context.Context, session *appv1.AgentSession, grou
 		templateName, _, _ := unstructured.NestedString(object.Object, "spec", "templateName")
 		middlewareTemplates, _, _ := unstructured.NestedStringSlice(object.Object, "spec", "middlewareTemplates")
 		targets = append(targets, mcp.EnvironmentTarget{
-			AnchorUID:           string(object.GetUID()),
+			AnchorUID: string(object.GetUID()), ResourceVersion: object.GetResourceVersion(),
 			Namespace:           object.GetNamespace(),
 			Name:                object.GetName(),
 			EnvironmentID:       environmentID,
@@ -661,7 +632,7 @@ func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSessio
 	if !current.Allowed {
 		return "the environment call is no longer allowed: " + current.Reason
 	}
-	if current.Target.EnvironmentID != decision.Target.EnvironmentID || current.Target.AnchorUID != decision.Target.AnchorUID {
+	if current.Target.EnvironmentID != decision.Target.EnvironmentID || current.Target.AnchorUID != decision.Target.AnchorUID || current.Target.ResourceVersion != decision.Target.ResourceVersion {
 		return "the selected environment was unbound or replaced while the environment call was running"
 	}
 	return ""

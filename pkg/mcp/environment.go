@@ -497,6 +497,7 @@ func EnvironmentRoutes() map[string]Route {
 // whose anchor lost its group label is no longer a GroupMember and is refused.
 type EnvironmentTarget struct {
 	AnchorUID           string
+	ResourceVersion     string
 	Namespace           string
 	Name                string
 	EnvironmentID       string

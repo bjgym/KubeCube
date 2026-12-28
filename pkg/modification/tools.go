@@ -91,6 +91,35 @@ func IsRequestTool(name appv1.ToolName) bool {
 	return false
 }
 
+// IsDirectTool reports whether a name is one of the direct operation tools.
+// These tools bypass the request-only catalogue and target exactly one v1 Pod
+// or one app.kubecube.io/v1 AgentEnvironment.
+func IsDirectTool(tool appv1.ToolName) bool {
+	switch tool {
+	case appv1.ToolPodExec,
+		appv1.ToolShellExec,
+		appv1.ToolFileList,
+		appv1.ToolFileRead,
+		appv1.ToolFileWrite,
+		appv1.ToolBrowserNavigate,
+		appv1.ToolBrowserClick,
+		appv1.ToolBrowserType,
+		appv1.ToolBrowserSnapshot,
+		appv1.ToolBrowserScreenshot,
+		appv1.ToolBrowserConsole,
+		appv1.ToolBrowserNetwork,
+		appv1.ToolBrowserEval,
+		appv1.ToolBrowserTargets,
+		appv1.ToolBrowserSwitch,
+		appv1.ToolBrowserDownloads,
+		appv1.ToolBrowserCancelDownload,
+		appv1.ToolBrowserUpload:
+		return true
+	default:
+		return false
+	}
+}
+
 // KindsFor returns the workload kinds a tool may target.
 func KindsFor(tool appv1.ToolName) ([]string, bool) {
 	switch tool {
@@ -175,6 +204,9 @@ func ValidateStored(target appv1.ModificationTarget, op appv1.ModificationOperat
 	if target.Cluster == "" || target.UID == "" || target.ResourceVersion == "" {
 		return fmt.Errorf("the target must carry cluster, UID and resourceVersion")
 	}
+	if IsDirectTool(op.Tool) {
+		return validateDirectOperation(target, op)
+	}
 	if err := ValidateTargetRef(op.Tool, target); err != nil {
 		return err
 	}
@@ -189,6 +221,38 @@ func ValidateStored(target appv1.ModificationTarget, op appv1.ModificationOperat
 	}
 	if requestName == "" && op.Tool == appv1.ToolRequestRestartWorkload {
 		return fmt.Errorf("a restart request needs its request name for the annotation value")
+	}
+	return nil
+}
+
+// validateDirectOperation checks a direct operation's own exact target scope.
+// Pod exec may only target v1 Pods; shell, file and browser tools may only
+// target app.kubecube.io/v1 AgentEnvironments. Running processes, env and
+// middleware tools are not direct tools and are not accepted here.
+func validateDirectOperation(target appv1.ModificationTarget, op appv1.ModificationOperation) error {
+	if !IsDirectTool(op.Tool) {
+		return fmt.Errorf("the tool %q is not a direct modification tool", op.Tool)
+	}
+	if op.Version != ToolVersion {
+		return fmt.Errorf("the tool version %q is not supported; this platform serves %q", op.Version, ToolVersion)
+	}
+	if target.Namespace == "" || target.Name == "" {
+		return fmt.Errorf("the target must name a namespace and an object")
+	}
+	var apiVersion, kind string
+	if op.Tool == appv1.ToolPodExec {
+		apiVersion, kind = "v1", "Pod"
+	} else {
+		apiVersion, kind = "app.kubecube.io/v1", "AgentEnvironment"
+	}
+	if target.APIVersion != apiVersion || target.Kind != kind {
+		return fmt.Errorf("the tool %q must target %s %s, not %s %s", op.Tool, apiVersion, kind, target.APIVersion, target.Kind)
+	}
+	if op.Replicas != nil || op.Container != "" || op.Image != "" {
+		return fmt.Errorf("%s takes no replicas, container or image", op.Tool)
+	}
+	if strings.HasPrefix(target.UID, CreationNamespacePrefix) || target.ResourceVersion == CreationResourceVersion {
+		return fmt.Errorf("a direct operation cannot target an absent object")
 	}
 	return nil
 }

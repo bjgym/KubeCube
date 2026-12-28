@@ -405,3 +405,54 @@ func TestPreviewPinsTarget(t *testing.T) {
 		t.Fatal("stale resourceVersion must be refused")
 	}
 }
+
+func TestValidateStoredDirectTools(t *testing.T) {
+	pod := appv1.ModificationTarget{Cluster: "member-a", APIVersion: "v1", Kind: "Pod", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"}
+	env := pod
+	env.APIVersion, env.Kind = "app.kubecube.io/v1", "AgentEnvironment"
+	for _, tool := range appv1.ToolNames() {
+		name := string(tool)
+		want := tool == appv1.ToolPodExec || tool == appv1.ToolShellExec || strings.HasPrefix(name, "file_") || strings.HasPrefix(name, "browser_")
+		if IsDirectTool(tool) != want {
+			t.Fatalf("direct tool classification: %q", tool)
+		}
+		if !want {
+			continue
+		}
+		target, wrong := env, pod
+		if tool == appv1.ToolPodExec {
+			target, wrong = pod, env
+		}
+		op := appv1.ModificationOperation{Tool: tool, Version: ToolVersion}
+		if err := ValidateStored(target, op, ""); err != nil {
+			t.Errorf("%s: %v", tool, err)
+		}
+		if ValidateStored(wrong, op, "") == nil {
+			t.Errorf("%s accepted %s", tool, wrong.Kind)
+		}
+	}
+	for _, bad := range []appv1.ModificationOperation{
+		{Tool: "browser_unknown", Version: ToolVersion},
+		{Tool: appv1.ToolShellExec, Version: "v2"},
+		{Tool: appv1.ToolShellExec, Version: ToolVersion, Image: "image"},
+		{Tool: appv1.ToolShellExec, Version: ToolVersion, Container: "app"},
+		{Tool: appv1.ToolShellExec, Version: ToolVersion, Replicas: replicas(1)},
+	} {
+		if ValidateStored(env, bad, "") == nil {
+			t.Errorf("accepted invalid direct operation: %+v", bad)
+		}
+	}
+	op := appv1.ModificationOperation{Tool: appv1.ToolPodExec, Version: ToolVersion}
+	for _, field := range []*string{&pod.Cluster, &pod.Name, &pod.Namespace, &pod.ResourceVersion, &pod.UID, &pod.APIVersion} {
+		original := *field
+		*field = ""
+		if ValidateStored(pod, op, "") == nil {
+			t.Errorf("accepted incomplete target: %+v", pod)
+		}
+		*field = original
+	}
+	pod.UID = CreationNamespacePrefix + "shop"
+	if ValidateStored(pod, op, "") == nil {
+		t.Error("accepted a creation placeholder")
+	}
+}

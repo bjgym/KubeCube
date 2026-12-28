@@ -885,3 +885,19 @@ func TestValidateModificationApprovalPolicy(t *testing.T) {
 		t.Fatal("a project guardrail with no project must be refused")
 	}
 }
+
+func TestDirectPreviewBindsArguments(t *testing.T) {
+	r := validModificationRequest(appv1.EnvironmentDev, 1)
+	s := &r.Spec
+	s.Target.APIVersion, s.Target.Kind = "v1", "Pod"
+	s.Operation = appv1.ModificationOperation{Tool: appv1.ToolPodExec, Version: modification.ToolVersion}
+	s.Preview = appv1.ModificationPreview{Summary: "pod_exec Pod shop/web", Impact: s.ArgsDigest}
+	s.RequestDigest, _ = modification.RequestDigest(r.Name, s.Target, s.Operation, s.Preview, nil)
+	if err := ValidateModificationRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	s.ArgsDigest = "other"
+	if ValidateModificationRequest(r) == nil {
+		t.Fatal("changed arguments accepted")
+	}
+}

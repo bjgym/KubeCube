@@ -954,3 +954,57 @@ func TestClassifyModificationExecution(t *testing.T) {
 		t.Fatalf("plain error should be unknown, got %+v", refused)
 	}
 }
+
+// The approval handler can claim the call but only its original goroutine can
+// run it. A duplicate consent must never reach the workload executor.
+func TestDirectCallUsesExistingConsent(t *testing.T) {
+	rec, s := modTestPlatform(t, appv1.EnvironmentDev, nil, nil)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == "alice" && verb == "create" && resource == "pods"
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/", nil).WithContext(ctx)
+	impact := ModificationImpact{Cluster: testCluster, APIVersion: "v1", Kind: "Pod", Name: "web", Namespace: s.Namespace, UID: "pod-uid", Tool: appv1.ToolPodExec, Operation: appv1.ApprovalOperationExec, Exists: true}
+	done := make(chan error, 1)
+	go func() {
+		r, err := waitForCall(c, s, impact, "42", []string{"private-argument"}, &SessionModificationDecision{})
+		if err == nil {
+			c.String(200, "ok")
+			finishCall(c, r)
+		}
+		done <- err
+	}()
+	var req *appv1.ModificationRequest
+	for req == nil {
+		select {
+		case err := <-done:
+			t.Fatalf("returned before approval: %v", err)
+		case <-ctx.Done():
+			t.Fatal("missing approval")
+		case <-time.After(10 * time.Millisecond):
+		}
+		for _, v := range listModifications(t, "alice") {
+			if v.Request.Status.Phase == appv1.ModificationRequestPhasePendingUser {
+				req = v.Request
+			}
+		}
+	}
+	raw, _ := json.Marshal(req)
+	if strings.Contains(string(raw), "private-argument") {
+		t.Fatal("raw argument persisted")
+	}
+	for _, want := range []int{200, 409} {
+		r := perform(newManualRouter(), http.MethodPost, modificationPath(req.Name, "consent"), "alice", []byte(`{"decision":"approve"}`))
+		if r.Code != want {
+			t.Fatalf("consent: %d %s", r.Code, r.Body)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.calls) != 0 || getModification(t, s.Namespace, req.Name).Status.Phase != appv1.ModificationRequestPhaseApplied {
+		t.Fatal("the original handler did not exclusively finish the call")
+	}
+}

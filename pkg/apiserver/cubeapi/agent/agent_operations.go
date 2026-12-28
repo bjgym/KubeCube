@@ -590,15 +590,29 @@ func execResource(c *gin.Context) {
 	if !ok {
 		return
 	}
-	approved, reason, err := directWriteDecision(c.Request.Context(), &os.session,
-		directImpact(sessionClusterOf(c), "exec", appv1.ToolPodExec, target, podObject, true, false))
-	if err != nil {
-		directDecisionError(c, err)
+	impact := directImpact(sessionClusterOf(c), "exec", appv1.ToolPodExec, target, podObject, true, false)
+	approved, ok := approveCall(c, &os.session, impact, target.ResourceVersion, request)
+	if !ok {
 		return
 	}
-	if !approved {
-		refuseDirectWrite(c, reason)
-		return
+	if approved != nil {
+		defer finishCall(c, approved)
+		ctx := c.Request.Context()
+		current, err := access.dynamic.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil || current.GetDeletionTimestamp() != nil || string(current.GetUID()) != target.UID || current.GetResourceVersion() != target.ResourceVersion {
+			refuseDirectWrite(c, "the approved Pod changed")
+			return
+		}
+		resolver, _, _, err := buildSessionResolver(ctx, &os.session)
+		if err != nil {
+			refuseDirectWrite(c, "the session grants could not be revalidated")
+			return
+		}
+		decision = resolver.DecideOperation(ctx, operation, target)
+		if !decision.Allowed {
+			refuseDirectWrite(c, decision.Reason)
+			return
+		}
 	}
 	var pod corev1.Pod
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(podObject.Object, &pod); err != nil {
