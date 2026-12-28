@@ -102,6 +102,8 @@ type clusterInfo struct {
 }
 
 type clusterMetaInfo struct {
+	// RegistrationUID changes if a name is reused for a new membership.
+	RegistrationUID     string    `json:"registrationUID"`
 	ClusterName         string    `json:"clusterName"`
 	ClusterDescription  string    `json:"clusterDescription"`
 	NetworkType         string    `json:"networkType"`

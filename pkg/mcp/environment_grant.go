@@ -62,29 +62,31 @@ const (
 // carries the session identity and the one target, tool and capability it was
 // minted for; it never carries the resource-session token.
 type EnvironmentGrantClaims struct {
-	Issuer           string   `json:"iss"`
-	Audience         string   `json:"aud"`
-	TokenID          string   `json:"jti"`
-	IssuedAt         int64    `json:"iat"`
-	ExpiresAt        int64    `json:"exp"`
-	SessionUID       string   `json:"sid"`
-	SessionNamespace string   `json:"sns,omitempty"`
-	SessionName      string   `json:"snm,omitempty"`
-	SessionTokenJTI  string   `json:"sjti,omitempty"`
-	SessionExpiresAt int64    `json:"sexp,omitempty"`
-	SessionPhase     string   `json:"sph,omitempty"`
-	Owner            string   `json:"owner"`
-	GroupUID         string   `json:"gid"`
-	EnvironmentID    string   `json:"eid"`
-	AnchorUID        string   `json:"auid"`
-	Tool             string   `json:"tool"`
-	Capability       string   `json:"cap"`
-	Capabilities     []string `json:"caps,omitempty"`
-	GatewayScope     string   `json:"gatewayScope,omitempty"`
-	Tenant           string   `json:"tenant,omitempty"`
-	Project          string   `json:"project,omitempty"`
-	Cluster          string   `json:"cluster,omitempty"`
-	Namespaces       []string `json:"namespaces,omitempty"`
+	Issuer                 string   `json:"iss"`
+	Audience               string   `json:"aud"`
+	TokenID                string   `json:"jti"`
+	IssuedAt               int64    `json:"iat"`
+	ExpiresAt              int64    `json:"exp"`
+	SessionUID             string   `json:"sid"`
+	SessionNamespace       string   `json:"sns,omitempty"`
+	SessionName            string   `json:"snm,omitempty"`
+	SessionTokenJTI        string   `json:"sjti,omitempty"`
+	SessionExpiresAt       int64    `json:"sexp,omitempty"`
+	SessionPhase           string   `json:"sph,omitempty"`
+	Owner                  string   `json:"owner"`
+	GroupUID               string   `json:"gid"`
+	EnvironmentID          string   `json:"eid"`
+	AnchorUID              string   `json:"auid"`
+	Tool                   string   `json:"tool"`
+	Capability             string   `json:"cap"`
+	Capabilities           []string `json:"caps,omitempty"`
+	GatewayScope           string   `json:"gatewayScope,omitempty"`
+	Tenant                 string   `json:"tenant,omitempty"`
+	Project                string   `json:"project,omitempty"`
+	Cluster                string   `json:"cluster,omitempty"`
+	Namespaces             []string `json:"namespaces,omitempty"`
+	VerificationHeartbeat  bool     `json:"qa_heartbeat,omitempty"`
+	VerificationArgsSHA256 string   `json:"qa_args_sha256,omitempty"`
 }
 
 // Group grants pin a selected environment. Gateway grants carry a different
@@ -144,6 +146,10 @@ func SignEnvironmentGrant(secret string, claims EnvironmentGrantClaims) (string,
 	if err := claims.validateTarget(); err != nil {
 		return "", err
 	}
+	return signInternalGrant(secret, EnvironmentGrantPrefix, claims)
+}
+
+func signInternalGrant(secret, prefix string, claims any) (string, error) {
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", fmt.Errorf("encoding the internal environment authorization: %w", err)
@@ -151,7 +157,7 @@ func SignEnvironmentGrant(secret string, claims EnvironmentGrantClaims) (string,
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(payload)
 	signature := mac.Sum(nil)
-	return EnvironmentGrantPrefix + "." +
+	return prefix + "." +
 		base64.RawURLEncoding.EncodeToString(payload) + "." +
 		base64.RawURLEncoding.EncodeToString(signature), nil
 }

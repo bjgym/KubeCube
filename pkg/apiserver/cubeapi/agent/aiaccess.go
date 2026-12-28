@@ -186,6 +186,9 @@ func aiAnalyzeTools() []appv1.ToolName {
 func aiSandboxTools() []appv1.ToolName {
 	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
 	for _, name := range appv1.ToolNames() {
+		if appv1.IsDeliveryTool(name) || appv1.IsVerificationTool(name) {
+			continue
+		}
 		if permission.ClassOf(name) == permission.ClassOperation {
 			continue
 		}

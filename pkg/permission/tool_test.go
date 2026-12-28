@@ -99,8 +99,8 @@ func TestOnlyResourceToolsAreAuthorizable(t *testing.T) {
 	}
 
 	authorizable := AuthorizableTools()
-	if len(authorizable) != 13 {
-		t.Fatalf("len(AuthorizableTools()) = %d, want the seven group-reading tools and six Helm reads", len(authorizable))
+	if len(authorizable) != 20 {
+		t.Fatalf("len(AuthorizableTools()) = %d, want seven group reads, six Helm reads and seven delivery reads", len(authorizable))
 	}
 	for _, name := range authorizable {
 		if !IsAuthorizable(name) {

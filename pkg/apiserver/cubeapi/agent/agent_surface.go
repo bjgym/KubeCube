@@ -76,6 +76,8 @@ func AddAgentApisTo(group *gin.RouterGroup) {
 	group.GET(relative(agentapi.Permissions()), listPermissions)
 	group.GET(relative(agentapi.SessionInfo()), describeSession)
 	group.GET(relative(agentapi.AgentEnvironment()), agentEnvironment)
+	group.GET(relative(agentapi.Delivery()), deliveryCatalogue)
+	group.POST(relative(agentapi.Delivery())+"/:tool", deliveryRead)
 
 	group.GET("/resources/:namespace/:kind/:name", getResource)
 	group.GET("/resources/:namespace/:kind/:name/events", getEvents)

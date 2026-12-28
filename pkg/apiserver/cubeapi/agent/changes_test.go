@@ -304,7 +304,7 @@ func TestHumanApproveRecordsOneApprovalPerPerson(t *testing.T) {
 // recorded and silently ignored.
 func TestHumanApproveByRequesterIsRefused(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject(), changeRequestObject("alice")}, nil)
-	withAuthorize(t, allowAll)
+	withAuthorize(t, allowChangeRequestSubresource("approvals"))
 
 	path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/approve"
 	recorder := perform(newManualRouter(), http.MethodPost, path, "alice", nil)
@@ -517,6 +517,110 @@ func TestHumanDecisionIsRefusedWithoutPermission(t *testing.T) {
 	recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-a", nil)
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("approve without a grant = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// allowChangeRequestSubresource answers only one update subresource on the
+// test cluster, rejecting every other action so a test can prove which grant
+// an endpoint actually requires.
+func allowChangeRequestSubresource(subresource string) func(context.Context, string, string, authorizer.Attributes) error {
+	return func(_ context.Context, cluster, _ string, attrs authorizer.Attributes) error {
+		record, ok := attrs.(*authorizer.AttributesRecord)
+		if !ok {
+			return errString("forbidden: unexpected authorization attributes")
+		}
+		if cluster != testCluster || record.APIGroup != appGroupVersion.Group ||
+			record.Verb != constants.UpdateVerb || record.Namespace != testNamespace ||
+			record.Resource != "changerequests" || record.Subresource != subresource {
+			return errString("forbidden")
+		}
+		return nil
+	}
+}
+
+// Approving, cancelling and landing a change request are separate duties, and
+// the legacy changerequests/status grant authorizes none of them.
+func TestChangeRequestActionsRequireTheirOwnUpdateSubresource(t *testing.T) {
+	actions := []struct {
+		name    string
+		prepare func(*appv1.ChangeRequest)
+	}{
+		{name: "approve"},
+		{name: "reject"},
+		{name: "cancel"},
+		{name: "land", prepare: func(change *appv1.ChangeRequest) {
+			change.Status.Phase = appv1.ChangeRequestPhaseAccepted
+		}},
+	}
+
+	cases := []struct {
+		name    string
+		granted string
+		want    map[string]int
+	}{
+		{
+			name:    "approvals only",
+			granted: "approvals",
+			want: map[string]int{
+				"approve": http.StatusAccepted,
+				"reject":  http.StatusAccepted,
+				"cancel":  http.StatusForbidden,
+				"land":    http.StatusForbidden,
+			},
+		},
+		{
+			name:    "land only",
+			granted: "land",
+			want: map[string]int{
+				"approve": http.StatusForbidden,
+				"reject":  http.StatusForbidden,
+				"cancel":  http.StatusForbidden,
+				"land":    http.StatusAccepted,
+			},
+		},
+		{
+			name:    "cancel only",
+			granted: "cancel",
+			want: map[string]int{
+				"approve": http.StatusForbidden,
+				"reject":  http.StatusForbidden,
+				"cancel":  http.StatusAccepted,
+				"land":    http.StatusForbidden,
+			},
+		},
+		{
+			name:    "legacy status only",
+			granted: "status",
+			want: map[string]int{
+				"approve": http.StatusForbidden,
+				"reject":  http.StatusForbidden,
+				"cancel":  http.StatusForbidden,
+				"land":    http.StatusForbidden,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, action := range actions {
+				t.Run(action.name, func(t *testing.T) {
+					change := changeRequestObject("alice")
+					if action.prepare != nil {
+						action.prepare(change)
+					}
+					startPlatform(t, []client.Object{groupObject(), change}, nil)
+					withAuthorize(t, allowChangeRequestSubresource(tc.granted))
+
+					path := "/api/v1/cube/changerequests/" + testNamespace + "/" + testChange + "/" + action.name
+					recorder := perform(newManualRouter(), http.MethodPost, path, "reviewer-b", nil)
+					want := tc.want[action.name]
+					if recorder.Code != want {
+						t.Fatalf("%s with only update changerequests/%s = %d, want %d: %s",
+							action.name, tc.granted, recorder.Code, want, recorder.Body.String())
+					}
+				})
+			}
+		})
 	}
 }
 

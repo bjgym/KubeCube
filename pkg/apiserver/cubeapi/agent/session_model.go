@@ -136,6 +136,18 @@ func validateScopedSessionFields(spec *appv1.AgentSessionSpec) error {
 	if err := mcp.ValidateGatewaySpec(spec); err != nil {
 		return err
 	}
+	if appv1.HasVerificationTool(spec.Tools) && !(&appv1.AgentSession{Spec: *spec}).IsVerificationSession() {
+		return fmt.Errorf("verification requires a dedicated readonly resource group session for one environment")
+	}
+	if appv1.HasDeliveryTool(spec.Tools) {
+		s := &appv1.AgentSession{Spec: *spec}
+		if s.Spec.Mode == "" {
+			s.Spec.Mode = appv1.SessionModeReadOnly
+		}
+		if !s.IsDeliveryObserver() {
+			return fmt.Errorf("delivery tools require a dedicated readonly project session with the pipeline capability")
+		}
+	}
 	if err := validateSessionSelection(spec.Selection); err != nil {
 		return err
 	}
@@ -305,6 +317,9 @@ func defaultScopedSessionTools(kind appv1.SessionScopeKind, capabilities []appv1
 	scopeKind := permscope.Kind(kind)
 	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
 	for _, name := range appv1.ToolNames() {
+		if appv1.IsDeliveryTool(name) || appv1.IsVerificationTool(name) {
+			continue
+		}
 		capability, known := permscope.ToolCapability(name)
 		if !known {
 			continue

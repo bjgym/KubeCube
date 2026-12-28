@@ -467,7 +467,7 @@ func (h *Handler) approveChangeRequest(c *gin.Context) {
 	if !found {
 		return
 	}
-	if !authorizeChangeRequestWrite(c, user, change) {
+	if !authorizeChangeRequestAction(c, user, change, changeRequestSubresourceApprovals) {
 		return
 	}
 	if change.Status.Phase != appv1.ChangeRequestPhasePending {
@@ -503,16 +503,16 @@ func (h *Handler) approveChangeRequest(c *gin.Context) {
 
 // rejectChangeRequest records a rejection.
 func (h *Handler) rejectChangeRequest(c *gin.Context) {
-	h.decideChangeRequest(c, resourcegroup.EventReject, "rejected")
+	h.decideChangeRequest(c, resourcegroup.EventReject, "rejected", changeRequestSubresourceApprovals)
 }
 
 // cancelChangeRequest withdraws a pending change.
 func (h *Handler) cancelChangeRequest(c *gin.Context) {
-	h.decideChangeRequest(c, resourcegroup.EventCancel, "withdrawn")
+	h.decideChangeRequest(c, resourcegroup.EventCancel, "withdrawn", changeRequestSubresourceCancel)
 }
 
 // decideChangeRequest applies one event that ends a pending change.
-func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.ChangeEvent, verb string) {
+func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.ChangeEvent, verb, subresource string) {
 	user, ok := requireCaller(c)
 	if !ok {
 		return
@@ -521,7 +521,7 @@ func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.Change
 	if !found {
 		return
 	}
-	if !authorizeChangeRequestWrite(c, user, change) {
+	if !authorizeChangeRequestAction(c, user, change, subresource) {
 		return
 	}
 
@@ -573,7 +573,7 @@ func (h *Handler) landChangeRequest(c *gin.Context) {
 	if !found {
 		return
 	}
-	if !authorizeChangeRequestWrite(c, user, change) {
+	if !authorizeChangeRequestAction(c, user, change, changeRequestSubresourceLand) {
 		return
 	}
 	if change.Status.LandedBy != "" {
@@ -762,15 +762,23 @@ func releaseChangeLandingClaim(ctx context.Context, change *appv1.ChangeRequest,
 	})
 }
 
-// authorizeChangeRequestWrite checks the caller may write a change request's
-// status on the cluster its group names.
-func authorizeChangeRequestWrite(c *gin.Context, user string, change *appv1.ChangeRequest) bool {
+const (
+	changeRequestSubresourceApprovals = "approvals"
+	changeRequestSubresourceCancel    = "cancel"
+	changeRequestSubresourceLand      = "land"
+)
+
+// authorizeChangeRequestAction checks the caller may perform one decision
+// through its own subresource on the cluster the change request names. It is
+// fail-closed: the legacy changerequests/status grant never authorizes a
+// decision, so approving, cancelling and landing remain separate duties.
+func authorizeChangeRequestAction(c *gin.Context, user string, change *appv1.ChangeRequest, subresource string) bool {
 	cluster := change.Spec.GroupRef.Cluster
 	if cluster == "" {
 		fail(c, http.StatusConflict, "the change request names no cluster, so its RBAC cannot be found")
 		return false
 	}
-	return authorizeNow(c, cluster, user, constants.UpdateVerb, change.Namespace, "changerequests", "status")
+	return authorizeNow(c, cluster, user, constants.UpdateVerb, change.Namespace, "changerequests", subresource)
 }
 
 // changeRequestReadAttributes is the authorization question a read asks:

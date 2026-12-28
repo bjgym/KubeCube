@@ -450,6 +450,7 @@ func Catalogue() []Tool {
 	}
 	tools = append(tools, HelmTools()...)
 	tools = append(tools, EnvironmentTools()...)
+	tools = append(tools, DeliveryTools()...)
 	return tools
 }
 

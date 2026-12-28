@@ -158,6 +158,9 @@ var classOf = map[appv1.ToolName]Class{
 // classifies is a tool nothing can authorize, and defaulting it to a class
 // would be choosing its rule by accident.
 func ClassOf(name appv1.ToolName) Class {
+	if appv1.IsDeliveryTool(name) {
+		return ClassResource
+	}
 	if scope.IsEnvironmentTool(string(name)) {
 		return ClassSession
 	}
@@ -170,6 +173,8 @@ func ClassOf(name appv1.ToolName) Class {
 // the session, its mode, and the sandbox's identity.
 func AuthorizableTools() []appv1.ToolName {
 	return []appv1.ToolName{
+		appv1.ToolEnvVerifySummary, appv1.ToolReleaseList, appv1.ToolReleaseGet, appv1.ToolReleaseDiff, appv1.ToolReleaseChecks, appv1.ToolReleaseTimeline, appv1.ToolReleaseEvidenceGet,
+
 		appv1.ToolGetResource,
 		appv1.ToolListResources,
 		appv1.ToolGetEvents,

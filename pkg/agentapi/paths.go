@@ -78,6 +78,9 @@ func SessionInfo() string { return Prefix + "/session" }
 // a caller-supplied frame or environment id.
 func AgentEnvironment() string { return Prefix + "/environment" }
 
+// Delivery is the isolated Observer catalogue and read bridge.
+func Delivery() string { return Prefix + "/delivery" }
+
 // RenderMember is where a live member is turned into an applicable manifest.
 func RenderMember() string { return Group() + "/render" }
 

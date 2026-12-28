@@ -120,6 +120,7 @@ spec:
                       - reset
                       - delete
                       - expose_port
+                      - verify_readonly_source
                       type: string
                     type: array
                   deniedCapabilities:
@@ -144,6 +145,7 @@ spec:
                       - reset
                       - delete
                       - expose_port
+                      - verify_readonly_source
                       type: string
                     type: array
                 type: object

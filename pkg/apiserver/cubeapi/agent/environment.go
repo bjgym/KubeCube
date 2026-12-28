@@ -32,6 +32,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -98,6 +99,18 @@ func listEnvironmentTools(c *gin.Context) {
 	if err != nil {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
+	}
+	if session.IsVerificationSession() {
+		targets, err := environmentTargetsOf(c.Request.Context(), &session, group)
+		if err != nil {
+			fail(c, http.StatusForbidden, "verification target unavailable")
+			return
+		}
+		decision, err := mcp.DecideEnvironmentCall(&session, group, "verification_status", "", targets, time.Now())
+		if err != nil || !decision.Allowed {
+			fail(c, http.StatusForbidden, "verification not permitted")
+			return
+		}
 	}
 	succeed(c, gin.H{"tools": mcp.EnvironmentToolsForSession(&session, group)})
 }
@@ -228,7 +241,6 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 		fail(c, http.StatusUnauthorized, "the session has expired")
 		return
 	}
-
 	claims.IssuedAt = now.Unix()
 	claims.ExpiresAt = expires.Unix()
 	claims.SessionUID = string(session.UID)
@@ -238,6 +250,15 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 	claims.SessionPhase = string(session.Status.Phase)
 	claims.Owner = session.Spec.Owner.User
 	claims.SessionExpiresAt = session.Status.ExpiresAt.Unix()
+	if session.IsVerificationSession() {
+		if deadline, ok := ctx.Deadline(); ok && deadline.Unix() < claims.SessionExpiresAt {
+			claims.SessionExpiresAt = deadline.Unix()
+		}
+		if claims.ExpiresAt > claims.SessionExpiresAt {
+			claims.ExpiresAt = claims.SessionExpiresAt
+		}
+		claims.VerificationArgsSHA256 = fmt.Sprintf("%x", sha256.Sum256(forwarded))
+	}
 	grant, err := mcp.SignEnvironmentGrant(secret, claims)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "the internal environment authorization could not be issued: %s", err.Error())
@@ -300,6 +321,14 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 		}
 		fail(c, http.StatusBadGateway, "%s", message)
 		return
+	}
+	if tool == string(appv1.ToolVerificationStart) {
+		id := runningVerification(answer.Result, claims.EnvironmentID)
+		if id == "" {
+			fail(c, http.StatusBadGateway, "verification did not start")
+			return
+		}
+		go watchGroupVerification(session, group, decision, claims, endpoint, secret, id)
 	}
 	succeed(c, answer.Result)
 }
@@ -462,7 +491,7 @@ func environmentTargetsOf(ctx context.Context, session *appv1.AgentSession, grou
 	targets := make([]mcp.EnvironmentTarget, 0, len(list.Items))
 	for i := range list.Items {
 		object := &list.Items[i]
-		if object.GetLabels()[resourcegroup.Label] != groupUID {
+		if object.GetDeletionTimestamp() != nil || object.GetLabels()[resourcegroup.Label] != groupUID {
 			continue
 		}
 		environmentID, _, _ := unstructured.NestedString(object.Object, "spec", "environmentId")
@@ -554,7 +583,7 @@ func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSessio
 	if err := cli.Direct().Get(ctx, clientKey(session.Namespace, session.Name), live); err != nil {
 		return "the session is no longer readable while the environment call was running"
 	}
-	if string(live.UID) != string(session.UID) {
+	if live.DeletionTimestamp != nil || live.Spec.Owner.User != session.Spec.Owner.User || live.UID != session.UID {
 		return "the session was replaced while the environment call was running"
 	}
 	if live.Status.Phase != appv1.SessionPhaseReady {

@@ -205,6 +205,10 @@ func RoutesFor() map[string]Route {
 	for name, route := range EnvironmentRoutes() {
 		routes[name] = route
 	}
+	for _, tool := range DeliveryTools() {
+		path := agentapi.Delivery() + "/" + tool.Name
+		routes[tool.Name] = Route{Method: http.MethodPost, Path: constantPath(func() string { return path })}
+	}
 	return routes
 }
 

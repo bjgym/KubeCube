@@ -37,9 +37,13 @@ SOFTWARE.
 package agent
 
 import (
+	"context"
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
@@ -111,6 +115,36 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 		if err != nil {
 			refuse(c)
 			return
+		}
+		if established.HasVerificationTool() || resolved.HasVerificationTool() {
+			if !established.VerificationSession() || !resolved.VerificationSession() || !session.IsVerificationSession() ||
+				(c.FullPath() != agentapi.Prefix+"/environment/tools/:tool" && c.FullPath() != agentapi.Prefix+"/environment/tools") {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+			ctx, cancel := context.WithDeadline(c.Request.Context(), established.ExpiresAt)
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
+		}
+		if established.HasDeliveryTool() || resolved.HasDeliveryTool() {
+			route := c.FullPath()
+			if !session.IsDeliveryObserver() || !established.DeliveryObserver() || !resolved.DeliveryObserver() ||
+				(route != agentapi.Delivery() && route != agentapi.Delivery()+"/:tool") {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+			// A live session edit cannot make an existing token more powerful.
+			var effective []appv1.ToolName
+			for _, name := range session.Spec.Tools {
+				tool, ok := mcp.Lookup(string(name))
+				if ok && established.Authorize(tool) == nil {
+					effective = append(effective, name)
+				}
+			}
+			session.Spec.Tools = effective
+			ctx, cancel := context.WithDeadline(c.Request.Context(), established.ExpiresAt)
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
 		}
 
 		// Seed the audit chain with the acting identity as soon as the session

@@ -64,7 +64,7 @@ const (
 // the authorization rules read them — session control, group reads, sandbox
 // writes, submission — because a session's allowlist is a subset of this one
 // list whatever class each name belongs to.
-// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;request_create_deployment;agent_environment;helm_list_releases;helm_get_release;helm_release_history;helm_release_values;helm_render_release;helm_release_diff;helm_install;helm_upgrade;helm_rollback;helm_uninstall;env_describe;env_endpoints;env_reset;env_delete;env_expose;shell_exec;process_start;process_list;process_stop;service_logs;file_list;file_read;file_write;browser_navigate;browser_click;browser_type;browser_snapshot;browser_screenshot;browser_console;browser_network;browser_eval;middleware_status;middleware_query;middleware_reset_seed;middleware_mount
+// +kubebuilder:validation:Enum=list_group_resources;list_permissions;describe_group;request_permission;get_request;list_requests;await_request;cancel_request;get_resource;list_resources;get_events;get_logs;render_member;validate_change;list_chart_versions;resource_apply;resource_delete;pod_exec;sandbox_apply;sandbox_rollback;run_smoke_test;destroy_sandbox;propose_change;request_scale_workload;request_set_container_image;request_restart_workload;request_delete_workload;request_create_deployment;agent_environment;helm_list_releases;helm_get_release;helm_release_history;helm_release_values;helm_render_release;helm_release_diff;helm_install;helm_upgrade;helm_rollback;helm_uninstall;env_describe;env_endpoints;env_reset;env_delete;env_expose;shell_exec;process_start;process_list;process_stop;service_logs;file_list;file_read;file_write;browser_navigate;browser_click;browser_type;browser_snapshot;browser_screenshot;browser_console;browser_network;browser_eval;browser_targets;browser_switch;browser_downloads;browser_cancel_download;browser_upload;middleware_status;middleware_query;middleware_reset_seed;middleware_mount;verification_start;verification_status;verification_cancel;env_verify_summary;release_list;release_get;release_diff;release_checks;release_timeline;release_evidence_get
 type ToolName string
 
 const (
@@ -172,6 +172,12 @@ const (
 	ToolMiddlewareQuery     ToolName = "middleware_query"
 	ToolMiddlewareResetSeed ToolName = "middleware_reset_seed"
 	ToolMiddlewareMount     ToolName = "middleware_mount"
+
+	ToolBrowserTargets        ToolName = "browser_targets"
+	ToolBrowserSwitch         ToolName = "browser_switch"
+	ToolBrowserDownloads      ToolName = "browser_downloads"
+	ToolBrowserCancelDownload ToolName = "browser_cancel_download"
+	ToolBrowserUpload         ToolName = "browser_upload"
 )
 
 // ToolNames is the catalogue in the order the enum lists it. Code that counts
@@ -195,8 +201,12 @@ func ToolNames() []ToolName {
 		ToolShellExec, ToolProcessStart, ToolProcessList, ToolProcessStop, ToolServiceLogs,
 		ToolFileList, ToolFileRead, ToolFileWrite, ToolBrowserNavigate, ToolBrowserClick,
 		ToolBrowserType, ToolBrowserSnapshot, ToolBrowserScreenshot, ToolBrowserConsole,
-		ToolBrowserNetwork, ToolBrowserEval, ToolMiddlewareStatus, ToolMiddlewareQuery,
+		ToolBrowserNetwork, ToolBrowserEval, ToolBrowserTargets, ToolBrowserSwitch,
+		ToolBrowserDownloads, ToolBrowserCancelDownload, ToolBrowserUpload,
+		ToolMiddlewareStatus, ToolMiddlewareQuery,
 		ToolMiddlewareResetSeed, ToolMiddlewareMount,
+		ToolVerificationStart, ToolVerificationStatus, ToolVerificationCancel,
+		ToolEnvVerifySummary, ToolReleaseList, ToolReleaseGet, ToolReleaseDiff, ToolReleaseChecks, ToolReleaseTimeline, ToolReleaseEvidenceGet,
 	}
 }
 

@@ -371,8 +371,11 @@ var environmentTools = map[string]bool{
 	"file_write": true, "browser_navigate": true, "browser_click": true,
 	"browser_type": true, "browser_snapshot": true, "browser_screenshot": true,
 	"browser_console": true, "browser_network": true, "browser_eval": true,
+	"browser_targets": true, "browser_switch": true, "browser_downloads": true,
+	"browser_cancel_download": true, "browser_upload": true,
 	"middleware_status": true, "middleware_query": true,
 	"middleware_reset_seed": true, "middleware_mount": true,
+	"verification_start": true, "verification_status": true, "verification_cancel": true,
 }
 
 // IsEnvironmentTool reports whether a tool name belongs to the environment
@@ -387,6 +390,8 @@ func IsEnvironmentTool(name string) bool {
 // execution handler and the permission decision so none of them can drift.
 func EnvironmentCapabilityForTool(tool string) (appv1.EnvironmentCapability, bool) {
 	switch tool {
+	case "verification_start", "verification_status", "verification_cancel":
+		return appv1.EnvironmentCapabilityVerifyReadonlySource, true
 	case "env_describe":
 		return appv1.EnvironmentCapabilityStatus, true
 	case "env_endpoints":
@@ -406,7 +411,8 @@ func EnvironmentCapabilityForTool(tool string) (appv1.EnvironmentCapability, boo
 	case "file_write":
 		return appv1.EnvironmentCapabilityFileWrite, true
 	case "browser_navigate", "browser_click", "browser_type", "browser_snapshot",
-		"browser_screenshot", "browser_console", "browser_network", "browser_eval":
+		"browser_screenshot", "browser_console", "browser_network", "browser_eval",
+		"browser_targets", "browser_switch", "browser_downloads", "browser_cancel_download", "browser_upload":
 		return appv1.EnvironmentCapabilityBrowser, true
 	case "middleware_status":
 		return appv1.EnvironmentCapabilityMiddlewareStatus, true
@@ -446,6 +452,9 @@ func ApprovalOperationForEnvironmentCapability(capability appv1.EnvironmentCapab
 // granted for it. Session-control tools return an empty capability and true:
 // the session itself is their authority. An unknown tool returns false.
 func ToolCapability(tool appv1.ToolName) (Capability, bool) {
+	if appv1.IsDeliveryTool(tool) {
+		return CapabilityPipeline, true
+	}
 	if IsEnvironmentTool(string(tool)) {
 		return CapabilityEnvironment, true
 	}
@@ -506,6 +515,9 @@ func IsMutatingOperation(operation appv1.PermissionOperation) bool {
 // resource-group session. It does not grant anything; a grant and the
 // session's own capability list still have to allow the call.
 func ScopeAllowsTool(kind Kind, tool appv1.ToolName) bool {
+	if appv1.IsDeliveryTool(tool) {
+		return kind == KindProject
+	}
 	if !kind.Valid() {
 		return false
 	}

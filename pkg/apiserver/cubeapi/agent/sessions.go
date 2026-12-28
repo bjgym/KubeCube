@@ -743,7 +743,7 @@ func validateTools(tools []appv1.ToolName) error {
 func defaultSessionTools(mode appv1.SessionMode) []appv1.ToolName {
 	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
 	for _, name := range appv1.ToolNames() {
-		if name == appv1.ToolRequestCreateDeployment {
+		if name == appv1.ToolRequestCreateDeployment || appv1.IsDeliveryTool(name) || appv1.IsVerificationTool(name) {
 			continue
 		}
 		if mode != appv1.SessionModeSandbox &&

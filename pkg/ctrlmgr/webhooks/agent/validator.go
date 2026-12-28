@@ -371,6 +371,12 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 	if session.Spec.Mode != "" && session.Spec.Mode != appv1.SessionModeReadOnly && session.Spec.Mode != appv1.SessionModeSandbox {
 		return fmt.Errorf("the mode %q is neither readonly nor sandbox", session.Spec.Mode)
 	}
+	if appv1.HasVerificationTool(session.Spec.Tools) && !session.IsVerificationSession() {
+		return fmt.Errorf("verification requires a dedicated readonly session for a single environment")
+	}
+	if appv1.HasDeliveryTool(session.Spec.Tools) && !session.IsDeliveryObserver() {
+		return fmt.Errorf("delivery tools require a dedicated readonly project session with the pipeline capability")
+	}
 	if err := checkTools(session.Spec.Tools); err != nil {
 		return err
 	}
@@ -422,6 +428,13 @@ func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, 
 	}
 	if err := validateSessionScopeUpdate(old, current); err != nil {
 		return err
+	}
+	if appv1.HasVerificationTool(old.Spec.Tools) != appv1.HasVerificationTool(current.Spec.Tools) ||
+		(appv1.HasVerificationTool(current.Spec.Tools) && (!current.IsVerificationSession() || !old.IsVerificationSession() || old.Spec.Selection.Resources[0] != current.Spec.Selection.Resources[0])) {
+		return fmt.Errorf("source verification requires an independent session")
+	}
+	if appv1.HasDeliveryTool(old.Spec.Tools) != appv1.HasDeliveryTool(current.Spec.Tools) || (appv1.HasDeliveryTool(current.Spec.Tools) && !current.IsDeliveryObserver()) {
+		return fmt.Errorf("a delivery observer requires an independent session")
 	}
 	if old.Spec.Mode != current.Spec.Mode {
 		return fmt.Errorf("a session's mode cannot change: the token it was issued carries one")
@@ -489,6 +502,9 @@ func validateBaseline(spec appv1.AgentPermissionSpec) error {
 }
 
 func validateScoped(spec appv1.AgentPermissionSpec) error {
+	if appv1.HasDeliveryTool(spec.Tools) && !permission.ValidDeliveryPermission(spec) {
+		return fmt.Errorf("delivery permissions require a manual session grant and explicit resource group identities")
+	}
 	if len(spec.Namespaces) == 0 {
 		return fmt.Errorf("an authorization that names no namespace would reach every namespace, which is not a decision somebody made")
 	}
@@ -553,6 +569,9 @@ func ValidateAgentPermissionUpdate(old, current *appv1.AgentPermission) error {
 
 // ValidatePermissionRequest checks a request for scope.
 func ValidatePermissionRequest(request *appv1.PermissionRequest) error {
+	if appv1.HasDeliveryTool(request.Spec.Tools) {
+		return fmt.Errorf("delivery permissions are granted explicitly")
+	}
 	if err := validateApprovalSnapshot(request.Status.ApprovalSnapshot, appv1.ApprovalSnapshotKindPermissionRequest); err != nil {
 		return err
 	}

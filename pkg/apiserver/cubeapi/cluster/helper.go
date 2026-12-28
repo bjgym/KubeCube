@@ -281,6 +281,7 @@ func makeMetadataInfo(cluster clusterv1.Cluster) clusterMetaInfo {
 
 	// set up cluster meta info
 	info.ClusterName = cluster.Name
+	info.RegistrationUID = string(cluster.UID)
 	info.Status = string(*state)
 	info.ClusterDescription = cluster.Spec.Description
 	info.CreateTime = cluster.CreationTimestamp.Time

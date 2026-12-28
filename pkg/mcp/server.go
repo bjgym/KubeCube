@@ -113,15 +113,15 @@ const (
 	codeInternalError  = -32603
 )
 
-// outcome is what one message answered: the reply to write, and whether the
-// transport should answer 401 instead.
+// outcome includes the reply and any transport-level denial.
 //
-// The second is separate from a tool result because a platform refusing the
+// These are separate from a tool result because a platform refusing the
 // session is not something the model can retry: the token it holds will not
 // start working, so the transport has to say 401 (D2).
 type outcome struct {
 	reply        []byte
 	unauthorized bool
+	forbidden    bool
 }
 
 // Handle answers one message and returns the reply, or nil for a notification,
@@ -161,6 +161,20 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
+		if session.HasVerificationTool() {
+			if err := s.verificationDiscovery(ctx, session); err != nil {
+				var auth *PlatformAuthError
+				return outcome{unauthorized: errors.As(err, &auth), forbidden: true, reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeSessionUnauthorized, Message: "verification catalogue unavailable"}})}
+			}
+		}
+		if session.HasDeliveryTool() {
+			live, err := s.deliveryDiscovery(ctx, session)
+			if err != nil {
+				var auth *PlatformAuthError
+				return outcome{unauthorized: errors.As(err, &auth), forbidden: true, reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeSessionUnauthorized, Message: "delivery catalogue unavailable"}})}
+			}
+			session = live
+		}
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: s.discovery(session, req.Params)})}
 
 	case "tools/call":
@@ -197,6 +211,9 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 	}
 
 	if err := session.Authorize(tool); err != nil {
+		if session.VerificationSession() {
+			s.invalidateVerification(ctx, tool.Name)
+		}
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
 
@@ -238,6 +255,10 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 
 	result, err := s.Handler.Call(ctx, session, tool, params.Arguments)
 	if err != nil {
+		var denied *PlatformRefusal
+		if session.HasDeliveryTool() && errors.As(err, &denied) && (denied.Status == http.StatusForbidden || denied.Status == http.StatusNotFound) {
+			return outcome{forbidden: true, reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: toolResult("delivery read denied", true)})}
+		}
 		var unauthorized *PlatformAuthError
 		if errors.As(err, &unauthorized) {
 			return outcome{
@@ -458,6 +479,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// a client that reads it gets a reason.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(answered.reply)
+		return
+	}
+	if answered.forbidden {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write(answered.reply)
 		return
 	}

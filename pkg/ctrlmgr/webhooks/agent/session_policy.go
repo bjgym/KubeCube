@@ -178,7 +178,7 @@ func validateEnvironmentCapabilities(capabilities []appv1.EnvironmentCapability,
 			appv1.EnvironmentCapabilityBrowser, appv1.EnvironmentCapabilityMiddlewareStatus,
 			appv1.EnvironmentCapabilityMiddlewareQuery, appv1.EnvironmentCapabilityMiddlewareMount,
 			appv1.EnvironmentCapabilityReset, appv1.EnvironmentCapabilityDelete,
-			appv1.EnvironmentCapabilityExposePort:
+			appv1.EnvironmentCapabilityExposePort, appv1.EnvironmentCapabilityVerifyReadonlySource:
 		default:
 			return fmt.Errorf("%q is not an environment capability this platform offers", capability)
 		}

@@ -355,6 +355,13 @@ func TestReadToolsOnlyRead(t *testing.T) {
 		// Environment tools are RPC calls forwarded to agentenv and are all
 		// POSTs, including the read capabilities; the environment handler
 		// enforces their read/write capability before forwarding.
+		if appv1.IsDeliveryTool(appv1.ToolName(tool.Name)) {
+			// The Observer RPC keeps its opaque cursor and evidence IDs out of request URLs.
+			if route := RoutesFor()[tool.Name]; route.Method != http.MethodPost {
+				t.Errorf("delivery RPC %s uses %s", tool.Name, route.Method)
+			}
+			continue
+		}
 		if scope.IsEnvironmentTool(tool.Name) {
 			continue
 		}

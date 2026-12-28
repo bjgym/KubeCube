@@ -149,10 +149,25 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 		{"browser_console", ClassSession, TierRead},
 		{"browser_network", ClassSession, TierRead},
 		{"browser_eval", ClassSession, TierEnvironmentWrite},
+		{"browser_targets", ClassSession, TierRead},
+		{"browser_switch", ClassSession, TierEnvironmentWrite},
+		{"browser_downloads", ClassSession, TierEnvironmentWrite},
+		{"browser_cancel_download", ClassSession, TierEnvironmentWrite},
+		{"browser_upload", ClassSession, TierEnvironmentWrite},
 		{"middleware_status", ClassSession, TierRead},
 		{"middleware_query", ClassSession, TierEnvironmentWrite},
 		{"middleware_reset_seed", ClassSession, TierEnvironmentWrite},
 		{"middleware_mount", ClassSession, TierEnvironmentWrite},
+		{"verification_start", ClassSession, TierEnvironmentWrite},
+		{"verification_status", ClassSession, TierRead},
+		{"verification_cancel", ClassSession, TierEnvironmentWrite},
+		{"env_verify_summary", ClassResource, TierRead},
+		{"release_list", ClassResource, TierRead},
+		{"release_get", ClassResource, TierRead},
+		{"release_diff", ClassResource, TierRead},
+		{"release_checks", ClassResource, TierRead},
+		{"release_timeline", ClassResource, TierRead},
+		{"release_evidence_get", ClassResource, TierRead},
 	}
 
 	tools := Catalogue()
@@ -194,8 +209,8 @@ func TestCatalogueIsWellFormed(t *testing.T) {
 }
 
 // The class counts are the design's own arithmetic:
-// S 34 + R 13 + O 3 + W 4 + T 10 = 64, the base catalogue plus the ten Helm
-// tools and the twenty-five environment tools. They are asserted separately
+// S 42 + R 20 + O 3 + W 4 + T 10 = 79, the base catalogue plus the ten Helm
+// tools, thirty-three environment tools and seven delivery reads. They are asserted separately
 // because a wrong class can still leave the total right, and a class misfiled
 // under the wrong rule is exactly the bug the table exists to prevent.
 func TestCatalogueClassCounts(t *testing.T) {
@@ -204,7 +219,7 @@ func TestCatalogueClassCounts(t *testing.T) {
 		counts[tool.Class]++
 	}
 
-	want := map[Class]int{ClassSession: 34, ClassResource: 13, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 10}
+	want := map[Class]int{ClassSession: 42, ClassResource: 20, ClassOperation: 3, ClassSandbox: 4, ClassSubmit: 10}
 	for class, count := range want {
 		if counts[class] != count {
 			t.Errorf("class %s has %d tools, want %d", class, counts[class], count)
@@ -215,8 +230,8 @@ func TestCatalogueClassCounts(t *testing.T) {
 	for _, count := range counts {
 		total += count
 	}
-	if total != 64 {
-		t.Errorf("the catalogue has %d tools, want 64", total)
+	if total != 79 {
+		t.Errorf("the catalogue has %d tools, want 79", total)
 	}
 }
 
@@ -296,17 +311,32 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "file_list", optional: []string{"env_id", "path", "depth", "ignore_git"}},
 		{tool: "file_read", required: []string{"path"}, optional: []string{"env_id", "encoding"}},
 		{tool: "file_write", required: []string{"path", "content"}, optional: []string{"env_id", "encoding", "mkdir_parents"}},
-		{tool: "browser_navigate", required: []string{"url"}, optional: []string{"env_id", "wait_until", "timeout_ms"}},
-		{tool: "browser_click", optional: []string{"env_id", "selector", "x", "y"}},
-		{tool: "browser_type", required: []string{"selector", "text"}, optional: []string{"env_id", "clear", "press_enter"}},
-		{tool: "browser_snapshot", optional: []string{"env_id", "max_chars"}},
-		{tool: "browser_screenshot", optional: []string{"env_id", "full_page", "save_as"}},
-		{tool: "browser_console", optional: []string{"env_id", "limit", "clear"}},
-		{tool: "browser_network", optional: []string{"env_id", "limit", "only_errors"}},
-		{tool: "browser_eval", required: []string{"expression"}, optional: []string{"env_id"}},
+		{tool: "browser_navigate", required: []string{"url"}, optional: []string{"env_id", "target_id", "wait_until", "timeout_ms"}},
+		{tool: "browser_click", optional: []string{"env_id", "target_id", "selector", "x", "y", "draft_only"}},
+		{tool: "browser_type", required: []string{"selector", "text"}, optional: []string{"env_id", "target_id", "clear", "press_enter", "draft_only"}},
+		{tool: "browser_snapshot", optional: []string{"env_id", "target_id", "max_chars"}},
+		{tool: "browser_screenshot", optional: []string{"env_id", "target_id", "full_page", "save_as", "run_id"}},
+		{tool: "browser_console", optional: []string{"env_id", "target_id", "limit", "clear"}},
+		{tool: "browser_network", optional: []string{"env_id", "target_id", "limit", "only_errors"}},
+		{tool: "browser_eval", required: []string{"expression"}, optional: []string{"env_id", "target_id"}},
+		{tool: "browser_targets", optional: []string{"env_id"}},
+		{tool: "browser_switch", required: []string{"target_id"}, optional: []string{"env_id"}},
+		{tool: "browser_downloads", required: []string{"target_id"}, optional: []string{"env_id", "guid"}},
+		{tool: "browser_cancel_download", required: []string{"target_id", "guid"}, optional: []string{"env_id"}},
+		{tool: "browser_upload", required: []string{"target_id", "selector", "path"}, optional: []string{"env_id"}},
 		{tool: "middleware_status", optional: []string{"env_id"}},
 		{tool: "middleware_query", required: []string{"alias", "query"}, optional: []string{"env_id"}},
 		{tool: "middleware_reset_seed", required: []string{"alias"}, optional: []string{"env_id"}},
+		{tool: "env_verify_summary", required: []string{"env_id"}},
+		{tool: "release_list", optional: []string{"app_id", "status", "sort", "limit", "cursor"}},
+		{tool: "release_get", required: []string{"release_id"}},
+		{tool: "release_diff", required: []string{"release_id"}},
+		{tool: "release_checks", required: []string{"release_id"}},
+		{tool: "release_timeline", required: []string{"release_id"}, optional: []string{"limit", "cursor"}},
+		{tool: "release_evidence_get", required: []string{"release_id", "evidence_id"}},
+		{tool: "verification_start", optional: []string{"env_id"}},
+		{tool: "verification_status", required: []string{"run_id"}, optional: []string{"env_id"}},
+		{tool: "verification_cancel", required: []string{"run_id"}, optional: []string{"env_id"}},
 		{tool: "middleware_mount", required: []string{"action"}, optional: []string{"env_id", "template", "alias", "shared_instance_id", "spec_override", "wait_ready", "wait_timeout_sec", "reset_hook"}},
 	}
 

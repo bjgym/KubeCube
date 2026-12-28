@@ -195,6 +195,9 @@ func (p Platform) Call(ctx context.Context, session Session, tool Tool, argument
 // A bounded wait is the one call whose timeout the surface owns, so it is
 // clamped here rather than trusted from the caller.
 func (p Platform) bodyFor(tool Tool, route Route, arguments json.RawMessage) interface{} {
+	if len(arguments) == 0 && tool.Name == "release_list" {
+		return json.RawMessage("{}")
+	}
 	switch route.Method {
 	case http.MethodGet, http.MethodDelete:
 		return nil

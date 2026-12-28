@@ -45,7 +45,8 @@ import (
 // Environment tool names. They are the tools the optional agentenv component
 // serves, but they are exposed through the resource MCP entry so a session has
 // one token and one tools/list surface. A group session can grant individual
-// names or the entire family through agent_environment.
+// names or the entire family through agent_environment, subject to the same
+// capability checks.
 const (
 	EnvToolDescribe           = "env_describe"
 	EnvToolEndpoints          = "env_endpoints"
@@ -73,6 +74,13 @@ const (
 	EnvToolMiddlewareReset    = "middleware_reset_seed"
 	EnvToolMiddlewareMount    = "middleware_mount"
 	environmentToolPathPrefix = "/environment/tools/"
+
+	EnvToolBrowserTargets        = "browser_targets"
+	EnvToolBrowserSwitch         = "browser_switch"
+	EnvToolBrowserDownloads      = "browser_downloads"
+	EnvToolBrowserCancelDownload = "browser_cancel_download"
+	EnvToolBrowserUpload         = "browser_upload"
+	browserTargetHint            = "Page ID from browser_targets. An unavailable ID fails without selecting another page."
 )
 
 // environmentToolNames is the catalogue in a stable order.
@@ -83,8 +91,10 @@ func environmentToolNames() []string {
 		EnvToolServiceLogs, EnvToolFileList, EnvToolFileRead, EnvToolFileWrite,
 		EnvToolBrowserNavigate, EnvToolBrowserClick, EnvToolBrowserType,
 		EnvToolBrowserSnapshot, EnvToolBrowserScreenshot, EnvToolBrowserConsole,
-		EnvToolBrowserNetwork, EnvToolBrowserEval, EnvToolMiddlewareStatus,
+		EnvToolBrowserNetwork, EnvToolBrowserEval, EnvToolBrowserTargets, EnvToolBrowserSwitch,
+		EnvToolBrowserDownloads, EnvToolBrowserCancelDownload, EnvToolBrowserUpload, EnvToolMiddlewareStatus,
 		EnvToolMiddlewareQuery, EnvToolMiddlewareReset, EnvToolMiddlewareMount,
+		"verification_start", "verification_status", "verification_cancel",
 	}
 }
 
@@ -112,6 +122,17 @@ func EnvironmentCapabilityForTool(tool string) (appv1.EnvironmentCapability, boo
 // reach a write.
 func EnvironmentTools() []Tool {
 	tools := environmentToolCatalogue()
+	for _, qa := range []struct{ name, description string }{
+		{"verification_start", "Run the approved QA suite against the selected read-only source."},
+		{"verification_status", "Read the status and evidence of this session's verification."},
+		{"verification_cancel", "Cancel this session's verification."},
+	} {
+		schema := environmentSchema(nil, nil)
+		if qa.name != "verification_start" {
+			schema = environmentSchema(map[string]any{"run_id": environmentStringProp("Run issued to this verification session")}, []string{"run_id"})
+		}
+		tools = append(tools, Tool{Name: qa.name, Class: ClassSession, Description: qa.description, InputSchema: schema})
+	}
 	for i := range tools {
 		tools[i].Tier = environmentToolTier(tools[i].Name)
 	}
@@ -264,6 +285,7 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Navigate the selected environment's browser sidecar to a URL and wait for load.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id":  environmentStringProp(browserTargetHint),
 				"url":        environmentStringProp("absolute URL, e.g. http://127.0.0.1:5173"),
 				"wait_until": environmentStringProp("load (default) or none"),
 				"timeout_ms": environmentIntegerProp("default 15000"),
@@ -274,9 +296,11 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Click an element in the selected environment's browser sidecar by CSS selector or viewport coordinates.",
 			InputSchema: clickSchema(map[string]interface{}{
-				"selector": environmentStringProp("CSS selector"),
-				"x":        map[string]interface{}{"type": "number", "description": "viewport x"},
-				"y":        map[string]interface{}{"type": "number", "description": "viewport y"},
+				"target_id":  environmentStringProp(browserTargetHint),
+				"draft_only": environmentBoolProp("Restrict actions to draft preparation. Always enforced in Work."),
+				"selector":   environmentStringProp("CSS selector"),
+				"x":          map[string]interface{}{"type": "number", "description": "viewport x"},
+				"y":          map[string]interface{}{"type": "number", "description": "viewport y"},
 			}),
 		},
 		{
@@ -284,6 +308,8 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Type text into an element of the selected environment's browser sidecar.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id":   environmentStringProp(browserTargetHint),
+				"draft_only":  environmentBoolProp("Restrict actions to draft preparation. Always enforced in Work."),
 				"selector":    environmentStringProp("CSS selector of an input or textarea"),
 				"text":        environmentStringProp("text to type"),
 				"clear":       map[string]interface{}{"type": "boolean", "default": true, "description": "Clear before typing. Pass false to append without clearing the field."},
@@ -295,6 +321,7 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Return page URL, title, interactive elements, accessibility tree and truncated flag.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id": environmentStringProp(browserTargetHint),
 				"max_chars": environmentIntegerProp("maximum outline size, default 32000"),
 			}, nil),
 		},
@@ -303,6 +330,8 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Capture a PNG image with its artifact path and page details. Full-page captures may be slower and larger.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id": environmentStringProp(browserTargetHint),
+				"run_id":    environmentStringProp("Active Run started by this user in this environment"),
 				"full_page": environmentBoolProp("capture the whole page"),
 				"save_as":   environmentStringProp("file name for the artifact"),
 			}, nil),
@@ -312,8 +341,9 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Return recent console messages, page information and truncation state. Set clear=true to discard buffered messages.",
 			InputSchema: environmentSchema(map[string]interface{}{
-				"limit": environmentIntegerProp("default 50"),
-				"clear": environmentBoolProp("Discard buffered messages and return the cleared status."),
+				"target_id": environmentStringProp(browserTargetHint),
+				"limit":     environmentIntegerProp("default 50"),
+				"clear":     environmentBoolProp("Discard buffered messages and return the cleared status."),
 			}, nil),
 		},
 		{
@@ -321,6 +351,7 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Return recent requests for the browser, the current page and truncation flag. Use only_errors=true for failed requests.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id":   environmentStringProp(browserTargetHint),
 				"limit":       environmentIntegerProp("default 50"),
 				"only_errors": environmentBoolProp("only 4xx/5xx and failed requests"),
 			}, nil),
@@ -330,8 +361,51 @@ func environmentToolCatalogue() []Tool {
 			Class:       ClassSession,
 			Description: "Evaluate a JavaScript expression and return its JSON value, page URL and title.",
 			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id":  environmentStringProp(browserTargetHint),
 				"expression": environmentStringProp("JavaScript expression"),
 			}, []string{"expression"}),
+		},
+		{
+			Name:        EnvToolBrowserTargets,
+			Class:       ClassSession,
+			Description: "List browser pages with target_id, title, URL and active state.",
+			InputSchema: environmentSchema(nil, nil),
+		},
+		{
+			Name:        EnvToolBrowserSwitch,
+			Class:       ClassSession,
+			Description: "Activate one browser page by ID.",
+			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id": environmentStringProp(browserTargetHint),
+			}, []string{"target_id"}),
+		},
+		{
+			Name:        EnvToolBrowserDownloads,
+			Class:       ClassSession,
+			Description: "Start tracking before triggering a page download. Poll by GUID until completed, canceled or failed. Only completed files have a verified path and SHA-256.",
+			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id": environmentStringProp(browserTargetHint),
+				"guid":      environmentStringProp("Optional download ID from this page"),
+			}, []string{"target_id"}),
+		},
+		{
+			Name:        EnvToolBrowserCancelDownload,
+			Class:       ClassSession,
+			Description: "Request cancellation of one active download. Poll browser_downloads for its terminal state.",
+			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id": environmentStringProp(browserTargetHint),
+				"guid":      environmentStringProp("Download ID from this page"),
+			}, []string{"target_id", "guid"}),
+		},
+		{
+			Name:        EnvToolBrowserUpload,
+			Class:       ClassSession,
+			Description: "Select one allowed file in an input. Verify receipt separately and wait for human confirmation before final submission.",
+			InputSchema: environmentSchema(map[string]interface{}{
+				"target_id": environmentStringProp(browserTargetHint),
+				"selector":  environmentStringProp("CSS selector of a file input"),
+				"path":      environmentStringProp("Completed .agentenv/browser/downloads/<guid> for this page or a prepared .agentenv/browser/uploads/<name> file"),
+			}, []string{"target_id", "selector", "path"}),
 		},
 		{
 			Name:        EnvToolMiddlewareStatus,
@@ -461,8 +535,8 @@ func environmentToolIsReadOnly(tool string) bool {
 	case EnvToolDescribe, EnvToolEndpoints,
 		EnvToolProcessList, EnvToolServiceLogs,
 		EnvToolFileList, EnvToolFileRead,
-		EnvToolBrowserSnapshot, EnvToolBrowserScreenshot, EnvToolBrowserConsole, EnvToolBrowserNetwork,
-		EnvToolMiddlewareStatus:
+		EnvToolBrowserSnapshot, EnvToolBrowserScreenshot, EnvToolBrowserConsole, EnvToolBrowserNetwork, EnvToolBrowserTargets,
+		EnvToolMiddlewareStatus, "verification_status":
 		return true
 	default:
 		return false
@@ -594,6 +668,10 @@ func DecideEnvironmentCall(session *appv1.AgentSession, group *appv1.ResourceGro
 			return decision, nil
 		}
 	}
+	if capability == appv1.EnvironmentCapabilityVerifyReadonlySource && !verificationAllowed(session, group) {
+		refuse("verification requires an explicit group policy and an isolated QA session")
+		return decision, nil
+	}
 	if !group.Spec.EnvironmentPolicy.Allows(capability) {
 		refuse(fmt.Sprintf("the resource group's environment policy does not allow %s", capability))
 		return decision, nil
@@ -652,6 +730,9 @@ func EffectiveEnvironmentCapabilities(session *appv1.AgentSession, group *appv1.
 		appv1.EnvironmentCapabilityDelete,
 		appv1.EnvironmentCapabilityExposePort,
 	}
+	if verificationAllowed(session, group) {
+		all = append(all, appv1.EnvironmentCapabilityVerifyReadonlySource)
+	}
 	out := make([]appv1.EnvironmentCapability, 0, len(all))
 	for _, capability := range all {
 		if !group.Spec.EnvironmentPolicy.Allows(capability) {
@@ -688,10 +769,10 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 			continue
 		}
 		capability, ok := EnvironmentCapabilityForTool(tool.Name)
-		if !ok {
+		if !ok || !sessionAllowsEnvironmentTool(session, tool.Name) {
 			continue
 		}
-		if group != nil && !allowed[capability] {
+		if group == nil && capability == appv1.EnvironmentCapabilityVerifyReadonlySource || group != nil && !allowed[capability] {
 			continue
 		}
 		if len(session.Spec.EnvironmentCapabilities) > 0 && !environmentCapabilitiesContain(session.Spec.EnvironmentCapabilities, capability) {
@@ -732,7 +813,16 @@ func environmentOperationLimitOutcome(group *appv1.ResourceGroup, tool string) (
 	return scope.OutcomeForOperationLimits(operation, group.Spec.OperationLimits)
 }
 
+func verificationAllowed(session *appv1.AgentSession, group *appv1.ResourceGroup) bool {
+	return session.IsVerificationSession() && session.DeletionTimestamp == nil && group != nil && group.UID != "" &&
+		group.DeletionTimestamp == nil && group.Status.Phase == appv1.GroupPhaseReady &&
+		group.Spec.EnvironmentPolicy.Allows(appv1.EnvironmentCapabilityVerifyReadonlySource)
+}
+
 func sessionAllowsEnvironmentTool(session *appv1.AgentSession, tool string) bool {
+	if appv1.IsVerificationTool(appv1.ToolName(tool)) || appv1.HasVerificationTool(session.Spec.Tools) {
+		return session.IsVerificationSession() && appv1.IsVerificationTool(appv1.ToolName(tool))
+	}
 	for _, allowed := range session.Spec.Tools {
 		if allowed == appv1.ToolAgentEnvironment {
 			return true

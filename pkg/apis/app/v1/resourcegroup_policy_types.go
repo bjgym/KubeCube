@@ -74,29 +74,30 @@ type OperationLimit struct {
 // environment. The environment is managed as a whole resource, so these are
 // the operations that reach its files, shell, processes, browser, middleware
 // and lifecycle.
-// +kubebuilder:validation:Enum=status;access;file_read;file_write;shell;process;browser;middleware_status;middleware_query;middleware_mount;reset;delete;expose_port
+// +kubebuilder:validation:Enum=status;access;file_read;file_write;shell;process;browser;middleware_status;middleware_query;middleware_mount;reset;delete;expose_port;verify_readonly_source
 type EnvironmentCapability string
 
 const (
-	EnvironmentCapabilityStatus           EnvironmentCapability = "status"
-	EnvironmentCapabilityAccess           EnvironmentCapability = "access"
-	EnvironmentCapabilityFileRead         EnvironmentCapability = "file_read"
-	EnvironmentCapabilityFileWrite        EnvironmentCapability = "file_write"
-	EnvironmentCapabilityShell            EnvironmentCapability = "shell"
-	EnvironmentCapabilityProcess          EnvironmentCapability = "process"
-	EnvironmentCapabilityBrowser          EnvironmentCapability = "browser"
-	EnvironmentCapabilityMiddlewareStatus EnvironmentCapability = "middleware_status"
-	EnvironmentCapabilityMiddlewareQuery  EnvironmentCapability = "middleware_query"
-	EnvironmentCapabilityMiddlewareMount  EnvironmentCapability = "middleware_mount"
-	EnvironmentCapabilityReset            EnvironmentCapability = "reset"
-	EnvironmentCapabilityDelete           EnvironmentCapability = "delete"
-	EnvironmentCapabilityExposePort       EnvironmentCapability = "expose_port"
+	EnvironmentCapabilityStatus               EnvironmentCapability = "status"
+	EnvironmentCapabilityAccess               EnvironmentCapability = "access"
+	EnvironmentCapabilityFileRead             EnvironmentCapability = "file_read"
+	EnvironmentCapabilityFileWrite            EnvironmentCapability = "file_write"
+	EnvironmentCapabilityShell                EnvironmentCapability = "shell"
+	EnvironmentCapabilityProcess              EnvironmentCapability = "process"
+	EnvironmentCapabilityBrowser              EnvironmentCapability = "browser"
+	EnvironmentCapabilityMiddlewareStatus     EnvironmentCapability = "middleware_status"
+	EnvironmentCapabilityMiddlewareQuery      EnvironmentCapability = "middleware_query"
+	EnvironmentCapabilityMiddlewareMount      EnvironmentCapability = "middleware_mount"
+	EnvironmentCapabilityReset                EnvironmentCapability = "reset"
+	EnvironmentCapabilityDelete               EnvironmentCapability = "delete"
+	EnvironmentCapabilityExposePort           EnvironmentCapability = "expose_port"
+	EnvironmentCapabilityVerifyReadonlySource EnvironmentCapability = "verify_readonly_source"
 )
 
 // EnvironmentPolicy is the group's ceiling on environment use. TemplatePolicy
 // limits which templates may be instantiated; this limits what a session may
-// then do inside an environment. An empty allow list admits every capability
-// outside the deny list, and a name in both lists is refused.
+// then do inside an environment. Source verification always requires explicit
+// opt-in. For other capabilities an empty allow list admits all except denied.
 type EnvironmentPolicy struct {
 	// AllowedCapabilities, when set, is the only set of environment
 	// capabilities a session in this group may hold.
@@ -116,7 +117,7 @@ func (p EnvironmentPolicy) Allows(capability EnvironmentCapability) bool {
 		}
 	}
 	if len(p.AllowedCapabilities) == 0 {
-		return true
+		return capability != EnvironmentCapabilityVerifyReadonlySource
 	}
 	for _, allowed := range p.AllowedCapabilities {
 		if allowed == capability {

@@ -137,7 +137,7 @@ func TestRebuildPermanentSessionHonoursNewCapAndExplicitDefault(t *testing.T) {
 	}
 }
 
-// A sandbox session gets the whole catalogue, while a readonly session gets
+// A sandbox session gets the interactive catalogue, while a readonly session gets
 // neither the writes it cannot make nor the modification request tools, which
 // only a sandbox session may submit. propose_change and request_permission stay
 // on the readonly default because a readonly session may still use them.
@@ -154,11 +154,15 @@ func TestDefaultSessionToolsRespectMode(t *testing.T) {
 		sandboxSet[name] = true
 	}
 
-	if want := len(appv1.ToolNames()) - 1; len(sandbox) != want || sandboxSet[appv1.ToolRequestCreateDeployment] || readonlySet[appv1.ToolRequestCreateDeployment] {
-		t.Errorf("group defaults must omit tenant-only deployment creation, got %d sandbox tools, want %d", len(sandbox), want)
+	if appv1.HasDeliveryTool(sandbox) || appv1.HasDeliveryTool(readonly) || appv1.HasDeliveryTool(aiSandboxTools()) {
+		t.Fatal("an interactive default inherited Observer tools")
+	}
+	const isolatedTools = 7 + 3 + 1
+	if want := len(appv1.ToolNames()) - isolatedTools; len(sandbox) != want || sandboxSet[appv1.ToolRequestCreateDeployment] || readonlySet[appv1.ToolRequestCreateDeployment] {
+		t.Errorf("group defaults must omit Observer, verification and tenant-only deployment creation tools, got %d sandbox tools, want %d", len(sandbox), want)
 	}
 
-	excluded := len(permission.SandboxOnlyRequestTools()) + 1
+	excluded := len(permission.SandboxOnlyRequestTools()) + isolatedTools
 	for _, name := range appv1.ToolNames() {
 		if class := permission.ClassOf(name); class == permission.ClassSandboxWrite || class == permission.ClassOperation {
 			excluded++

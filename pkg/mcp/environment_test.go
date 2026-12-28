@@ -290,12 +290,15 @@ func TestEnvironmentWriteToolsAreNotFiledAsReads(t *testing.T) {
 		EnvToolShellExec: true, EnvToolProcessStart: true, EnvToolProcessStop: true,
 		EnvToolFileWrite: true, EnvToolBrowserNavigate: true, EnvToolBrowserClick: true,
 		EnvToolBrowserType: true, EnvToolBrowserEval: true,
+		// Starting download tracking configures the browser's download directory.
+		EnvToolBrowserSwitch: true, EnvToolBrowserDownloads: true, EnvToolBrowserCancelDownload: true, EnvToolBrowserUpload: true,
 		EnvToolMiddlewareQuery: true, EnvToolMiddlewareReset: true, EnvToolMiddlewareMount: true,
 	}
 	reads := map[string]bool{
 		EnvToolDescribe: true, EnvToolEndpoints: true, EnvToolProcessList: true,
 		EnvToolServiceLogs: true, EnvToolFileList: true, EnvToolFileRead: true,
 		EnvToolBrowserSnapshot: true, EnvToolBrowserScreenshot: true,
+		EnvToolBrowserTargets: true,
 		EnvToolBrowserConsole: true, EnvToolBrowserNetwork: true, EnvToolMiddlewareStatus: true,
 	}
 
@@ -323,6 +326,37 @@ func TestEnvironmentWriteToolsAreNotFiledAsReads(t *testing.T) {
 		if want, ok := tiers[tool.Name]; ok && tool.Tier != want {
 			t.Errorf("the merged catalogue files %s as %q, the environment family as %q", tool.Name, tool.Tier, want)
 		}
+	}
+}
+
+func TestEnvironmentBrowserToolsFollowSessionAndApproval(t *testing.T) {
+	targets := environmentTestTargets()
+	for _, name := range []string{EnvToolBrowserTargets, EnvToolBrowserSwitch, EnvToolBrowserDownloads, EnvToolBrowserCancelDownload, EnvToolBrowserUpload} {
+		t.Run(name, func(t *testing.T) {
+			session, group := environmentTestSession(), environmentTestGroup()
+			call := func(want scope.Outcome) {
+				t.Helper()
+				d, err := DecideEnvironmentCall(session, group, name, "env-1", targets, time.Now())
+				if err != nil || d.Outcome != want || d.Capability != appv1.EnvironmentCapabilityBrowser || d.Executable() != want.Executable() {
+					t.Fatalf("decision = %+v, %v, want browser capability and outcome %s", d, err, want)
+				}
+			}
+			call(scope.OutcomeDenied)
+			session.Spec.EnvironmentCapabilities = []appv1.EnvironmentCapability{appv1.EnvironmentCapabilityBrowser}
+			call(scope.OutcomeAllowed)
+			session.Spec.Tools = []appv1.ToolName{appv1.ToolFileRead}
+			call(scope.OutcomeDenied)
+			session.Spec.Tools = []appv1.ToolName{appv1.ToolName(name)}
+			if tools := EnvironmentToolsForSession(session, group); len(tools) != 1 || tools[0].Name != name {
+				t.Fatalf("explicit tool grant did not restrict discovery to %q", name)
+			}
+			call(scope.OutcomeAllowed)
+			group.Spec.OperationLimits = []appv1.OperationLimit{{Operation: appv1.ApprovalOperationBrowser, Action: appv1.ApprovalActionManual}}
+			call(scope.OutcomeApprovalRequired)
+			if len(EnvironmentToolsForSession(session, group)) != 0 {
+				t.Fatal("browser tools were offered despite the approval requirement")
+			}
+		})
 	}
 }
 

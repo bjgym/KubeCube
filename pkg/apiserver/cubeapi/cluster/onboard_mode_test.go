@@ -249,7 +249,7 @@ func TestMetaCarriesTheStatusReason(t *testing.T) {
 // member). The metadata answer must carry the fields from the Cluster spec.
 func TestClusterMetaCarriesAccessScope(t *testing.T) {
 	cluster := clusterv1.Cluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "c1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "c1", UID: "membership-a"},
 		Spec: clusterv1.ClusterSpec{
 			AccessScope:      clusterv1.NamespaceScope,
 			ManagedNamespace: "gym",
@@ -258,6 +258,9 @@ func TestClusterMetaCarriesAccessScope(t *testing.T) {
 
 	meta := makeMetadataInfo(cluster)
 
+	if meta.RegistrationUID != "membership-a" {
+		t.Fatal("registration identity missing")
+	}
 	if meta.AccessScope != string(clusterv1.NamespaceScope) || meta.ManagedNamespace != "gym" {
 		t.Errorf("metadata access scope = %q / %q, want namespace / gym", meta.AccessScope, meta.ManagedNamespace)
 	}

@@ -252,10 +252,25 @@ spec:
                   - browser_console
                   - browser_network
                   - browser_eval
+                  - browser_targets
+                  - browser_switch
+                  - browser_downloads
+                  - browser_cancel_download
+                  - browser_upload
                   - middleware_status
                   - middleware_query
                   - middleware_reset_seed
                   - middleware_mount
+                  - verification_start
+                  - verification_status
+                  - verification_cancel
+                  - env_verify_summary
+                  - release_list
+                  - release_get
+                  - release_diff
+                  - release_checks
+                  - release_timeline
+                  - release_evidence_get
                   type: string
                 type: array
               ttl:

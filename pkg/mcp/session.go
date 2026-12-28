@@ -180,6 +180,10 @@ func (s Session) Authorize(tool Tool) error {
 		return &Refusal{Tool: tool.Name, Reason: "the session has no expiry, and a session without one is not trusted"}
 	case time.Now().After(s.ExpiresAt):
 		return &Refusal{Tool: tool.Name, Reason: "the session expired"}
+	case (s.HasVerificationTool() || appv1.IsVerificationTool(appv1.ToolName(tool.Name))) && (!s.VerificationSession() || !appv1.IsVerificationTool(appv1.ToolName(tool.Name))):
+		return &Refusal{Tool: tool.Name, Reason: "source verification requires a dedicated QA session"}
+	case s.HasDeliveryTool() && (!s.DeliveryObserver() || !appv1.IsDeliveryTool(appv1.ToolName(tool.Name))):
+		return &Refusal{Tool: tool.Name, Reason: "delivery observation requires an independent readonly session"}
 	case tool.Class == classAgentEnvGateway:
 		if !s.namespaceScope() || !s.Scope.Valid() ||
 			!scope.HasCapability(s.Capabilities, scope.CapabilityEnvironment) ||
