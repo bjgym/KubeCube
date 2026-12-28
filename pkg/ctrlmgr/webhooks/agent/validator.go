@@ -137,6 +137,12 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 
 	case KindChangeRequest:
 		return decodeAndValidate(req, v.decoder, func() *appv1.ChangeRequest { return &appv1.ChangeRequest{} }, func(object *appv1.ChangeRequest) error {
+			// Updates, including status subresource updates, keep the
+			// request's shape rules but use the state machine below for the
+			// phase transition.
+			if req.Operation == admissionv1.Update {
+				return validateChangeRequest(object)
+			}
 			return ValidateChangeRequest(object)
 		}, func(old, current *appv1.ChangeRequest) error {
 			return ValidateChangeRequestUpdate(old, current)
@@ -609,8 +615,18 @@ func ValidatePermissionRequestUpdate(old, current *appv1.PermissionRequest) erro
 	return nil
 }
 
-// ValidateChangeRequest checks a change request.
+// ValidateChangeRequest checks a change request at creation. The shape rules
+// are shared with updates; only creation may not start in a non-Pending phase.
 func ValidateChangeRequest(request *appv1.ChangeRequest) error {
+	if err := validateChangeRequest(request); err != nil {
+		return err
+	}
+	return checkTransition("", string(request.Status.Phase))
+}
+
+// validateChangeRequest checks the invariants a change request keeps on
+// creation and update alike.
+func validateChangeRequest(request *appv1.ChangeRequest) error {
 	source := request.Spec.Source
 	if source == "" {
 		source = appv1.ChangeSourceSandbox
@@ -674,9 +690,6 @@ func ValidateChangeRequest(request *appv1.ChangeRequest) error {
 	if err := checkApprovals(request.Status); err != nil {
 		return err
 	}
-	if err := checkTransition("", string(request.Status.Phase)); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -730,16 +743,46 @@ func checkApprovals(status appv1.ChangeRequestStatus) error {
 // ValidateChangeRequestUpdate allows only the transitions the state machine
 // knows, and only an accepted change that carries enough approvals.
 func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
+	if old == nil || current == nil {
+		return fmt.Errorf("a change request update needs both objects")
+	}
 	if old.Spec.ChangeSet.Digest != current.Spec.ChangeSet.Digest ||
 		old.Spec.SessionRef.UID != current.Spec.SessionRef.UID ||
 		old.Spec.Source != current.Spec.Source {
 		return fmt.Errorf("what a change request is about cannot change; propose another one")
 	}
-	if old.Status.ApprovalSnapshot != nil && current.Status.ApprovalSnapshot != nil {
-		if old.Status.ApprovalSnapshot.RequiredApprovers != current.Status.ApprovalSnapshot.RequiredApprovers ||
-			old.Status.ApprovalSnapshot.Digest != current.Status.ApprovalSnapshot.Digest {
+	if old.Spec.GroupRef != current.Spec.GroupRef {
+		return fmt.Errorf("the group a change request belongs to cannot change; propose another one")
+	}
+	if old.Spec.Evidence.Digest != current.Spec.Evidence.Digest {
+		return fmt.Errorf("the evidence digest a change request was approved against cannot change; propose another one")
+	}
+	if old.Spec.Evidence.Helm != nil || current.Spec.Evidence.Helm != nil {
+		if !reflect.DeepEqual(old.Spec.Evidence.Helm, current.Spec.Evidence.Helm) {
+			return fmt.Errorf("the Helm evidence a change request was approved against cannot change; propose another one")
+		}
+	}
+	if !sameChangeTargets(old.Spec.Targets, current.Spec.Targets) {
+		return fmt.Errorf("the targets a change request touches cannot change; propose another one")
+	}
+	if old.Status.Requester != "" && old.Status.Requester != current.Status.Requester {
+		return fmt.Errorf("a change request's requester cannot change")
+	}
+	if err := validateApprovalSnapshot(current.Status.ApprovalSnapshot, appv1.ApprovalSnapshotKindChangeRequest); err != nil {
+		return err
+	}
+	if old.Status.ApprovalSnapshot != nil {
+		if current.Status.ApprovalSnapshot == nil ||
+			!reflect.DeepEqual(old.Status.ApprovalSnapshot, current.Status.ApprovalSnapshot) {
 			return fmt.Errorf("a change request's approval snapshot is fixed when it is taken")
 		}
+	}
+	if current.Status.RequiredApprovers < old.Status.RequiredApprovers {
+		return fmt.Errorf("a change request's required approvers cannot be lowered after it is filed")
+	}
+	if current.Status.ApprovalSnapshot != nil &&
+		current.Status.RequiredApprovers != current.Status.ApprovalSnapshot.RequiredApprovers {
+		return fmt.Errorf("a change request's required approvers must match its approval snapshot")
 	}
 	if err := checkApprovals(current.Status); err != nil {
 		return err
@@ -757,8 +800,12 @@ func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
 				distinct[approval.User] = true
 			}
 		}
-		if len(distinct) < current.Status.RequiredApprovers {
-			return fmt.Errorf("the change has %d approval(s) that count and needs %d", len(distinct), current.Status.RequiredApprovers)
+		required := current.Status.RequiredApprovers
+		if current.Status.ApprovalSnapshot != nil {
+			required = current.Status.ApprovalSnapshot.RequiredApprovers
+		}
+		if len(distinct) < required {
+			return fmt.Errorf("the change has %d approval(s) that count and needs %d", len(distinct), required)
 		}
 		return nil
 
@@ -776,6 +823,20 @@ func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
 	}
 
 	return fmt.Errorf("the change request cannot move from %s to %s", old.Status.Phase, current.Status.Phase)
+}
+
+// sameChangeTargets compares the complete target set without treating a nil
+// and an empty list as different changes.
+func sameChangeTargets(a, b []appv1.ChangeTarget) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // checkTransition refuses a phase a fresh request may not be in.
