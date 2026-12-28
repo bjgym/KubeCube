@@ -448,14 +448,27 @@ func TestResolvePoliciesCombinesSessionAndGuardrails(t *testing.T) {
 	}
 
 	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	if got := EffectiveDeadline(now, duration(2*time.Minute), resolution); !got.Equal(now.Add(2 * time.Minute)) {
-		t.Errorf("requested shorter deadline = %s, want 2m", got.Sub(now))
+	if got := EffectiveDeadline(now, nil, resolution); !got.Equal(now.Add(5 * time.Minute)) {
+		t.Errorf("guardrail-only deadline = %s, want the session-independent 5m guardrail", got.Sub(now))
 	}
-	if got := EffectiveDeadline(now, duration(60*time.Minute), resolution); !got.Equal(now.Add(5 * time.Minute)) {
-		t.Errorf("longer requested deadline = %s, want policy 5m", got.Sub(now))
+	// A session's explicit decision timeout replaces the guardrail window even
+	// when it is longer: the owner chose it for this session.
+	if got := EffectiveDeadline(now, duration(30*time.Minute), resolution); !got.Equal(now.Add(30 * time.Minute)) {
+		t.Errorf("session deadline = %s, want the session's explicit 30m", got.Sub(now))
+	}
+	if got := EffectiveDeadline(now, duration(2*time.Minute), resolution); !got.Equal(now.Add(2 * time.Minute)) {
+		t.Errorf("session short deadline = %s, want the session's explicit 2m", got.Sub(now))
 	}
 	if got := EffectiveDeadline(now, nil, PolicyResolution{}); !got.Equal(now.Add(DefaultDecisionTimeout)) {
 		t.Errorf("default deadline = %s, want %s", got.Sub(now), DefaultDecisionTimeout)
+	}
+	// A longer administrator window is inherited as written; it is not clipped
+	// to the platform default.
+	if got := EffectiveDeadline(now, nil, PolicyResolution{ShortestPolicy: 30 * time.Minute}); !got.Equal(now.Add(30 * time.Minute)) {
+		t.Errorf("inherited 30m guardrail deadline = %s, want 30m", got.Sub(now))
+	}
+	if got := EffectiveDeadline(now, duration(30*time.Minute), PolicyResolution{ShortestPolicy: 20 * time.Minute}); !got.Equal(now.Add(30 * time.Minute)) {
+		t.Errorf("session longer than guardrail = %s, want the session's explicit 30m", got.Sub(now))
 	}
 
 	// Without the session policy the same guardrails still apply, and the
@@ -576,8 +589,10 @@ func TestResolvePoliciesSessionPolicyWithoutGrantsRestricts(t *testing.T) {
 	if !AllowedTool(appv1.ToolRequestScaleWorkload, resolution) || AllowedTool(appv1.ToolRequestDeleteWorkload, resolution) {
 		t.Fatalf("allowed tools = %v, want only scale", resolution.AllowedTools)
 	}
-	if resolution.ShortestPolicy != 10*time.Minute {
-		t.Fatalf("shortest timeout = %s, want the session's 10m", resolution.ShortestPolicy)
+	// The retired embedded policy's decisionTimeout no longer contributes to the
+	// resolution: the deadline comes from spec.approval.decisionTimeout instead.
+	if resolution.ShortestPolicy != 0 {
+		t.Fatalf("shortest timeout = %s, want no guardrail timeout", resolution.ShortestPolicy)
 	}
 	if resolution.Reject {
 		t.Fatal("a restricting session policy must not reject the request")
@@ -694,6 +709,44 @@ func TestDefaultApprovalForFirstMatchAndPinnedUID(t *testing.T) {
 
 	if grant, ok := DefaultApprovalFor(appv1.ToolRequestScaleWorkload, target, PolicyResolution{}); ok || grant != nil {
 		t.Fatalf("empty resolution = %+v (%v), want no match", grant, ok)
+	}
+}
+
+func TestSessionDecisionTimeoutOverridesAndValidates(t *testing.T) {
+	if got := SessionDecisionTimeout(nil); got != nil {
+		t.Fatalf("nil session timeout = %v, want none", got)
+	}
+	session := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{Approval: &appv1.SessionApproval{}}}
+	if got := SessionDecisionTimeout(session); got != nil {
+		t.Fatalf("session without an explicit timeout = %v, want inheritance", got)
+	}
+	explicit := duration(30 * time.Minute)
+	session.Spec.Approval.DecisionTimeout = explicit
+	if got := SessionDecisionTimeout(session); got == nil || got.Duration != explicit.Duration {
+		t.Fatalf("session timeout = %v, want the explicit 30m", got)
+	}
+
+	cases := []struct {
+		name    string
+		timeout *metav1.Duration
+		accept  bool
+	}{
+		{"absent", nil, true},
+		{"too short", duration(30 * time.Second), false},
+		{"minimum", duration(time.Minute), true},
+		{"maximum", duration(24 * time.Hour), true},
+		{"too long", duration(25 * time.Hour), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateDecisionTimeout(tc.timeout)
+			if tc.accept && err != nil {
+				t.Fatalf("ValidateDecisionTimeout: %v", err)
+			}
+			if !tc.accept && err == nil {
+				t.Fatal("ValidateDecisionTimeout accepted an out-of-range window")
+			}
+		})
 	}
 }
 

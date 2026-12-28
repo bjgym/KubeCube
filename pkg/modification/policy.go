@@ -110,6 +110,30 @@ func SessionPolicyOf(session *appv1.AgentSession) *SessionPolicy {
 	}
 }
 
+// SessionDecisionTimeout returns the decision window the session owner set
+// explicitly on spec.approval, or nil when the session inherits the window from
+// administrator guardrails or the platform default.
+func SessionDecisionTimeout(session *appv1.AgentSession) *metav1.Duration {
+	if session == nil || session.Spec.Approval == nil {
+		return nil
+	}
+	return session.Spec.Approval.DecisionTimeout
+}
+
+// ValidateDecisionTimeout checks the legal range of a decision window. The
+// platform accepts one minute to twenty-four hours; a value outside that range
+// would either deny by inaction or hold an approval open indefinitely.
+func ValidateDecisionTimeout(timeout *metav1.Duration) error {
+	if timeout == nil {
+		return nil
+	}
+	d := timeout.Duration
+	if d < MinDecisionTimeout || d > MaxDecisionTimeout {
+		return fmt.Errorf("the policy decision timeout must be between %s and %s", MinDecisionTimeout, MaxDecisionTimeout)
+	}
+	return nil
+}
+
 // SessionApprovalIsEmpty reports whether an embedded policy carries no effect:
 // it is nil, or only the default Manual action with no timeout, tool
 // restriction or default-approved member. The API normalizes such a value to
@@ -212,9 +236,8 @@ func validateCommonPolicyFields(action appv1.ModificationPolicyDefaultAction, ti
 		return fmt.Errorf("the policy default action %q is neither Manual nor Reject", action)
 	}
 	if timeout != nil {
-		d := timeout.Duration
-		if d < MinDecisionTimeout || d > MaxDecisionTimeout {
-			return fmt.Errorf("the policy decision timeout must be between %s and %s", MinDecisionTimeout, MaxDecisionTimeout)
+		if err := ValidateDecisionTimeout(timeout); err != nil {
+			return err
 		}
 	}
 	seen := make(map[appv1.ToolName]bool, len(allowedTools))
@@ -354,7 +377,10 @@ func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, session *Ses
 	if session != nil && session.Approval != nil && match.SessionUID != "" && match.Owner != "" &&
 		session.Ref.UID == match.SessionUID && session.Owner == match.Owner &&
 		ValidateSessionApproval(session.Approval) == nil {
-		apply(session.Ref, session.Approval.DefaultAction, session.Approval.DecisionTimeout,
+		// The session's decision window lives on the AgentSession approval
+		// (spec.approval.decisionTimeout); the retired embedded modification
+		// policy's timeout no longer contributes to the deadline.
+		apply(session.Ref, session.Approval.DefaultAction, nil,
 			session.Approval.AllowedTools, session.Approval.DefaultApprovedMembers)
 	}
 
@@ -377,15 +403,18 @@ func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, session *Ses
 	return resolution
 }
 
-// EffectiveDeadline returns now + the shortest applicable timeout. A policy
-// cannot lengthen the platform default; a request may only shorten it.
-func EffectiveDeadline(now time.Time, requested *metav1.Duration, resolution PolicyResolution) time.Time {
+// EffectiveDeadline returns now + the decision window that applies to a
+// submission. An explicit session decision timeout replaces the window inherited
+// from administrator guardrails: it may shorten or lengthen it, because the
+// session owner chose it for that session. Without one, the shortest applicable
+// guardrail wins; without either, the platform default applies. A request cannot
+// move its own deadline, and an already stored deadline is never recomputed.
+func EffectiveDeadline(now time.Time, session *metav1.Duration, resolution PolicyResolution) time.Time {
 	timeout := DefaultDecisionTimeout
-	if resolution.ShortestPolicy > 0 && resolution.ShortestPolicy < timeout {
+	if session != nil && session.Duration > 0 {
+		timeout = session.Duration
+	} else if resolution.ShortestPolicy > 0 {
 		timeout = resolution.ShortestPolicy
-	}
-	if requested != nil && requested.Duration > 0 && requested.Duration < timeout {
-		timeout = requested.Duration
 	}
 	if timeout > MaxDecisionTimeout {
 		timeout = MaxDecisionTimeout

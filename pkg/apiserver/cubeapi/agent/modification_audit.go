@@ -528,18 +528,28 @@ type sessionPolicyAudit struct {
 	SessionUID       string                             `json:"sessionUID,omitempty"`
 	Owner            string                             `json:"owner,omitempty"`
 	Spec             *appv1.SessionModificationApproval `json:"spec,omitempty"`
-	Outcome          string                             `json:"outcome,omitempty"`
-	Reason           string                             `json:"reason,omitempty"`
+	// Approval is the session's unified approval block when a PATCH changed it.
+	Approval *appv1.SessionApproval `json:"approval,omitempty"`
+	Outcome  string                 `json:"outcome,omitempty"`
+	Reason   string                 `json:"reason,omitempty"`
 }
 
 // auditSessionApprovalMutation records a create/update/clear of the policy
 // embedded in one session, or a refused attempt. The session supplied is the
 // one being changed; spec is the requested policy (nil when cleared).
-func auditSessionApprovalMutation(c *gin.Context, event *auditutils.EventInfo, caller, action, outcome, reason string, session *appv1.AgentSession, spec *appv1.SessionModificationApproval) {
+// auditSessionApprovalMutation records a create/update/clear of the policy
+// embedded in one session, or a refused attempt. The session supplied is the
+// one being changed; spec is the requested policy (nil when cleared). A PATCH
+// that changes the session's unified approval block passes that block as
+// unified instead, so both routes write one payload shape.
+func auditSessionApprovalMutation(c *gin.Context, event *auditutils.EventInfo, caller, action, outcome, reason string, session *appv1.AgentSession, spec *appv1.SessionModificationApproval, unified ...*appv1.SessionApproval) {
 	if c == nil || event == nil {
 		return
 	}
 	payload := sessionPolicyAudit{Event: action, Actor: caller, Outcome: outcome, Reason: reason}
+	if len(unified) > 0 && unified[0] != nil {
+		payload.Approval = unified[0]
+	}
 	name := ""
 	if session != nil {
 		name = session.Name

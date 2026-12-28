@@ -88,6 +88,13 @@ spec:
                   is fixed by SessionApproval; an omitted approval defaults to Manual,
                   and an explicit Deny is never lowered by a more specific rule.
                 properties:
+                  decisionTimeout:
+                    description: DecisionTimeout overrides the decision window of
+                      every modification request this session submits. An explicit
+                      value replaces the default inherited from administrator guardrails
+                      and may shorten or lengthen it within the legal range; clearing
+                      it restores the inheritance.
+                    type: string
                   defaultAction:
                     description: DefaultAction is the fallback when no kind or resource
                       rule matches. An omitted value is treated as Manual.

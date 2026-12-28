@@ -32,6 +32,7 @@ package agent
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
@@ -87,34 +89,74 @@ func TestAgentSurfaceListFiltersThroughTheOperationDecision(t *testing.T) {
 	}
 }
 
-// A direct apply and delete require the direct execution mode and touch only
-// the target the operation grant reaches.
-func TestAgentSurfaceDirectApplyAndDelete(t *testing.T) {
-	startPlatform(t, nil, nil)
-	withMemberMapper(t, memberMapper())
-	withMemberReads(t, newFakeDynamic(
-		unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}),
-	))
+// A direct delete executes when the session pre-approves the kind and the owner
+// holds the live verb. A direct apply is different: comparing the live object
+// with the manifest finds effects the closed operation catalogue cannot
+// describe, so the shared predicate requires a change request and the write is
+// refused with the pinned target on the audit chain.
+func TestAgentSurfaceDirectApplyIsAChangeRequestAndDeleteExecutes(t *testing.T) {
+	directOperationPlatform(t,
+		deploymentWithReplicas("web", 2, "web-uid", "42"),
+	)
+	allowDirectWrites(t, "patch", "delete", "create")
 	resolver := permission.Set{Grants: []permission.Grant{{
 		Name:       "deployment-admin",
+		UID:        "perm-allow-uid",
 		Effect:     appv1.PermissionEffectAllow,
 		Operations: []appv1.PermissionOperation{appv1.OperationApply, appv1.OperationDelete},
 		Execution:  appv1.ExecutionDirect,
 		Scope:      permission.Scope{Namespaces: []string{testNamespace}, Kinds: []schema.GroupVersionKind{{Group: "apps", Version: "v1", Kind: "Deployment"}}},
 	}}}
-	session := sandboxOperationSession(appv1.ToolResourceApply, appv1.ToolResourceDelete)
-	router := newSurfaceRouter(session, resolver)
+	session := preApprovedSandboxSession("Deployment")
+	capture, chains := captureAuditChains()
+	router := newSurfaceRouter(session, resolver, capture)
 
 	body := []byte(`{"manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","labels":{"app":"web"}},"spec":{"replicas":2}}}`)
 	recorder := perform(router, http.MethodPost,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", body)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("apply = %d: %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("apply = %d, want 403: %s", recorder.Code, recorder.Body.String())
 	}
+	if !strings.Contains(recorder.Body.String(), "change request") {
+		t.Fatalf("apply refusal = %s, want the change-request requirement named", recorder.Body.String())
+	}
+	if len(*chains) != 1 || (*chains)[0].Target == nil || (*chains)[0].Target.Name != "web" ||
+		(*chains)[0].PermissionUID != "perm-allow-uid" || (*chains)[0].PermissionGrant != "deployment-admin" {
+		t.Fatalf("apply refusal chain = %+v, want the pinned target and matched grant", *chains)
+	}
+
 	deleted := perform(router, http.MethodDelete,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", nil)
 	if deleted.Code != http.StatusOK {
 		t.Fatalf("delete = %d: %s", deleted.Code, deleted.Body.String())
+	}
+}
+
+// A session written before the three-level model has no approval policy of its
+// own. That is not a permissive shortcut: the platform default applies, so the
+// write is refused rather than executed.
+func TestLegacySessionHasNoAutomaticDirectWrite(t *testing.T) {
+	directOperationPlatform(t,
+		deploymentWithReplicas("web", 2, "web-uid", "42"),
+	)
+	allowDirectWrites(t, "delete", "patch")
+	resolver := permission.Set{Grants: []permission.Grant{{
+		Name:       "deployment-admin",
+		Effect:     appv1.PermissionEffectAllow,
+		Operations: []appv1.PermissionOperation{appv1.OperationDelete},
+		Execution:  appv1.ExecutionDirect,
+		Scope:      permission.Scope{Namespaces: []string{testNamespace}, Kinds: []schema.GroupVersionKind{{Group: "apps", Version: "v1", Kind: "Deployment"}}},
+	}}}
+	legacy := sandboxOperationSession(appv1.ToolResourceDelete)
+	router := newSurfaceRouter(legacy, resolver)
+
+	deleted := perform(router, http.MethodDelete,
+		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", nil)
+	if deleted.Code != http.StatusForbidden {
+		t.Fatalf("legacy session delete = %d, want 403: %s", deleted.Code, deleted.Body.String())
+	}
+	if !strings.Contains(deleted.Body.String(), "approval") {
+		t.Fatalf("legacy refusal = %s, want the approval layer named", deleted.Body.String())
 	}
 }
 
@@ -134,9 +176,12 @@ func TestAgentSurfaceExecConstraintsDoNotRequireGetYAML(t *testing.T) {
 			"containers": []interface{}{map[string]interface{}{"name": "app", "image": "busybox"}},
 		},
 	}}
-	startPlatform(t, nil, nil)
+	startPlatform(t, nil, []client.Object{
+		modTestNamespaceObject(testNamespace, modTestTenant, modTestProject, appv1.EnvironmentDev),
+	})
 	withMemberMapper(t, memberMapper())
 	withMemberReads(t, newFakeDynamic(pod))
+	allowDirectWrites(t, "create")
 	resolver := permission.Set{Grants: []permission.Grant{{
 		Name:       "exec-only",
 		Effect:     appv1.PermissionEffectAllow,
@@ -149,7 +194,7 @@ func TestAgentSurfaceExecConstraintsDoNotRequireGetYAML(t *testing.T) {
 			Timeout:    &metav1.Duration{Duration: 10_000_000_000},
 		}},
 	}}}
-	session := sandboxOperationSession(appv1.ToolPodExec)
+	session := preApprovedSandboxSession("Pod")
 	router := newSurfaceRouter(session, resolver)
 
 	previous := runPodExec
@@ -195,6 +240,58 @@ func objectWithIdentity(object *unstructured.Unstructured, uid, resourceVersion 
 	return object
 }
 
+// deploymentWithReplicas is a member Deployment the approval fixtures can
+// compare against a desired manifest: a known field change is a complete
+// impact, so the shared approval predicate decides it instead of the
+// change-request fallback for unknown effects.
+func deploymentWithReplicas(name string, replicas int64, uid, resourceVersion string) *unstructured.Unstructured {
+	object := objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, name, map[string]string{"app": "web"}), uid, resourceVersion)
+	if err := unstructured.SetNestedField(object.Object, replicas, "spec", "replicas"); err != nil {
+		panic(err)
+	}
+	return object
+}
+
+// directOperationPlatform seeds the tenancy facts a direct write now reads: the
+// target namespace must resolve to a real tenant or project before the shared
+// approval predicate can decide anything.
+func directOperationPlatform(t *testing.T, memberObjects ...*unstructured.Unstructured) {
+	t.Helper()
+	startPlatform(t, nil, []client.Object{
+		modTestNamespaceObject(testNamespace, modTestTenant, modTestProject, appv1.EnvironmentDev),
+	})
+	withMemberMapper(t, memberMapper())
+	withMemberReads(t, newFakeDynamic(memberObjects...))
+}
+
+// preApprovedSandboxSession is a sandbox session that states its own pre-approval
+// for the named kinds. A session without such a rule has no permissive shortcut
+// and falls back to the platform default.
+func preApprovedSandboxSession(kinds ...string) *appv1.AgentSession {
+	session := sandboxOperationSession(appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec)
+	rules := make([]appv1.KindApprovalRule, 0, len(kinds))
+	for _, kind := range kinds {
+		rules = append(rules, appv1.KindApprovalRule{Kind: kind, Action: appv1.ApprovalActionAuto})
+	}
+	session.Spec.Approval = &appv1.SessionApproval{KindRules: rules}
+	return session
+}
+
+func allowDirectWrites(t *testing.T, verbs ...string) {
+	t.Helper()
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		if user != testUser || namespace != testNamespace {
+			return false
+		}
+		for _, allowed := range verbs {
+			if verb == allowed {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func podWithIdentity(name, uid, resourceVersion string) *unstructured.Unstructured {
 	pod := objectWithIdentity(unstructuredObject("v1", "Pod", testNamespace, name, nil), uid, resourceVersion)
 	if err := unstructured.SetNestedSlice(pod.Object, []interface{}{
@@ -206,16 +303,17 @@ func podWithIdentity(name, uid, resourceVersion string) *unstructured.Unstructur
 }
 
 // The direct-operation funnel attaches the matched authorization and the pinned
-// target for every operation it allows, including the resource version the
-// decision was taken against.
+// target for every operation whose authorization it resolves, whether the write
+// then executes or the approval layer refuses it. An apply whose manifest cannot
+// be compared completely is refused as a change request; the delete and the exec
+// beside it still execute, and all three calls carry their audit chain.
 func TestDirectOperationsAttachTheAuditChain(t *testing.T) {
-	startPlatform(t, nil, nil)
-	withMemberMapper(t, memberMapper())
-	withMemberReads(t, newFakeDynamic(
-		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "web", map[string]string{"app": "web"}), "web-uid", "42"),
+	directOperationPlatform(t,
+		deploymentWithReplicas("web", 2, "web-uid", "42"),
 		objectWithIdentity(unstructuredObject("apps/v1", "Deployment", testNamespace, "worker", map[string]string{"app": "worker"}), "worker-uid", "43"),
 		podWithIdentity("web-0", "pod-uid", "44"),
-	))
+	)
+	allowDirectWrites(t, "patch", "delete", "create")
 
 	previousExec := runPodExec
 	runPodExec = func(context.Context, *memberAccess, string, string, string, []string) (podExecResult, error) {
@@ -229,15 +327,16 @@ func TestDirectOperationsAttachTheAuditChain(t *testing.T) {
 		GrantUID: "perm-allow-uid",
 	}}
 	capture, chains := captureAuditChains()
-	router := newSurfaceRouter(
-		sandboxOperationSession(appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec),
-		resolver, capture)
+	router := newSurfaceRouter(preApprovedSandboxSession("Deployment", "Pod"), resolver, capture)
 
 	applied := perform(router, http.MethodPost,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "",
-		[]byte(`{"manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":2}}}`))
-	if applied.Code != http.StatusOK {
-		t.Fatalf("apply = %d: %s", applied.Code, applied.Body.String())
+		[]byte(`{"manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":3}}}`))
+	if applied.Code != http.StatusForbidden {
+		t.Fatalf("apply = %d, want 403: %s", applied.Code, applied.Body.String())
+	}
+	if !strings.Contains(applied.Body.String(), "change request") {
+		t.Fatalf("apply refusal = %s, want the change-request requirement named", applied.Body.String())
 	}
 	deleted := perform(router, http.MethodDelete,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/worker?apiVersion=apps%2Fv1", "", nil)

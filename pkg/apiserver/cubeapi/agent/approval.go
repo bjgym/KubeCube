@@ -39,7 +39,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
-	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 )
 
@@ -249,9 +248,11 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	operation := impact.Operation
 	if operation == "" {
 		operation, _ = modification.ApprovalOperationForTool(tool)
-	} else {
-		operation = appv1.ApprovalOperation(modification.NormalizeOperation(string(operation)))
 	}
+	// A generic apply is classified by whether the target exists: creating and
+	// modifying are distinct approval operations. An unresolved apply keeps the
+	// generic spelling, which only the legacy apply rule covers.
+	operation = modification.ResolveApplyOperation(operation, impact.Exists)
 
 	constraints := modification.ApprovalConstraints{
 		SessionForbidden: sessionForbidden,
@@ -374,7 +375,7 @@ func toolForModificationOperation(operation appv1.ApprovalOperation) appv1.ToolN
 		return appv1.ToolRequestRestartWorkload
 	case string(appv1.ApprovalOperationDelete):
 		return appv1.ToolResourceDelete
-	case string(appv1.ApprovalOperationApply):
+	case string(appv1.ApprovalOperationApply), string(appv1.ApprovalOperationCreate), string(appv1.ApprovalOperationUpdate):
 		return appv1.ToolResourceApply
 	case string(appv1.ApprovalOperationExec):
 		return appv1.ToolPodExec
@@ -485,22 +486,27 @@ func authorizeModificationImpactRBAC(ctx context.Context, cluster, user string, 
 		return false, err
 	}
 	gvk := gv.WithKind(impact.Kind)
-	cli := clients.Interface().Kubernetes(cluster)
-	if cli == nil {
-		return false, fmt.Errorf("the cluster %q has no platform client", cluster)
+	mapper, err := memberMapperOf(cluster)
+	if err != nil {
+		return false, err
 	}
-	mapping, err := cli.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		return false, err
 	}
 	verb := "patch"
 	subresource := ""
-	switch modification.NormalizeOperation(string(impact.Operation)) {
+	operation := modification.NormalizeOperation(string(impact.Operation))
+	// The generic apply keeps its own RBAC branch below; the split create and
+	// update operations are the classified form of the same write.
+	switch operation {
 	case string(appv1.ApprovalOperationDelete):
 		verb = "delete"
 	case string(appv1.ApprovalOperationExec):
 		verb = "create"
 		subresource = "exec"
+	case string(appv1.ApprovalOperationCreate):
+		verb = "create"
 	case string(appv1.ApprovalOperationApply):
 		if !impact.Exists {
 			verb = "create"
@@ -537,7 +543,7 @@ func ModificationImpactsForApply(existing, desired *unstructured.Unstructured) (
 	if existing == nil {
 		// Creating an object has effects the closed operation catalogue cannot
 		// fully describe. It belongs in a change request.
-		base.Operation = appv1.ApprovalOperationApply
+		base.Operation = appv1.ApprovalOperationCreate
 		base.Incomplete = true
 		return []ModificationImpact{base}, false
 	}
@@ -579,7 +585,7 @@ func ModificationImpactsForApply(existing, desired *unstructured.Unstructured) (
 		// Something outside the known operations changed. It may be a label, a
 		// probe, a volume or a whole new container; none of those can be
 		// expressed by a one-shot modification rule.
-		base.Operation = appv1.ApprovalOperationApply
+		base.Operation = appv1.ApprovalOperationUpdate
 		base.Incomplete = true
 		impacts = append(impacts, base)
 		return impacts, false

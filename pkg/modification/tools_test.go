@@ -181,7 +181,7 @@ func TestCreateDeploymentValidationAndPolicy(t *testing.T) {
 	if verb, res, sub, err := RBACAction(op.Tool, target.Kind); err != nil || verb != "create" || res != "deployments" || sub != "" {
 		t.Errorf("unexpected RBAC action: %q/%q/%q, %v", verb, res, sub, err)
 	}
-	if operation, ok := ApprovalOperationForTool(op.Tool); !ok || operation != appv1.ApprovalOperationApply ||
+	if operation, ok := ApprovalOperationForTool(op.Tool); !ok || operation != appv1.ApprovalOperationCreate ||
 		NormalizeOperation(string(op.Tool)) != string(operation) {
 		t.Errorf("unexpected approval operation: %q", operation)
 	}

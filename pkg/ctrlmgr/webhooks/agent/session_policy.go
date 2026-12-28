@@ -41,6 +41,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -222,6 +223,9 @@ func validateSessionApproval(approval *appv1.SessionApproval) error {
 	}
 	if approval.DefaultAction != "" && !validApprovalAction(approval.DefaultAction) {
 		return fmt.Errorf("the approval default action %q is not Auto, Manual, ChangeRequest or Deny", approval.DefaultAction)
+	}
+	if err := modification.ValidateDecisionTimeout(approval.DecisionTimeout); err != nil {
+		return err
 	}
 
 	kindSeen := make(map[string]appv1.ApprovalAction, len(approval.KindRules))

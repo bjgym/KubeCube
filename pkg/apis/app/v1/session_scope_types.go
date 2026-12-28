@@ -29,6 +29,10 @@ SOFTWARE.
 
 package v1
 
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
 // SessionScopeKind is the level a resource MCP session is created at. A
 // session has exactly one, and it never changes: moving to another level is a
 // new authorization decision, not an edit.
@@ -185,12 +189,19 @@ const (
 type ApprovalOperation string
 
 const (
-	ApprovalOperationGet             ApprovalOperation = "get"
-	ApprovalOperationList            ApprovalOperation = "list"
-	ApprovalOperationEvents          ApprovalOperation = "events"
-	ApprovalOperationLogs            ApprovalOperation = "logs"
-	ApprovalOperationYAML            ApprovalOperation = "yaml"
-	ApprovalOperationApply           ApprovalOperation = "apply"
+	ApprovalOperationGet    ApprovalOperation = "get"
+	ApprovalOperationList   ApprovalOperation = "list"
+	ApprovalOperationEvents ApprovalOperation = "events"
+	ApprovalOperationLogs   ApprovalOperation = "logs"
+	ApprovalOperationYAML   ApprovalOperation = "yaml"
+	// ApprovalOperationApply covers a generic apply. It is the historical
+	// spelling and still matches both creation and modification, so an
+	// existing rule is neither narrowed nor widened by the create/update split.
+	ApprovalOperationApply ApprovalOperation = "apply"
+	// ApprovalOperationCreate covers creating an object that does not exist.
+	ApprovalOperationCreate ApprovalOperation = "create"
+	// ApprovalOperationUpdate covers modifying an existing object.
+	ApprovalOperationUpdate          ApprovalOperation = "update"
 	ApprovalOperationDelete          ApprovalOperation = "delete"
 	ApprovalOperationExec            ApprovalOperation = "exec"
 	ApprovalOperationScale           ApprovalOperation = "scale"
@@ -304,6 +315,13 @@ type SessionApproval struct {
 	// omitted value is treated as Manual.
 	// +optional
 	DefaultAction ApprovalAction `json:"defaultAction,omitempty"`
+
+	// DecisionTimeout overrides the decision window of every modification
+	// request this session submits. An explicit value replaces the default
+	// inherited from administrator guardrails and may shorten or lengthen it
+	// within the legal range; clearing it restores the inheritance.
+	// +optional
+	DecisionTimeout *metav1.Duration `json:"decisionTimeout,omitempty"`
 
 	// KindRules are rules by resource type, optionally by operation.
 	// +optional

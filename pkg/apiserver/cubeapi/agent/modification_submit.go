@@ -508,7 +508,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
-	status := initialModificationStatus(time.Now(), &session, owner, environment, resolution, sub.RequestedTimeout)
+	status := initialModificationStatus(time.Now(), &session, owner, environment, resolution)
 
 	// The snapshot ConfigMap is created before the request because its UID is
 	// part of the immutable preview and therefore of the request digest. An
@@ -638,12 +638,15 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 // initialModificationStatus builds the one status the API writes immediately
 // after creating the record. The base time lets a retry that completes an
 // empty-status record keep a deadline derived from when the record was filed.
-func initialModificationStatus(base time.Time, session *appv1.AgentSession, owner string, environment appv1.Environment, resolution modification.PolicyResolution, requested *metav1.Duration) appv1.ModificationRequestStatus {
+// The deadline comes from the session's explicit approval decision timeout, then
+// the guardrail window, then the platform default; the submission's own
+// requestedTimeout no longer influences it.
+func initialModificationStatus(base time.Time, session *appv1.AgentSession, owner string, environment appv1.Environment, resolution modification.PolicyResolution) appv1.ModificationRequestStatus {
 	required := resourcegroup.ModificationApprovalFor(environment).Approvers
 	if base.IsZero() {
 		base = time.Now()
 	}
-	deadline := metav1.NewTime(modification.EffectiveDeadline(base, requested, resolution))
+	deadline := metav1.NewTime(modification.EffectiveDeadline(base, modification.SessionDecisionTimeout(session), resolution))
 	status := appv1.ModificationRequestStatus{
 		Phase:                      appv1.ModificationRequestPhasePendingUser,
 		Owner:                      owner,
@@ -702,7 +705,7 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 		return nil, modFail(http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", typeName)
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
-	status := initialModificationStatus(existing.CreationTimestamp.Time, session, owner, environment, resolution, existing.Spec.RequestedTimeout)
+	status := initialModificationStatus(existing.CreationTimestamp.Time, session, owner, environment, resolution)
 	if status.ApprovalSnapshot != nil {
 		status.ApprovalSnapshot.Digest = existing.Spec.RequestDigest
 	}

@@ -491,6 +491,30 @@ func TestValidateChangeRequest(t *testing.T) {
 	}
 }
 
+func TestValidateAgentSessionDecisionTimeout(t *testing.T) {
+	session := func(timeout *metav1.Duration) *appv1.AgentSession {
+		return &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+			Owner:    appv1.SessionOwner{User: "alice"},
+			GroupRef: appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
+			Mode:     appv1.SessionModeSandbox,
+			Tools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload},
+			Approval: &appv1.SessionApproval{DecisionTimeout: timeout},
+		}}
+	}
+	if err := ValidateAgentSession(context.Background(), nil, session(nil)); err != nil {
+		t.Fatalf("a session inheriting the decision window was refused: %v", err)
+	}
+	if err := ValidateAgentSession(context.Background(), nil, session(duration(30*time.Minute))); err != nil {
+		t.Fatalf("a session with a longer explicit window was refused: %v", err)
+	}
+	if err := ValidateAgentSession(context.Background(), nil, session(duration(58*time.Second))); err == nil {
+		t.Error("a session window shorter than a minute was accepted")
+	}
+	if err := ValidateAgentSession(context.Background(), nil, session(duration(25*time.Hour))); err == nil {
+		t.Error("a session window longer than a day was accepted")
+	}
+}
+
 func TestValidateChangeRequestUpdate(t *testing.T) {
 	old := validChangeRequest()
 	old.Status.Phase = appv1.ChangeRequestPhasePending

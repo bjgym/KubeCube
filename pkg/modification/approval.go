@@ -305,8 +305,17 @@ func operationListMatches(operations []appv1.ApprovalOperation, operation appv1.
 	return false
 }
 
-func operationMatchesOperation(a, b appv1.ApprovalOperation) bool {
-	return NormalizeOperation(string(a)) == NormalizeOperation(string(b))
+// operationMatchesOperation compares a rule's operation (left) with the
+// operation actually being performed (right). Only the legacy generic apply rule
+// covers the split operations: a rule naming create or update matches that one
+// alone, so a single narrow rule never auto-approves an unresolved apply.
+func operationMatchesOperation(rule, actual appv1.ApprovalOperation) bool {
+	left, right := NormalizeOperation(string(rule)), NormalizeOperation(string(actual))
+	if left == right {
+		return true
+	}
+	return left == string(appv1.ApprovalOperationApply) &&
+		(right == string(appv1.ApprovalOperationCreate) || right == string(appv1.ApprovalOperationUpdate))
 }
 
 func actionRank(action appv1.ApprovalAction) int {
@@ -328,6 +337,11 @@ func actionRank(action appv1.ApprovalAction) int {
 // writers use into one name, so a rule written for "scale" matches the request
 // tool "request_scale_workload" and an apply that detected the same field
 // change. The API's own operation names are the canonical set.
+//
+// Creation and modification are distinct operations. A patch is a modification;
+// "apply" stays the generic historical spelling and matches either, while
+// request_create_deployment is a creation. Callers that know whether the target
+// exists resolve a generic apply through ResolveApplyOperation.
 func NormalizeOperation(operation string) string {
 	trimmed := strings.ToLower(strings.TrimSpace(operation))
 	switch trimmed {
@@ -339,13 +353,30 @@ func NormalizeOperation(operation string) string {
 		return string(appv1.ApprovalOperationRestart)
 	case "request_delete_workload", "delete", "delete_workload", "resource_delete":
 		return string(appv1.ApprovalOperationDelete)
-	case "request_create_deployment", "resource_apply", "apply", "create", "update", "patch":
+	case "request_create_deployment":
+		return string(appv1.ApprovalOperationCreate)
+	case "patch", "update":
+		return string(appv1.ApprovalOperationUpdate)
+	case "resource_apply", "apply":
 		return string(appv1.ApprovalOperationApply)
 	case "pod_exec", "exec":
 		return string(appv1.ApprovalOperationExec)
 	default:
 		return trimmed
 	}
+}
+
+// ResolveApplyOperation resolves the generic apply spelling against the target's
+// existence, which is the one fact that decides whether an apply creates or
+// modifies. A non-apply operation is returned normalized and unchanged.
+func ResolveApplyOperation(operation appv1.ApprovalOperation, exists bool) appv1.ApprovalOperation {
+	if NormalizeOperation(string(operation)) != string(appv1.ApprovalOperationApply) {
+		return appv1.ApprovalOperation(NormalizeOperation(string(operation)))
+	}
+	if !exists {
+		return appv1.ApprovalOperationCreate
+	}
+	return appv1.ApprovalOperationUpdate
 }
 
 // ApprovalOperationForTool is the operation name a tool performs. It is the
@@ -360,7 +391,11 @@ func ApprovalOperationForTool(tool appv1.ToolName) (appv1.ApprovalOperation, boo
 		return appv1.ApprovalOperationRestart, true
 	case appv1.ToolRequestDeleteWorkload, appv1.ToolResourceDelete:
 		return appv1.ApprovalOperationDelete, true
-	case appv1.ToolRequestCreateDeployment, appv1.ToolResourceApply:
+	case appv1.ToolRequestCreateDeployment:
+		return appv1.ApprovalOperationCreate, true
+	case appv1.ToolResourceApply:
+		// The generic apply tool is resolved against the target's existence by
+		// ResolveApplyOperation; it stays the historical apply spelling here.
 		return appv1.ApprovalOperationApply, true
 	case appv1.ToolPodExec:
 		return appv1.ApprovalOperationExec, true

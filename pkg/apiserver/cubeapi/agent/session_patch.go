@@ -43,6 +43,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
@@ -102,6 +103,21 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 	patched.Spec.ModificationApproval = session.Spec.ModificationApproval.DeepCopy()
 	if !reflect.DeepEqual(session.Spec.TTL, patched.Spec.TTL) {
 		delete(patched.Annotations, aiTTLAnnotation)
+	}
+	// A PATCH may carry the unified approval block. It is an authorization
+	// policy, so a change is audited on the same event and channel the
+	// dedicated policy route uses; an unchanged block records nothing. The
+	// outcome follows the response code, so a refusal cannot read as a success.
+	approvalChanged := !reflect.DeepEqual(session.Spec.Approval, patched.Spec.Approval)
+	if approvalChanged {
+		defer func() {
+			event, action := approvalMutation(session.Spec.Approval, patched.Spec.Approval)
+			outcome, reason := "ok", ""
+			if c.Writer.Status() >= http.StatusBadRequest {
+				outcome, reason = "refused", http.StatusText(c.Writer.Status())
+			}
+			auditSessionApprovalMutation(c, event, user, action, outcome, reason, session, nil, patched.Spec.Approval)
+		}()
 	}
 
 	if err := validateScopedSessionFields(&patched.Spec); err != nil {
@@ -176,6 +192,20 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 	}
 	presentSession(addr, patched)
 	succeed(c, gin.H{"session": patched})
+}
+
+// approvalMutation names the event and action a PATCH performs on the unified
+// approval block, using the create/update/delete vocabulary and the events the
+// dedicated session-policy route already emits.
+func approvalMutation(previous, next *appv1.SessionApproval) (*auditutils.EventInfo, string) {
+	switch {
+	case next == nil:
+		return auditutils.DeleteAgentSessionModificationApproval, "delete"
+	case previous == nil:
+		return auditutils.CreateAgentSessionModificationApproval, "create"
+	default:
+		return auditutils.UpdateAgentSessionModificationApproval, "update"
+	}
 }
 
 // applySessionMergePatch applies a JSON merge patch to one session's stored

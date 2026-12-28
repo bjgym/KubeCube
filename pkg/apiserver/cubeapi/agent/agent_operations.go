@@ -86,10 +86,6 @@ func operationSessionOf(c *gin.Context, operation appv1.PermissionOperation) (op
 			return operationSession{}, false
 		}
 		effective, _ := session.EffectiveScope()
-		// A three-level session states what it may write through its scope and
-		// approval rules rather than through the legacy mode alone. A tenant or
-		// project scope never reaches a direct write; a resource-group scope
-		// may, and the shared approval predicate decides it before execution.
 		if !permscope.ScopeAllowsOperation(permscope.Kind(effective.Kind), operation) {
 			fail(c, http.StatusForbidden, "a %s session cannot perform the %s operation directly", effective.Kind, operation)
 			return operationSession{}, false

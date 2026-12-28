@@ -559,9 +559,9 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 	var mode appv1.SessionMode
 	var err error
 	if grain {
-		mode, err = grainSessionMode(sessionRequestMode(requested.Spec), group.Spec.Agent.DefaultMode)
+		mode, err = grainSessionMode(sessionRequestMode(requested.Spec), appv1.SessionModeReadOnly)
 	} else {
-		mode, err = sessionModeOf(sessionRequestMode(requested.Spec), group.Spec.Agent.DefaultMode)
+		mode, err = sessionModeOf(sessionRequestMode(requested.Spec), appv1.SessionModeReadOnly)
 	}
 	if err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())

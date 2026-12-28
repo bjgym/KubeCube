@@ -32,10 +32,12 @@ package agent
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -563,8 +565,94 @@ func TestSessionApprovalAuditRecordsChangesAndRefusals(t *testing.T) {
 	}
 }
 
-// TestSessionRebuildAudit covers the AgentSession.Rebuild records for a
-// successful explicit recreate and for the refusal paths that leave the old
+// TestSessionApprovalPatchMergeSemantics covers the JSON merge patch a PATCH
+// applies to a session's unified approval block, and the event/action a changed
+// block is recorded under. No cluster is involved: the merge and the mapping are
+// both pure.
+func TestSessionApprovalPatchMergeSemantics(t *testing.T) {
+	seed := modTestSession()
+	seed.Spec.Approval = &appv1.SessionApproval{
+		DefaultAction:   appv1.ApprovalActionManual,
+		DecisionTimeout: &metav1.Duration{Duration: 10 * time.Minute},
+		KindRules:       []appv1.KindApprovalRule{{Kind: "apps/v1/Deployment", Action: appv1.ApprovalActionManual}},
+	}
+
+	// Clearing only the timeout keeps the default action and the kind rule.
+	merged, err := applySessionMergePatch(seed, []byte(`{"spec":{"approval":{"decisionTimeout":null}}}`))
+	if err != nil {
+		t.Fatalf("merge timeout clear: %v", err)
+	}
+	if merged.Spec.Approval == nil || merged.Spec.Approval.DecisionTimeout != nil ||
+		merged.Spec.Approval.DefaultAction != appv1.ApprovalActionManual ||
+		len(merged.Spec.Approval.KindRules) != 1 || merged.Spec.Approval.KindRules[0].Kind != "apps/v1/Deployment" {
+		t.Fatalf("timeout clear lost the rest of the policy: %+v", merged.Spec.Approval)
+	}
+
+	// A whole-block null clears every rule, not just the timeout.
+	cleared, err := applySessionMergePatch(seed, []byte(`{"spec":{"approval":null}}`))
+	if err != nil {
+		t.Fatalf("merge block clear: %v", err)
+	}
+	if cleared.Spec.Approval != nil {
+		t.Fatalf("block clear kept %+v", cleared.Spec.Approval)
+	}
+
+	// The mapping names one event and action per transition.
+	for _, tc := range []struct {
+		name     string
+		previous *appv1.SessionApproval
+		next     *appv1.SessionApproval
+		event    *auditutils.EventInfo
+		action   string
+	}{
+		{"first block", nil, seed.Spec.Approval, auditutils.CreateAgentSessionModificationApproval, "create"},
+		{"edited block", seed.Spec.Approval, merged.Spec.Approval, auditutils.UpdateAgentSessionModificationApproval, "update"},
+		{"cleared block", seed.Spec.Approval, nil, auditutils.DeleteAgentSessionModificationApproval, "delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event, action := approvalMutation(tc.previous, tc.next)
+			if event != tc.event || action != tc.action {
+				t.Fatalf("mutation = %v/%s, want %v/%s", event, action, tc.event, tc.action)
+			}
+		})
+	}
+
+	// The record names the session and carries the requested block, never a
+	// reconstructed stored policy. A refusal writes the deny/refused chain.
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name    string
+		action  string
+		next    *appv1.SessionApproval
+		outcome string
+		chain   auditutils.Chain
+	}{
+		{"ok", "create", seed.Spec.Approval, "ok", auditutils.Chain{Decision: "allow", Result: "ok"}},
+		{"refused", "delete", nil, "refused", auditutils.Chain{Decision: "deny", Result: "refused"}},
+	} {
+		t.Run("payload "+tc.name, func(t *testing.T) {
+			captured := &capturedModificationAudit{}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPatch, "/", nil)
+			event, _ := approvalMutation(nil, tc.next)
+			auditSessionApprovalMutation(c, event, testUser, tc.action, tc.outcome, "", seed, nil, tc.next)
+			captureModificationAudit(c, captured)
+			if captured.eventName != event.EventName || captured.chain != tc.chain {
+				t.Fatalf("audit = %q %+v, want %q %+v", captured.eventName, captured.chain, event.EventName, tc.chain)
+			}
+			payload := decodeSessionPolicyAudit(t, captured.eventBody)
+			if payload.Event != tc.action || payload.Actor != testUser || payload.Outcome != tc.outcome ||
+				payload.SessionName != seed.Name || payload.SessionUID != string(seed.UID) ||
+				payload.Owner != seed.Spec.Owner.User || payload.Spec != nil ||
+				(payload.Approval != nil) != (tc.next != nil) || strings.Contains(captured.eventBody, "defaultApprovedMembers") {
+				t.Fatalf("payload = %+v", payload)
+			}
+		})
+	}
+}
+
+// TestSessionRebuildAudit covers the AgentSession.Rebuild records for a// successful explicit recreate and for the refusal paths that leave the old
 // session in place.
 func TestSessionRebuildAudit(t *testing.T) {
 	oldApproval := func() *appv1.SessionModificationApproval {

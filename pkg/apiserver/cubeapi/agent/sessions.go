@@ -146,9 +146,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 	var mode appv1.SessionMode
 	var err error
 	if grain {
-		mode, err = grainSessionMode(requestedMode, group.Spec.Agent.DefaultMode)
+		mode, err = grainSessionMode(requestedMode, appv1.SessionModeReadOnly)
 	} else {
-		mode, err = sessionModeOf(requestedMode, group.Spec.Agent.DefaultMode)
+		mode, err = sessionModeOf(requestedMode, appv1.SessionModeReadOnly)
 	}
 	if err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())

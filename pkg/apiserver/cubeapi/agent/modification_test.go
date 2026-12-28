@@ -824,6 +824,57 @@ func TestModificationSubmissionRefusesKindTheGroupDenies(t *testing.T) {
 	}
 }
 
+// The decision window belongs to the session's approval configuration. An
+// explicit session decisionTimeout governs the deadline, an administrator
+// guardrail window is inherited as written (not clipped to the platform
+// default), and the submission's own requestedTimeout no longer moves it.
+func TestModificationDeadlineFollowsSessionDecisionTimeout(t *testing.T) {
+	platform := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-platform-window", Namespace: "kubecube-system"},
+		Spec: appv1.ModificationApprovalPolicySpec{
+			Scope:           appv1.ModificationPolicyScopePlatform,
+			DecisionTimeout: &metav1.Duration{Duration: 30 * time.Minute},
+		},
+	}
+	cases := []struct {
+		name     string
+		approval *appv1.SessionApproval
+		policy   []client.Object
+		want     time.Duration
+	}{
+		{"inherits the administrator window", nil, []client.Object{platform}, 30 * time.Minute},
+		{"explicit session window", &appv1.SessionApproval{DecisionTimeout: &metav1.Duration{Duration: 20 * time.Minute}}, nil, 20 * time.Minute},
+		{"platform default", nil, nil, 15 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := modTestSession()
+			session.Spec.Approval = tc.approval
+			_, session = modTestPlatformWithSession(t, appv1.EnvironmentDev,
+				modTestDeploymentIn(modTestNamespace, "web", 2), session, tc.policy, nil)
+			withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+				return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+			})
+			started := time.Now()
+			body := fmt.Sprintf(`{"namespace":%q,"apiVersion":"apps/v1","kind":"Deployment","name":"web","replicas":3,
+				"reason":"capacity for a release","requestedTimeout":"2m","idempotencyKey":"deadline-window"}`,
+				modTestNamespace)
+			submitted := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale, body)
+			if submitted.Code != http.StatusAccepted {
+				t.Fatalf("submit = %d, want 202: %s", submitted.Code, submitted.Body.String())
+			}
+			request := getModification(t, session.Namespace, decodeReceipt(t, submitted).RequestID)
+			if request.Status.DecisionDeadline == nil {
+				t.Fatal("the request carries no decision deadline")
+			}
+			window := request.Status.DecisionDeadline.Time.Sub(started)
+			if window < tc.want-time.Minute || window > tc.want+time.Minute {
+				t.Fatalf("decision window = %s, want %s", window, tc.want)
+			}
+		})
+	}
+}
+
 func TestClassifyModificationExecution(t *testing.T) {
 	base := modificationExecutionResult{AttemptUID: "a1"}
 	applied := classifyModificationExecution(base, "alice", nil)
