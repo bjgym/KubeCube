@@ -31,6 +31,7 @@ package agent
 
 import (
 	"context"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -128,7 +129,7 @@ type effectivePermissionsView struct {
 	Capabilities            []string                      `json:"capabilities,omitempty"`
 	AgentEnvGateway         *appv1.AgentEnvGateway        `json:"agentEnvGateway,omitempty"`
 	EnvironmentCapabilities []appv1.EnvironmentCapability `json:"environmentCapabilities,omitempty"`
-	Tools                   []string                      `json:"tools,omitempty"`
+	Tools                   []string                      `json:"tools"`
 	Operations              []string                      `json:"operations,omitempty"`
 	Approval                *appv1.SessionApproval        `json:"approval,omitempty"`
 	GroupPolicy             *effectiveGroupPolicy         `json:"groupPolicy,omitempty"`
@@ -226,6 +227,23 @@ func computeEffectivePermissions(
 		Resources:               make([]effectiveResourceView, 0),
 		Permissions:             make([]effectivePermissionPreview, 0),
 		GeneratedAt:             time.Now().UTC().Format(time.RFC3339),
+	}
+	// Keep session.tools as the requested set and tools as the effective catalogue.
+	if configured := mcp.BusinessTools(&session.Spec); len(configured) > 0 {
+		excluded := make(map[string]bool, len(configured))
+		for _, tool := range configured {
+			excluded[tool.Name] = true
+		}
+		for _, tool := range mcp.EffectiveBusinessTools(&session.Spec) {
+			delete(excluded, tool.Name)
+		}
+		filtered := view.Tools[:0]
+		for _, name := range view.Tools {
+			if !excluded[name] {
+				filtered = append(filtered, name)
+			}
+		}
+		view.Tools = filtered
 	}
 	for _, operation := range candidateOperations(session) {
 		view.Operations = append(view.Operations, string(operation))
@@ -381,6 +399,14 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 	if group != nil {
 		constraints.GroupLimits = group.Spec.OperationLimits
 	}
+	environment := s.Spec.AgentEnvGateway == nil && sc.Kind != appv1.SessionScopeKindResourceGroup
+	enabled := make(map[[3]string]bool)
+	if environment {
+		for _, tool := range view.Tools {
+			g, kind, op := mcp.EnvironmentToolPermission(tool)
+			enabled[[3]string{g, kind, op}] = true
+		}
+	}
 	add := func(g, kind, raw string, t modification.ApprovalTarget) {
 		if len(view.Permissions) >= 500 {
 			view.Truncated = true
@@ -392,6 +418,8 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 		if cap, known := scope.EnvironmentCapabilityForTool(raw); known && kind == "AgentEnvironment" {
 			if mapped, found := scope.ApprovalOperationForEnvironmentCapability(cap); found {
 				op = mapped
+			} else if modification.IsDirectTool(appv1.ToolName(raw)) {
+				op = appv1.ApprovalOperationUpdate
 			}
 		}
 		read := permission.IsReadOperation(appv1.PermissionOperation(raw))
@@ -405,8 +433,13 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 				hasTool = true
 			}
 		}
+		native := environment && (g == "agentenv.kubecube.io" || g == appv1.GroupVersion.Group && kind == "AgentEnvironment")
 		if !ok {
 			row.Outcome, row.Action = "Denied", appv1.ApprovalActionDeny
+		} else if native && !enabled[[3]string{g, kind, raw}] {
+			row.Outcome, row.Reason = "Denied", "tool-unavailable"
+		} else if native && (read || scope.IsEnvironmentTool(raw) && !modification.IsDirectTool(appv1.ToolName(raw))) {
+			row.Reason = "target-required"
 		} else if !hasTool && (read || toolForModificationOperation(op) != "") && kind != "AgentEnvironment" && g != "agentenv.kubecube.io" {
 			row.Outcome, row.Reason = "Denied", "tool-unavailable"
 		} else if read && g != "agentenv.kubecube.io" && kind != "AgentEnvironment" {

@@ -157,7 +157,7 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 	}
 	if facts.Scoped {
 		resolved.Scoped = true
-		resolved.business = BusinessTools(&recorded.Spec)
+		resolved.business = EffectiveBusinessTools(&recorded.Spec)
 		resolved.Scope = facts.Scope
 		resolved.Permissions = facts.Permissions.DeepCopy()
 		resolved.AgentEnvGateway = recorded.Spec.AgentEnvGateway.DeepCopy()

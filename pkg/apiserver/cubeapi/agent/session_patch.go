@@ -281,12 +281,8 @@ func checkSessionPatchImmutability(current, patched *appv1.AgentSession) error {
 	}
 	oldScope, oldExplicit := current.EffectiveScope()
 	newScope, newExplicit := patched.EffectiveScope()
-	if oldScope.Kind == appv1.SessionScopeKindTenant || oldScope.Kind == appv1.SessionScopeKindProject {
-		currentFixed, currentHasFixed := mcp.FixedEnvironment(current.Spec.Selection)
-		patchedFixed, patchedHasFixed := mcp.FixedEnvironment(patched.Spec.Selection)
-		if currentHasFixed && (!patchedHasFixed || currentFixed != patchedFixed) {
-			return errString("rebuild the session to change or remove its fixed environment")
-		}
+	if err := mcp.ValidateFixedEnvironmentUpdate(current, patched); err != nil {
+		return err
 	}
 	if patched.Spec.Owner.User != current.Spec.Owner.User {
 		return errString("a session's owner cannot change; open a new session for another owner")

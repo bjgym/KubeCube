@@ -103,3 +103,17 @@ func FixedEnvironment(selection *appv1.SessionSelection) (appv1.TargetObject, bo
 	}
 	return anchor, found
 }
+
+// ValidateFixedEnvironmentUpdate keeps an issued session bound to its original anchor.
+func ValidateFixedEnvironmentUpdate(old, current *appv1.AgentSession) error {
+	scope, _ := old.EffectiveScope()
+	if scope.Kind != appv1.SessionScopeKindTenant && scope.Kind != appv1.SessionScopeKindProject {
+		return nil
+	}
+	if before, fixed := FixedEnvironment(old.Spec.Selection); fixed {
+		if after, ok := FixedEnvironment(current.Spec.Selection); !ok || before != after {
+			return fmt.Errorf("rebuild the session to change or remove its fixed environment")
+		}
+	}
+	return nil
+}

@@ -36,6 +36,7 @@ import (
 	"strings"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
@@ -198,6 +199,31 @@ func BusinessTools(spec *appv1.AgentSessionSpec) []Tool {
 	for _, name := range spec.Tools {
 		if t, ok := gatewayCatalogues[access][string(name)]; ok {
 			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// EffectiveBusinessTools narrows the configured catalogue without changing the saved grants.
+func EffectiveBusinessTools(spec *appv1.AgentSessionSpec) []Tool {
+	tools := BusinessTools(spec)
+	if len(tools) == 0 {
+		return nil
+	}
+	anchor, fixed := FixedEnvironment(spec.Selection)
+	explicit := spec.Selection != nil && spec.Selection.Mode == appv1.SessionSelectionModeExplicit
+	out := tools[:0]
+	for _, tool := range tools {
+		group, kind, op := EnvironmentToolPermission(tool.Name)
+		var ns, name, uid string
+		if kind == "AgentEnvironment" {
+			if explicit && !fixed && modification.IsDirectTool(appv1.ToolName(tool.Name)) {
+				continue
+			}
+			ns, name, uid = anchor.Namespace, anchor.Name, anchor.UID
+		}
+		if ok, _ := scope.SessionOperationAllowed(spec.Permissions, spec.Scope.Ref.Cluster, group, kind, ns, name, uid, op); ok {
+			out = append(out, tool)
 		}
 	}
 	return out

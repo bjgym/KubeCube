@@ -96,7 +96,8 @@ func listEnvironmentTools(c *gin.Context) {
 		succeed(c, gin.H{"tools": mcp.AgentEnvGatewayTools(gateway)})
 		return
 	}
-	if tools := mcp.BusinessTools(&session.Spec); len(tools) > 0 {
+	if session.Spec.Scope != nil && session.Spec.Scope.Kind != appv1.SessionScopeKindResourceGroup {
+		tools := mcp.EffectiveBusinessTools(&session.Spec)
 		succeed(c, gin.H{"tools": tools})
 		return
 	}

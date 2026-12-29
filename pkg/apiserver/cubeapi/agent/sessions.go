@@ -65,26 +65,27 @@ type createSessionRequest struct {
 	Spec              appv1.AgentSessionSpec        `json:"spec"`
 	Recreate          bool                          `json:"recreate,omitempty"`
 
-	resetTTL bool
+	resetTTL, resetApproval bool
 }
 
-// UnmarshalJSON preserves the distinction between inheriting an omitted TTL
-// on rebuild and explicitly returning to the platform default with ttl: null.
+// On rebuild, omitted fields inherit the old value. Explicit null clears it.
 func (r *createSessionRequest) UnmarshalJSON(data []byte) error {
 	type request createSessionRequest
 	if err := json.Unmarshal(data, (*request)(r)); err != nil {
 		return err
 	}
-	if r.Recreate && r.Spec.TTL == nil {
+	if r.Recreate {
 		var fields struct {
 			Spec struct {
-				TTL json.RawMessage `json:"ttl"`
+				TTL      json.RawMessage `json:"ttl"`
+				Approval json.RawMessage `json:"approval"`
 			} `json:"spec"`
 		}
 		if err := json.Unmarshal(data, &fields); err != nil {
 			return err
 		}
-		r.resetTTL = fields.Spec.TTL != nil
+		r.resetTTL = r.Spec.TTL == nil && fields.Spec.TTL != nil
+		r.resetApproval = r.Spec.Approval == nil && fields.Spec.Approval != nil
 	}
 	return nil
 }
@@ -313,7 +314,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		if session.Spec.Permissions == nil {
 			session.Spec.Permissions = rebuildFrom.Spec.Permissions.DeepCopy()
 		}
-		if session.Spec.Approval == nil && rebuildFrom.Spec.Approval != nil {
+		if !requested.resetApproval && session.Spec.Approval == nil && rebuildFrom.Spec.Approval != nil {
 			session.Spec.Approval = rebuildFrom.Spec.Approval.DeepCopy()
 		}
 		if !requested.resetTTL && session.Spec.TTL == nil && rebuildFrom.Spec.TTL != nil {

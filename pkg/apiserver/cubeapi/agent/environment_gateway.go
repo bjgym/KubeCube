@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/gin-gonic/gin"
@@ -90,7 +91,7 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 			return claims, false
 		}
 		access, fixed = gateway.Scope, gateway.EnvironmentID
-	} else if !businessAllows(spec, tool) {
+	} else if !slices.ContainsFunc(mcp.EffectiveBusinessTools(spec), func(t mcp.Tool) bool { return t.Name == tool }) {
 		fail(c, http.StatusForbidden, "the session does not grant this operation")
 		return claims, false
 	}

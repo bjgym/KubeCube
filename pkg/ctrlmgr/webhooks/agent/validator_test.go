@@ -430,3 +430,25 @@ func TestValidateChangeRequestUpdate(t *testing.T) {
 		t.Error("an applied change was accepted straight from pending, before anyone accepted it")
 	}
 }
+
+func TestFixedEnvironmentUpdate(t *testing.T) {
+	s := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+		Scope: &appv1.SessionScope{Kind: appv1.SessionScopeKindProject},
+		Selection: &appv1.SessionSelection{Mode: appv1.SessionSelectionModeExplicit, Resources: []appv1.TargetObject{
+			{Kind: "AgentEnvironment", Name: "env", Namespace: "ns", UID: "a"},
+		}},
+	}}
+	next := s.DeepCopy()
+	next.Spec.Selection.Resources = append(next.Spec.Selection.Resources, appv1.TargetObject{Kind: "Pod", UID: "pod"})
+	if err := ValidateAgentSessionUpdate(context.Background(), nil, s, next); err != nil {
+		t.Fatal(err)
+	}
+	next.Spec.Selection.Resources[0].UID = "b"
+	if ValidateAgentSessionUpdate(context.Background(), nil, s, next) == nil {
+		t.Fatal("accepted a different UID")
+	}
+	next.Spec.Selection = nil
+	if ValidateAgentSessionUpdate(context.Background(), nil, s, next) == nil {
+		t.Fatal("removed the fixed target")
+	}
+}

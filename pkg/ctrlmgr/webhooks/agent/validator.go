@@ -428,6 +428,9 @@ func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, 
 	if old.Spec.Owner.User != current.Spec.Owner.User {
 		return fmt.Errorf("a session's owner cannot change: it is the identity every action is attributed to")
 	}
+	if err := mcp.ValidateFixedEnvironmentUpdate(old, current); err != nil {
+		return err
+	}
 	if err := validateSessionScopeUpdate(old, current); err != nil {
 		return err
 	}

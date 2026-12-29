@@ -30,6 +30,7 @@ SOFTWARE.
 package agent
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -206,5 +207,21 @@ func TestCreateSessionDefaultToolsFollowSandbox(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRebuildExplicitApprovalReset(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		reset bool
+	}{
+		{`{"recreate":true,"spec":{"ttl":"30m","approval":null}}`, true},
+		{`{"recreate":true,"spec":{"ttl":null}}`, false},
+		{`{"recreate":true,"spec":{"approval":{"decisionTimeout":"12m"}}}`, false},
+	} {
+		var req createSessionRequest
+		if err := json.Unmarshal([]byte(tc.body), &req); err != nil || req.resetApproval != tc.reset {
+			t.Fatalf("body=%s reset=%t err=%v", tc.body, req.resetApproval, err)
+		}
 	}
 }

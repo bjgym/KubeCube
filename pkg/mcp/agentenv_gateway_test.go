@@ -326,3 +326,28 @@ func TestBusinessToolsRequireExplicitGrant(t *testing.T) {
 		t.Fatal("ambiguous environment selection fell back to user tools")
 	}
 }
+
+func TestEffectiveBusinessToolsNarrowing(t *testing.T) {
+	s := &appv1.AgentSessionSpec{
+		Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Cluster: "pivot"}},
+		Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityEnvironment},
+		Tools:        []appv1.ToolName{"project_list", "shell_exec", "pipeline_run_logs"},
+	}
+	if len(EffectiveBusinessTools(s)) != 3 {
+		t.Fatal("missing unrestricted tools")
+	}
+	s.Selection = &appv1.SessionSelection{Mode: appv1.SessionSelectionModeExplicit, Resources: []appv1.TargetObject{{Kind: "ConfigMap", UID: "cfg"}}}
+	if got := EffectiveBusinessTools(s); len(got) != 2 || got[0].Name != "project_list" || got[1].Name != "pipeline_run_logs" {
+		t.Fatal(got)
+	}
+	s.Permissions = &appv1.SessionPermissions{Operations: &[]appv1.SessionKindPermission{
+		{Group: "agentenv.kubecube.io", Kind: "PipelineRun", Operations: []string{"logs"}},
+	}}
+	if got := EffectiveBusinessTools(s); len(got) != 1 || got[0].Name != "pipeline_run_logs" {
+		t.Fatal(got)
+	}
+	*s.Permissions.Operations = nil
+	if len(EffectiveBusinessTools(s)) != 0 || len(s.Tools) != 3 {
+		t.Fatal("empty table must disable, not erase, selected tools")
+	}
+}

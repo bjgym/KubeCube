@@ -359,7 +359,7 @@ func (h *Handler) createControlPlaneSession(c *gin.Context, user string, request
 		if session.Spec.Permissions == nil {
 			session.Spec.Permissions = previous.Spec.Permissions.DeepCopy()
 		}
-		if session.Spec.Approval == nil && previous.Spec.Approval != nil {
+		if !requested.resetApproval && session.Spec.Approval == nil && previous.Spec.Approval != nil {
 			session.Spec.Approval = previous.Spec.Approval.DeepCopy()
 		}
 		if !requested.resetTTL && session.Spec.TTL == nil && previous.Spec.TTL != nil {

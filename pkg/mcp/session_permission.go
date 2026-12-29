@@ -161,6 +161,12 @@ func environmentToolTarget(tool string) (group, kind string, ok bool) {
 	}
 }
 
+// EnvironmentToolPermission is the permission row used for discovery and preview.
+func EnvironmentToolPermission(tool string) (group, kind, operation string) {
+	group, kind, _ = environmentToolTarget(tool)
+	return group, kind, sessionEnvironmentOperation(tool)
+}
+
 // environmentToolPermissionAllows is the discovery half of the environment
 // permission check. Object rules cannot be evaluated without a target; the
 // execution decision in DecideEnvironmentCall evaluates them with the anchor
@@ -203,8 +209,8 @@ func (s Session) authorizeToolPermission(tool Tool) error {
 	if s.Permissions == nil {
 		return nil
 	}
-	if group, kind, ok := environmentToolTarget(tool.Name); ok {
-		return s.requirePermission(tool.Name, []string{sessionEnvironmentOperation(tool.Name)}, group, kind, "", "", "")
+	if group, kind, op := EnvironmentToolPermission(tool.Name); kind != "" {
+		return s.requirePermission(tool.Name, []string{op}, group, kind, "", "", "")
 	}
 	switch tool.Name {
 	case string(appv1.ToolPodExec):
@@ -284,8 +290,8 @@ func (s Session) authorizeCall(tool Tool, arguments json.RawMessage) error {
 	if s.Permissions == nil {
 		return nil
 	}
-	if group, kind, ok := environmentToolTarget(tool.Name); ok {
-		return s.requirePermission(tool.Name, []string{sessionEnvironmentOperation(tool.Name)}, group, kind, "", "", "")
+	if group, kind, op := EnvironmentToolPermission(tool.Name); kind != "" {
+		return s.requirePermission(tool.Name, []string{op}, group, kind, "", "", "")
 	}
 	if len(arguments) == 0 {
 		return nil
