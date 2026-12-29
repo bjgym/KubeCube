@@ -260,6 +260,15 @@ func (d *reviewedDriver) Create(key string, r *release.Release) error {
 	if d.ctx.Err() != nil || !sameContent(r, p.after) {
 		return ErrChanged
 	}
+	// Test-only hooks are absent from the deployment digest. Validate their
+	// live render as well, since Helm stores them with the pending revision.
+	for _, hook := range r.Hooks {
+		if testOnly(hook) {
+			if _, err := d.client.objects(hook.Manifest, true); err != nil {
+				return ErrChanged
+			}
+		}
+	}
 	current, err := d.client.load(p.request.Name, 0)
 	if p.before == nil {
 		if !errors.Is(err, driver.ErrReleaseNotFound) {

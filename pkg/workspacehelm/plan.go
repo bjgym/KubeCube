@@ -269,7 +269,7 @@ func (c *Client) review(ctx context.Context, p *prepared) error {
 			}
 		}
 	}
-	// Include both exact release payloads. Redacted before/after values alone
+	// Include both deployment payloads. Redacted before/after values alone
 	// cannot bind changes to secrets, hooks, or charts with unchanged versions.
 	p.plan.Digest, err = digest([]interface{}{p.request, p.targetUID, content(p.before), content(p.after)})
 	return err
@@ -307,8 +307,30 @@ func content(r *release.Release) interface{} {
 	if r == nil {
 		return nil
 	}
-	return []interface{}{r.Name, r.Namespace, r.Version, chartTree(r.Chart), r.Config, r.Manifest, r.Hooks}
+	// Chart tests often render random resource names. Only "helm test" runs
+	// these hooks. Keep the templates pinned and include any hook that can
+	// also run during a release operation, even if it has a test event.
+	var hooks []*release.Hook
+	for _, hook := range r.Hooks {
+		if !testOnly(hook) {
+			hooks = append(hooks, hook)
+		}
+	}
+	return []interface{}{r.Name, r.Namespace, r.Version, chartTree(r.Chart), r.Config, r.Manifest, hooks}
 }
+
+func testOnly(h *release.Hook) bool {
+	if h == nil || len(h.Events) == 0 {
+		return false
+	}
+	for _, event := range h.Events {
+		if event != release.HookTest {
+			return false
+		}
+	}
+	return true
+}
+
 func chartTree(ch *chart.Chart) []interface{} {
 	if ch == nil {
 		return nil

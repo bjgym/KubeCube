@@ -162,10 +162,48 @@ data:
 	if err = guard.Create("secret", &tampered); !errors.Is(err, ErrChanged) {
 		t.Fatalf("accepted post-review render: %v", err)
 	}
+	tampered = *p.after
+	tampered.Hooks = append(tampered.Hooks, &release.Hook{
+		Events:   []release.HookEvent{release.HookTest},
+		Manifest: "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: test, namespace: other}\n",
+	})
+	if err = guard.Create("secret", &tampered); !errors.Is(err, ErrChanged) {
+		t.Fatalf("stored an out-of-scope test hook: %v", err)
+	}
 	api.mu.Lock()
 	defer api.mu.Unlock()
 	if len(api.secrets) != 0 {
 		t.Fatal("approval mismatch created a release")
+	}
+}
+
+func TestTestHookNamesDoNotInvalidateApproval(t *testing.T) {
+	c, _ := testClient(t)
+	ch := demoChart()
+	ch.Templates = append(ch.Templates, &chart.File{Name: "templates/tests/check.yaml", Data: []byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: check-{{ randAlphaNum 10 | lower }}
+  annotations:
+    helm.sh/hook: test
+`)})
+	plan := reviewApply(t, c, Request{Action: "install", Name: "site", Chart: ch}, "add")
+	if len(plan.Hooks) != 0 {
+		t.Fatal("test hook scheduled for install")
+	}
+	stored, err := c.load("site", 1)
+	if err != nil || len(stored.Hooks) != 1 {
+		t.Fatalf("test hook not stored: %v", err)
+	}
+	for _, events := range [][]release.HookEvent{nil, {release.HookTest, release.HookPreDelete}, {release.HookPreInstall}} {
+		stored.Hooks[0].Events = events
+		other := *stored
+		hook := *stored.Hooks[0]
+		hook.Manifest += "\n# changed"
+		other.Hooks = []*release.Hook{&hook}
+		if sameContent(stored, &other) {
+			t.Errorf("ignored hook drift for events %v", events)
+		}
 	}
 }
 
