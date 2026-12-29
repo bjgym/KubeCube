@@ -53,7 +53,6 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
-	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 const (
@@ -67,9 +66,8 @@ type operationSession struct {
 }
 
 // operationSessionOf resolves the session and the tool that carries one
-// operation. Direct operations are deliberately limited to sandbox sessions:
-// the session mode is the platform's existing opt-in for work that changes or
-// enters a member, and namespace-grain sessions have no write path at all.
+// operation. Whether the operation may run is decided by the unified resolver
+// against the live grant, scope, selection, capability and owner RBAC.
 func operationSessionOf(c *gin.Context, operation appv1.PermissionOperation) (operationSession, bool) {
 	session, ok := requireAgentSession(c)
 	if !ok {
@@ -79,17 +77,6 @@ func operationSessionOf(c *gin.Context, operation appv1.PermissionOperation) (op
 	if !ok {
 		fail(c, http.StatusBadRequest, "the operation %q has no tool", operation)
 		return operationSession{}, false
-	}
-	if session.Spec.Mode != appv1.SessionModeSandbox && permission.IsMutatingOperation(operation) {
-		if !sessionUsesApprovalModel(&session) {
-			fail(c, http.StatusForbidden, "direct operations require a sandbox session; a readonly session cannot apply, delete or exec")
-			return operationSession{}, false
-		}
-		effective, _ := session.EffectiveScope()
-		if !permscope.ScopeAllowsOperation(permscope.Kind(effective.Kind), operation) {
-			fail(c, http.StatusForbidden, "a %s session cannot perform the %s operation directly", effective.Kind, operation)
-			return operationSession{}, false
-		}
 	}
 	allowed := false
 	for _, name := range session.Spec.Tools {

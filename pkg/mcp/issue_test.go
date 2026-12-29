@@ -40,12 +40,13 @@ import (
 )
 
 func readyAgentSession() *appv1.AgentSession {
+	enabled := true
 	return &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Name: "sess-7f3a", Namespace: "kubecube-project-demo-space1", UID: types.UID("sess-uid")},
 		Spec: appv1.AgentSessionSpec{
 			Owner:    appv1.SessionOwner{User: "alice", Client: "claude-desktop"},
 			GroupRef: appv1.GroupRef{Name: "shop-web", UID: "8f2c-4d91", Cluster: "member-a", Namespace: "kubecube-project-demo-space1"},
-			Mode:     appv1.SessionModeSandbox,
+			Sandbox:  appv1.SandboxSpec{Enabled: &enabled},
 			Tools:    []appv1.ToolName{appv1.ToolDescribeGroup, appv1.ToolSandboxApply},
 		},
 		Status: appv1.AgentSessionStatus{
@@ -105,7 +106,7 @@ func TestIssuedTokenEstablishesTheRecordedSession(t *testing.T) {
 	if established.UID != string(session.UID) ||
 		established.GroupUID != session.Spec.GroupRef.UID ||
 		established.SandboxNamespaceUID != session.Status.SandboxNamespaceUID ||
-		established.Mode != Mode(session.Spec.Mode) ||
+		established.Mode != ModeSandbox ||
 		len(established.Tools) != len(session.Spec.Tools) {
 		t.Errorf("established = %+v, want the session the platform recorded", established)
 	}
@@ -131,7 +132,7 @@ func TestSessionClaimsOfRefuses(t *testing.T) {
 		{
 			name: "a read-only session without a sandbox",
 			change: func(s *appv1.AgentSession) {
-				s.Spec.Mode = appv1.SessionModeReadOnly
+				s.Spec.Sandbox.Enabled = nil
 				s.Status.SandboxNamespaceUID = ""
 			},
 			wantErr: false,
@@ -149,11 +150,6 @@ func TestSessionClaimsOfRefuses(t *testing.T) {
 		{
 			name:    "a session with no UID",
 			change:  func(s *appv1.AgentSession) { s.UID = "" },
-			wantErr: true,
-		},
-		{
-			name:    "a session in a mode this surface does not know",
-			change:  func(s *appv1.AgentSession) { s.Spec.Mode = appv1.SessionMode("administrator") },
 			wantErr: true,
 		},
 		{

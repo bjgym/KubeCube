@@ -143,7 +143,6 @@ func grainSession(storage, name string, phase appv1.SessionPhase) *appv1.AgentSe
 				Cluster:   grainCluster,
 				Namespace: storage,
 			},
-			Mode:  appv1.SessionModeReadOnly,
 			Tools: agentgrain.GrainSessionTools(),
 		},
 		Status: appv1.AgentSessionStatus{Phase: phase, ExpiresAt: &expiresAt},
@@ -347,16 +346,17 @@ func TestGrainSessionIsReadonlyAndRefusesWriteToolsAndTTL(t *testing.T) {
 		grainSession(storage, "sess-existing", appv1.SessionPhasePending),
 	}, nil)
 	router := newManualRouter()
-	groupPath := "/api/v1/cube/resourcegroups/gym/shop-web/sessions?cluster=sit-98"
+	groupPath := "/api/v1/cube/agentsessions?cluster=sit-98"
+	const groupRef = `"groupRef":{"name":"shop-web","namespace":"gym","cluster":"sit-98"}`
 
 	for name, body := range map[string]string{
-		"sandbox mode":              `{"metadata":{"name":"sess-sandbox"},"spec":{"mode":"sandbox"}}`,
-		"write tool":                `{"metadata":{"name":"sess-write"},"spec":{"mode":"readonly","tools":["get_resource","sandbox_apply"]}}`,
-		"propose tool":              `{"metadata":{"name":"sess-propose"},"spec":{"mode":"readonly","tools":["propose_change"]}}`,
-		"request tool":              `{"metadata":{"name":"sess-request"},"spec":{"mode":"readonly","tools":["request_permission"]}}`,
-		"modification request tool": `{"metadata":{"name":"sess-modify"},"spec":{"mode":"readonly","tools":["request_scale_workload"]}}`,
-		"sandbox ttl":               `{"metadata":{"name":"sess-ttl"},"spec":{"mode":"readonly","sandbox":{"ttl":"1h"}}}`,
-		"modification approval":     `{"metadata":{"name":"sess-policy"},"spec":{"mode":"readonly","approval":{"defaultAction":"Auto"}}}`,
+		"sandbox enabled":           `{"metadata":{"name":"sess-sandbox"},"spec":{` + groupRef + `,"sandbox":{"enabled":true}}}`,
+		"write tool":                `{"metadata":{"name":"sess-write"},"spec":{` + groupRef + `,"tools":["get_resource","sandbox_apply"]}}`,
+		"propose tool":              `{"metadata":{"name":"sess-propose"},"spec":{` + groupRef + `,"tools":["propose_change"]}}`,
+		"request tool":              `{"metadata":{"name":"sess-request"},"spec":{` + groupRef + `,"tools":["request_permission"]}}`,
+		"modification request tool": `{"metadata":{"name":"sess-modify"},"spec":{` + groupRef + `,"tools":["request_scale_workload"]}}`,
+		"sandbox ttl":               `{"metadata":{"name":"sess-ttl"},"spec":{` + groupRef + `,"sandbox":{"ttl":"1h"}}}`,
+		"modification approval":     `{"metadata":{"name":"sess-policy"},"spec":{` + groupRef + `,"approval":{"defaultAction":"Auto"}}}`,
 	} {
 		recorder := perform(router, http.MethodPost, groupPath, grainUser, []byte(body))
 		if recorder.Code != http.StatusBadRequest {
@@ -365,7 +365,7 @@ func TestGrainSessionIsReadonlyAndRefusesWriteToolsAndTTL(t *testing.T) {
 	}
 
 	created := perform(router, http.MethodPost, groupPath, grainUser,
-		[]byte(`{"metadata":{"name":"sess-read","namespace":"gym"},"spec":{"mode":"readonly","owner":{"user":"mallory","client":"codex"}}}`))
+		[]byte(`{"metadata":{"name":"sess-read","namespace":"gym"},"spec":{`+groupRef+`,"owner":{"user":"mallory","client":"codex"}}}`))
 	if created.Code != http.StatusAccepted {
 		t.Fatalf("POST readonly session = %d, want 202: %s", created.Code, created.Body.String())
 	}
@@ -379,8 +379,8 @@ func TestGrainSessionIsReadonlyAndRefusesWriteToolsAndTTL(t *testing.T) {
 	if answer.Session.Spec.Owner.User != grainUser {
 		t.Errorf("session owner = %q, want the logged-in administrator", answer.Session.Spec.Owner.User)
 	}
-	if answer.Session.Spec.Mode != appv1.SessionModeReadOnly {
-		t.Errorf("session mode = %q, want readonly", answer.Session.Spec.Mode)
+	if answer.Session.WantsSandbox() {
+		t.Errorf("session sandbox.enabled = true, want a readonly grain session")
 	}
 	if len(answer.Session.Spec.Tools) != len(agentgrain.GrainSessionTools()) {
 		t.Errorf("session tools = %v, want the grain readonly set", answer.Session.Spec.Tools)
@@ -400,7 +400,7 @@ func TestGrainSessionIsReadonlyAndRefusesWriteToolsAndTTL(t *testing.T) {
 		}
 	}
 
-	listed := perform(router, http.MethodGet, "/api/v1/cube/resourcegroups/gym/shop-web/sessions?cluster=sit-98", grainUser, nil)
+	listed := perform(router, http.MethodGet, "/api/v1/cube/agentsessions?namespace=gym&cluster=sit-98", grainUser, nil)
 	if listed.Code != http.StatusOK {
 		t.Fatalf("GET sessions = %d: %s", listed.Code, listed.Body.String())
 	}
@@ -567,11 +567,12 @@ func TestGrainRejectsEmbeddedModificationApproval(t *testing.T) {
 	storage := agentgrain.StorageNamespaceFor(grainUID, grainNS)
 	startGrainPlatform(t, []client.Object{grainGroup(storage)}, nil)
 	router := newManualRouter()
-	groupPath := "/api/v1/cube/resourcegroups/gym/shop-web/sessions?cluster=sit-98"
+	groupPath := "/api/v1/cube/agentsessions?cluster=sit-98"
+	const groupRef = `"groupRef":{"name":"shop-web","namespace":"gym","cluster":"sit-98"}`
 
 	// A session create carrying a non-empty embedded policy is refused.
 	refused := perform(router, http.MethodPost, groupPath, grainUser,
-		[]byte(`{"metadata":{"name":"sess-policy"},"spec":{"mode":"readonly","approval":{"defaultAction":"Auto"}}}`))
+		[]byte(`{"metadata":{"name":"sess-policy"},"spec":{`+groupRef+`,"approval":{"defaultAction":"Auto"}}}`))
 	if refused.Code != http.StatusBadRequest {
 		t.Fatalf("grain session with approval policy = %d, want 400: %s", refused.Code, refused.Body.String())
 	}
@@ -581,7 +582,7 @@ func TestGrainRejectsEmbeddedModificationApproval(t *testing.T) {
 
 	// Omitting the policy leaves the session read-only.
 	empty := perform(router, http.MethodPost, groupPath, grainUser,
-		[]byte(`{"metadata":{"name":"sess-empty-policy"},"spec":{"mode":"readonly"}}`))
+		[]byte(`{"metadata":{"name":"sess-empty-policy"},"spec":{`+groupRef+`}}`))
 	if empty.Code != http.StatusAccepted {
 		t.Fatalf("grain session with empty approval policy = %d, want 202: %s", empty.Code, empty.Body.String())
 	}

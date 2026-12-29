@@ -65,7 +65,7 @@ func newGroup() *appv1.ResourceGroup {
 	}
 }
 
-func newSession(mode appv1.SessionMode) *appv1.AgentSession {
+func newSession(sandbox bool) *appv1.AgentSession {
 	return &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Name: testSessionName, Namespace: testNamespace, UID: types.UID("session-uid")},
 		Spec: appv1.AgentSessionSpec{
@@ -76,7 +76,7 @@ func newSession(mode appv1.SessionMode) *appv1.AgentSession {
 				Cluster:   testCluster,
 				Namespace: testNamespace,
 			},
-			Mode: mode,
+			Sandbox: appv1.SandboxSpec{Enabled: &sandbox},
 		},
 	}
 }
@@ -123,45 +123,43 @@ func readSession(t *testing.T, c client.Client) *appv1.AgentSession {
 // A readonly session is made Ready, gets an expiry, and no token appears: a
 // token is issued by a person, not by the controller (D12).
 func TestPendingReadonlySessionBecomesReady(t *testing.T) {
-	for _, mode := range []appv1.SessionMode{"", appv1.SessionModeReadOnly} {
-		group := newGroup()
-		session := newSession(mode)
-		r, fakeClient := newReconciler(t, group, session)
+	group := newGroup()
+	session := newSession(false)
+	r, fakeClient := newReconciler(t, group, session)
 
-		before := time.Now()
-		result := mustReconcile(t, r, testSessionName)
-		after := time.Now()
+	before := time.Now()
+	result := mustReconcile(t, r, testSessionName)
+	after := time.Now()
 
-		got := readSession(t, fakeClient)
-		if got.Status.Phase != appv1.SessionPhaseReady {
-			t.Fatalf("mode %q: phase = %q, want %q", mode, got.Status.Phase, appv1.SessionPhaseReady)
-		}
-		if got.Status.TokenJTI != "" {
-			t.Errorf("mode %q: tokenJTI = %q, want empty: the controller does not issue tokens", mode, got.Status.TokenJTI)
-		}
-		if got.Status.ExpiresAt == nil {
-			t.Fatalf("mode %q: the session has no expiry, so no token could be bounded", mode)
-		}
-		ttl := got.Status.ExpiresAt.Sub(before)
-		if ttl < time.Hour || ttl > 3*time.Hour {
-			t.Errorf("mode %q: expiry is %v away, want about the two-hour default", mode, ttl)
-		}
-		if ttl > after.Sub(before)+3*time.Hour {
-			t.Errorf("mode %q: expiry %v is not bounded", mode, ttl)
-		}
-		if result.RequeueAfter <= 0 {
-			t.Errorf("mode %q: the session is not looked at again when it expires", mode)
-		}
-		if !controllerutil.ContainsFinalizer(got, Finalizer) {
-			t.Errorf("mode %q: the session has no finalizer, so deleting it could not retire its token", mode)
-		}
+	got := readSession(t, fakeClient)
+	if got.Status.Phase != appv1.SessionPhaseReady {
+		t.Fatalf("phase = %q, want %q", got.Status.Phase, appv1.SessionPhaseReady)
+	}
+	if got.Status.TokenJTI != "" {
+		t.Errorf("tokenJTI = %q, want empty: the controller does not issue tokens", got.Status.TokenJTI)
+	}
+	if got.Status.ExpiresAt == nil {
+		t.Fatal("the session has no expiry, so no token could be bounded")
+	}
+	ttl := got.Status.ExpiresAt.Sub(before)
+	if ttl < time.Hour || ttl > 3*time.Hour {
+		t.Errorf("expiry is %v away, want about the two-hour default", ttl)
+	}
+	if ttl > after.Sub(before)+3*time.Hour {
+		t.Errorf("expiry %v is not bounded", ttl)
+	}
+	if result.RequeueAfter <= 0 {
+		t.Errorf("the session is not looked at again when it expires")
+	}
+	if !controllerutil.ContainsFinalizer(got, Finalizer) {
+		t.Errorf("the session has no finalizer, so deleting it could not retire its token")
+	}
 
-		// looking at a Ready session again must not extend its life
-		expiresAt := got.Status.ExpiresAt
-		mustReconcile(t, r, testSessionName)
-		if again := readSession(t, fakeClient); again.Status.ExpiresAt == nil || !again.Status.ExpiresAt.Equal(expiresAt) {
-			t.Errorf("mode %q: expiry moved from %v to %v", mode, expiresAt, again.Status.ExpiresAt)
-		}
+	// looking at a Ready session again must not extend its life
+	expiresAt := got.Status.ExpiresAt
+	mustReconcile(t, r, testSessionName)
+	if again := readSession(t, fakeClient); again.Status.ExpiresAt == nil || !again.Status.ExpiresAt.Equal(expiresAt) {
+		t.Errorf("expiry moved from %v to %v", expiresAt, again.Status.ExpiresAt)
 	}
 }
 
@@ -169,7 +167,7 @@ func TestPendingReadonlySessionBecomesReady(t *testing.T) {
 func TestSessionTTLFollowsTheGroupCap(t *testing.T) {
 	group := newGroup()
 	group.Spec.Agent.MaxSessionTTL = &metav1.Duration{Duration: time.Hour}
-	r, fakeClient := newReconciler(t, group, newSession(appv1.SessionModeReadOnly))
+	r, fakeClient := newReconciler(t, group, newSession(false))
 
 	before := time.Now()
 	mustReconcile(t, r, testSessionName)
@@ -188,7 +186,7 @@ func TestSessionTTLFollowsTheGroupCap(t *testing.T) {
 // whose quota chain cannot be resolved. The sandbox path itself is covered in
 // sandbox_test.go.
 func TestSandboxSessionWithoutAGroupStaysPending(t *testing.T) {
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	r, fakeClient := newReconciler(t, session)
 
 	result := mustReconcile(t, r, testSessionName)
@@ -198,26 +196,10 @@ func TestSandboxSessionWithoutAGroupStaysPending(t *testing.T) {
 
 	got := readSession(t, fakeClient)
 	if got.Status.Phase != appv1.SessionPhasePending {
-		t.Errorf("mode sandbox: phase = %q, want it to stay %q", got.Status.Phase, appv1.SessionPhasePending)
+		t.Errorf("phase = %q, want it to stay %q", got.Status.Phase, appv1.SessionPhasePending)
 	}
 	if condition := conditionOf(got, GroupUnavailableCondition); condition == nil || condition.Status != metav1.ConditionTrue {
 		t.Errorf("group unavailable condition = %+v, want it true", condition)
-	}
-}
-
-// An unknown mode is refused rather than read as readonly (N2).
-func TestUnknownModeStaysPendingWithACondition(t *testing.T) {
-	r, fakeClient := newReconciler(t, newSession(appv1.SessionMode("write")))
-
-	mustReconcile(t, r, testSessionName)
-
-	got := readSession(t, fakeClient)
-	if got.Status.Phase != appv1.SessionPhasePending {
-		t.Errorf("phase = %q, want %q", got.Status.Phase, appv1.SessionPhasePending)
-	}
-	condition := conditionOf(got, UnsupportedModeCondition)
-	if condition == nil || condition.Status != metav1.ConditionTrue {
-		t.Errorf("unsupported mode condition = %+v, want it true", condition)
 	}
 }
 
@@ -225,7 +207,7 @@ func TestUnknownModeStaysPendingWithACondition(t *testing.T) {
 // call again.
 func TestExpiryClearsTheTokenAndRevokesTheSession(t *testing.T) {
 	expired := metav1.NewTime(time.Now().Add(-time.Minute))
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Status = appv1.AgentSessionStatus{
 		Phase:     appv1.SessionPhaseReady,
 		ExpiresAt: &expired,
@@ -249,7 +231,7 @@ func TestExpiryClearsTheTokenAndRevokesTheSession(t *testing.T) {
 
 // Deleting a session retires its token and then lets the object go.
 func TestDeleteRevokesTheSessionAndClearsTheToken(t *testing.T) {
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Finalizers = []string{holdFinalizer}
 	r, fakeClient := newReconciler(t, newGroup(), session)
 
@@ -302,7 +284,7 @@ func TestSessionStaysPendingWhenItsGroupIsUnavailable(t *testing.T) {
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			objects := append([]client.Object{newSession(appv1.SessionModeReadOnly)}, tt.objects...)
+			objects := append([]client.Object{newSession(false)}, tt.objects...)
 			r, fakeClient := newReconciler(t, objects...)
 
 			result := mustReconcile(t, r, testSessionName)
@@ -329,7 +311,7 @@ func TestSessionStaysPendingWhenItsGroupIsUnavailable(t *testing.T) {
 // than left promising members that no longer exist.
 func TestReadySessionIsRetiredWhenItsGroupDisappears(t *testing.T) {
 	group := newGroup()
-	r, fakeClient := newReconciler(t, group, newSession(appv1.SessionModeReadOnly))
+	r, fakeClient := newReconciler(t, group, newSession(false))
 	mustReconcile(t, r, testSessionName)
 
 	ready := readSession(t, fakeClient)
@@ -370,7 +352,7 @@ func TestStaleStatusWriteNeverResurrectsATerminalSession(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			session := newSession(appv1.SessionModeReadOnly)
+			session := newSession(false)
 			session.Status = appv1.AgentSessionStatus{Phase: tc.phase, TokenJTI: ""}
 			r, fakeClient := newReconciler(t, session)
 
@@ -397,7 +379,7 @@ func TestStaleStatusWriteNeverResurrectsATerminalSession(t *testing.T) {
 // A terminal session may still have its leftover token id cleared, but a
 // different terminal phase must not replace the one that ended it.
 func TestTerminalStatusWritesOnlyClearTheTokenID(t *testing.T) {
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Status = appv1.AgentSessionStatus{Phase: appv1.SessionPhaseRevoked, TokenJTI: "jti-left"}
 	r, fakeClient := newReconciler(t, session)
 

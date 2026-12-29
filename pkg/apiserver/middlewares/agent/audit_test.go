@@ -340,7 +340,6 @@ func auditTestSession() *appv1.AgentSession {
 		Spec: appv1.AgentSessionSpec{
 			Owner:    appv1.SessionOwner{User: "alice"},
 			GroupRef: appv1.GroupRef{Name: "shop-web", UID: "group-uid-1", Cluster: "member-a", Namespace: "demo-space1"},
-			Mode:     appv1.SessionModeReadOnly,
 			Tools: []appv1.ToolName{
 				appv1.ToolListGroupResources,
 				appv1.ToolGetResource,
@@ -364,7 +363,7 @@ func seedAgentIdentity(session *appv1.AgentSession) gin.HandlerFunc {
 		c.Set(ContextAgentSessionName, session.Name)
 		c.Set(ContextAgentOwner, session.Spec.Owner.User)
 		c.Set(ContextAgentSessionCluster, session.Spec.GroupRef.Cluster)
-		c.Set(ContextAgentMode, string(session.Spec.Mode))
+		c.Set(ContextAgentMode, string(appv1.SessionModeReadOnly))
 		auditdef.SetChain(c, auditdef.Chain{
 			Owner:            session.Spec.Owner.User,
 			SessionUID:       string(session.UID),

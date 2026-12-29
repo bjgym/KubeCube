@@ -46,37 +46,38 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
-// A tenant can submit a typed operation for review. This never authorizes
-// resource_apply or resource_delete, even if a kind rule defaults to Auto.
-func tenantDeploymentTool(s *appv1.AgentSession, tool appv1.ToolName) bool {
-	scope, explicit := s.EffectiveScope()
-	return explicit && scope.Kind == appv1.SessionScopeKindTenant && scope.Ref.UID != "" &&
-		s.Spec.GroupRef == (appv1.GroupRef{}) && !s.WantsSandbox() &&
-		sessionHasCapability(s.Spec.Capabilities, permscope.CapabilityKubernetes) &&
-		(tool == appv1.ToolRequestCreateDeployment || tool == appv1.ToolRequestDeleteWorkload)
-}
-
-// An explicit resource-group scope bound to the session's own declared group
-// lets a session submit typed operations without the sandbox mode when it holds
-// the Kubernetes capability. The scope only says which group the session works
-// on; the decision entry still requires the target to be a real declared member.
-func explicitGroupRequestSession(s *appv1.AgentSession) bool {
+// modificationRequestSession reports whether a session may submit a
+// modification request. A sandbox session keeps that path; a non-sandbox
+// session must carry an explicit scope and the Kubernetes capability. A legacy
+// session without a scope keeps its old restriction and is never promoted.
+func modificationRequestSession(s *appv1.AgentSession) bool {
 	if s == nil {
 		return false
 	}
-	scope, explicit := s.EffectiveScope()
-	return explicit && scope.Kind == appv1.SessionScopeKindResourceGroup &&
-		s.Spec.GroupRef.UID != "" && s.Spec.GroupRef.UID == scope.Ref.UID &&
-		sessionHasCapability(s.Spec.Capabilities, permscope.CapabilityKubernetes)
+	if s.WantsSandbox() {
+		return true
+	}
+	if s.Spec.Scope == nil {
+		return false
+	}
+	return sessionHasCapability(s.Spec.Capabilities, permscope.CapabilityKubernetes)
 }
 
-func checkTenantDeploymentScope(ctx context.Context, s *appv1.AgentSession, t appv1.ModificationTarget) error {
-	if t.APIVersion != "apps/v1" || t.Kind != "Deployment" || t.Cluster == "" || t.Cluster != sessionScopeCluster(s) {
-		return modFail(http.StatusForbidden, "a tenant request must name an apps/v1 Deployment in the session cluster")
+// checkModificationTargetScope rechecks the live target cluster and, for a
+// tenant or project session, the namespace boundary resolved from the live
+// scope object. Resource-group targets are checked again by the shared
+// decision against the group's live member boundary.
+func checkModificationTargetScope(ctx context.Context, s *appv1.AgentSession, t appv1.ModificationTarget) error {
+	if s == nil || t.Cluster == "" || t.Cluster != sessionScopeCluster(s) {
+		return modFail(http.StatusForbidden, "the target cluster is outside the session's scope")
+	}
+	scope, explicit := s.EffectiveScope()
+	if !explicit || scope.Kind == appv1.SessionScopeKindResourceGroup {
+		return nil
 	}
 	allowed, err := permissionRequestNamespaces(ctx, s)
 	if err != nil || !allowed[t.Namespace] {
-		return modFail(http.StatusForbidden, "the target namespace is not in the live tenant scope")
+		return modFail(http.StatusForbidden, "the target namespace is outside the live %s scope", scope.Kind)
 	}
 	return nil
 }
@@ -139,13 +140,11 @@ func reviewedModificationObject(ctx context.Context, r *appv1.ModificationReques
 		!sessionHasTool(*s, tool) || s.Spec.GroupRef != r.Spec.GroupRef {
 		return nil, fmt.Errorf("the submitting session or its tool authorization is no longer valid")
 	}
-	if tenantDeploymentTool(s, tool) {
-		if err := checkTenantDeploymentScope(ctx, s, t); err != nil {
-			return nil, err
-		}
-	} else if tool == appv1.ToolRequestCreateDeployment ||
-		(!s.WantsSandbox() && !explicitGroupRequestSession(s)) || s.Spec.GroupRef.UID == "" {
+	if !modificationRequestSession(s) {
 		return nil, fmt.Errorf("the session no longer supports this modification")
+	}
+	if err := checkModificationTargetScope(ctx, s, t); err != nil {
+		return nil, err
 	}
 	ns, err := readMemberNamespace(ctx, t.Cluster, t.Namespace)
 	if err != nil {

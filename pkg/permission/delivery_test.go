@@ -41,7 +41,7 @@ func TestDeliveryGroupIntersection(t *testing.T) {
 	now := time.Now()
 	s := &appv1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "obs", Namespace: "project", UID: "sid"}}
 	s.Spec.Scope = &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Name: "orders", UID: "pid"}}
-	s.Spec.Mode = appv1.SessionModeReadOnly
+	s.Spec.Sandbox.Enabled = nil
 	s.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityPipeline}
 	s.Spec.Tools = []appv1.ToolName{appv1.ToolReleaseGet, appv1.ToolReleaseList}
 	permission := func(namespace string) appv1.AgentPermission {

@@ -118,13 +118,14 @@ func TestRebuildPermanentSessionHonoursNewCapAndExplicitDefault(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject(), previous}, nil)
 	withAuthorize(t, allowAll)
 	router := newManualRouter()
-	path := "/api/v1/cube/resourcegroups/" + testNamespace + "/" + testGroupName + "/sessions"
-	body := `{"metadata":{"name":"sess-1"},"recreate":true,"spec":`
-	recorder := perform(router, http.MethodPost, path, testUser, []byte(body+`{}}`))
+	path := "/api/v1/cube/agentsessions"
+	body := `{"metadata":{"name":"sess-1"},"recreate":true,"spec":{"groupRef":{"name":"` + testGroupName +
+		`","namespace":"` + testNamespace + `","cluster":"` + testCluster + `"}`
+	recorder := perform(router, http.MethodPost, path, testUser, []byte(body+`}}`))
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("rebuild inherited permanent TTL under a cap: %d %s", recorder.Code, recorder.Body.String())
 	}
-	recorder = perform(router, http.MethodPost, path, testUser, []byte(body+`{"ttl":null}}`))
+	recorder = perform(router, http.MethodPost, path, testUser, []byte(body+`,"ttl":null}}`))
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("rebuild with explicit default = %d: %s", recorder.Code, recorder.Body.String())
 	}
@@ -137,83 +138,44 @@ func TestRebuildPermanentSessionHonoursNewCapAndExplicitDefault(t *testing.T) {
 	}
 }
 
-// A sandbox session gets the interactive catalogue, while a readonly session gets
-// neither the writes it cannot make nor the modification request tools, which
-// only a sandbox session may submit. propose_change and request_permission stay
-// on the readonly default because a readonly session may still use them.
-func TestDefaultSessionToolsRespectMode(t *testing.T) {
-	readonly := defaultSessionTools(appv1.SessionModeReadOnly)
-	sandbox := defaultSessionTools(appv1.SessionModeSandbox)
-
-	readonlySet := make(map[appv1.ToolName]bool, len(readonly))
-	for _, name := range readonly {
-		readonlySet[name] = true
-	}
-	sandboxSet := make(map[appv1.ToolName]bool, len(sandbox))
-	for _, name := range sandbox {
-		sandboxSet[name] = true
-	}
-
-	if appv1.HasDeliveryTool(sandbox) || appv1.HasDeliveryTool(readonly) || appv1.HasDeliveryTool(aiSandboxTools()) {
-		t.Fatal("an interactive default inherited Observer tools")
-	}
-	const isolatedTools = 7 + 3 + 1
-	if want := len(appv1.ToolNames()) - isolatedTools; len(sandbox) != want || sandboxSet[appv1.ToolRequestCreateDeployment] || readonlySet[appv1.ToolRequestCreateDeployment] {
-		t.Errorf("group defaults must omit Observer, verification and tenant-only deployment creation tools, got %d sandbox tools, want %d", len(sandbox), want)
-	}
-
-	excluded := len(permission.SandboxOnlyRequestTools()) + isolatedTools
-	for _, name := range appv1.ToolNames() {
-		if class := permission.ClassOf(name); class == permission.ClassSandboxWrite || class == permission.ClassOperation {
-			excluded++
+// A sandbox alone grants no Kubernetes or environment tools.
+func TestDefaultSessionToolsRespectCapabilities(t *testing.T) {
+	for _, kind := range []appv1.SessionScopeKind{appv1.SessionScopeKindTenant, appv1.SessionScopeKindProject, appv1.SessionScopeKindResourceGroup} {
+		tools := defaultScopedSessionTools(kind, nil)
+		if len(tools) == 0 || appv1.HasDeliveryTool(tools) || appv1.HasDeliveryTool(aiSandboxTools()) {
+			t.Fatalf("unexpected defaults for %s: %v", kind, tools)
 		}
-	}
-	if want := len(appv1.ToolNames()) - excluded; len(readonly) != want {
-		t.Errorf("the readonly default list has %d tools, want %d", len(readonly), want)
-	}
-
-	for _, name := range permission.SandboxOnlyRequestTools() {
-		if readonlySet[name] {
-			t.Errorf("the readonly default list carries %s, which only a sandbox session may submit", name)
-		}
-		if !sandboxSet[name] {
-			t.Errorf("the sandbox default list omits %s", name)
-		}
-	}
-	for _, name := range []appv1.ToolName{appv1.ToolProposeChange, appv1.ToolRequestPermission} {
-		if !readonlySet[name] {
-			t.Errorf("the readonly default list omits %s, which a readonly session may still use", name)
-		}
-	}
-	for _, name := range []appv1.ToolName{appv1.ToolSandboxApply, appv1.ToolResourceApply} {
-		if readonlySet[name] {
-			t.Errorf("the readonly default list carries %s, which its mode refuses", name)
+		for _, tool := range tools {
+			if appv1.IsVerificationTool(tool) || permission.ClassOf(tool) == permission.ClassOperation || permission.ClassOf(tool) == permission.ClassSandboxWrite || tool == appv1.ToolAgentEnvironment {
+				t.Errorf("default grants %s without a capability", tool)
+			}
 		}
 	}
 }
 
 // Creating a session without an explicit allowlist resolves the default for
-// its mode, so the stored session reflects the same split.
-func TestCreateSessionDefaultToolsFollowTheMode(t *testing.T) {
+// its sandbox setting, so the stored session reflects the same split.
+func TestCreateSessionDefaultToolsFollowSandbox(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	withAuthorize(t, allowAll)
 	router := newManualRouter()
-	path := "/api/v1/cube/resourcegroups/" + testNamespace + "/" + testGroupName + "/sessions"
+	path := "/api/v1/cube/agentsessions"
+	groupRef := `"groupRef":{"name":"` + testGroupName + `","namespace":"` + testNamespace + `","cluster":"` + testCluster + `"}`
 
 	tests := []struct {
-		name string
-		body string
-		mode appv1.SessionMode
+		name    string
+		body    string
+		sandbox bool
 	}{
 		{
-			name: "readonly",
-			body: `{"metadata":{"name":"sess-default-readonly"},"spec":{"mode":"readonly"}}`,
-			mode: appv1.SessionModeReadOnly,
+			name:    "readonly",
+			body:    `{"metadata":{"name":"sess-default-readonly"},"spec":{` + groupRef + `,"sandbox":{"enabled":false}}}`,
+			sandbox: false,
 		},
 		{
-			name: "sandbox",
-			body: `{"metadata":{"name":"sess-default-sandbox"},"spec":{"mode":"sandbox"}}`,
-			mode: appv1.SessionModeSandbox,
+			name:    "sandbox",
+			body:    `{"metadata":{"name":"sess-default-sandbox"},"spec":{` + groupRef + `,"sandbox":{"enabled":true}}}`,
+			sandbox: true,
 		},
 	}
 
@@ -227,30 +189,21 @@ func TestCreateSessionDefaultToolsFollowTheMode(t *testing.T) {
 				Session appv1.AgentSession `json:"session"`
 			}
 			decodeInto(t, recorder, &answer)
-			if answer.Session.Spec.Mode != tt.mode {
-				t.Errorf("mode = %q, want %q", answer.Session.Spec.Mode, tt.mode)
+			if answer.Session.WantsSandbox() != tt.sandbox {
+				t.Errorf("sandbox.enabled = %v, want %v", answer.Session.WantsSandbox(), tt.sandbox)
 			}
 
-			got := make(map[appv1.ToolName]bool, len(answer.Session.Spec.Tools))
-			for _, name := range answer.Session.Spec.Tools {
-				got[name] = true
+			if answer.Session.Spec.Scope == nil || answer.Session.Spec.Scope.Ref.UID != testGroupUID {
+				t.Fatal("group reference did not bind the session scope")
 			}
-			for _, name := range permission.SandboxOnlyRequestTools() {
-				listed := got[name]
-				if tt.mode == appv1.SessionModeReadOnly && listed {
-					t.Errorf("the readonly session was offered %s", name)
-				}
-				if tt.mode == appv1.SessionModeSandbox && !listed {
-					t.Errorf("the sandbox session was not offered %s", name)
-				}
+			want := defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, nil)
+			if len(answer.Session.Spec.Tools) != len(want) {
+				t.Fatalf("unexpected default tools: %v", answer.Session.Spec.Tools)
 			}
-			for _, name := range []appv1.ToolName{appv1.ToolProposeChange, appv1.ToolRequestPermission} {
-				if !got[name] {
-					t.Errorf("the %s session default omits %s", tt.name, name)
+			for i, name := range want {
+				if answer.Session.Spec.Tools[i] != name {
+					t.Fatalf("unexpected tool %s", answer.Session.Spec.Tools[i])
 				}
-			}
-			if want := len(defaultSessionTools(tt.mode)); len(answer.Session.Spec.Tools) != want {
-				t.Errorf("the %s session has %d tools, want %d", tt.name, len(answer.Session.Spec.Tools), want)
 			}
 		})
 	}

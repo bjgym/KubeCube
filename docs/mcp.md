@@ -13,12 +13,12 @@ Nine custom resources in the `app.kubecube.io/v1` group:
 |---|---|
 | `ResourceGroup` | A named set of existing resources in one member namespace (environment anchors, Kubernetes resources and custom resources), plus the scope and template policy that bounds them. It is the unit a person manages. |
 | `AgentEnvironment` | The environment's structural anchor, one per environment, carrying its template names. It is one object a person can declare into a group alongside ordinary Kubernetes and custom resources; environment runtime resources join through its ownerReferences. |
-| `AgentSession` | One AI session: an owner, a group, a mode, the tools it may use, an optional embedded modification-approval policy (`spec.modificationApproval`), and (for a sandbox session) the namespace it writes in. |
+| `AgentSession` | One owner, a tenant, project or resource group scope, capabilities, tools, optional approval overrides and optional sandbox settings. |
 | `AgentPermission` | An authorization: namespaces, kinds, labels, annotations, objects and tools, with an effect and an optional TTL. |
 | `PermissionRequest` | A session asking for scope it does not hold. Approval produces an `AgentPermission`. |
 | `ChangeRequest` | A validated change handed to a person to land. The platform applies nothing itself. |
-| `ModificationRequest` | One immutable, content-bound, human-authorized one-shot modification: one typed operation on one pinned workload, normally decided by the session owner and, when required, target authorities, or pre-approved by the session's embedded policy for a group member and tool, and executed once by the final approver or the session owner. |
-| `ModificationApprovalPolicy` | An administrator guardrail at `tenant`, `project` or `platform` scope: a `Manual` or `Reject` default action, an allowed-tool subset and a decision timeout. Guardrails only restrict and cannot configure default-approved members; a session's policy is embedded on its `AgentSession`, not a standalone object. |
+| `ModificationRequest` | A single operation and pinned target with a verifiable preview and an execution record. |
+| `ModificationApprovalPolicy` | Administrator defaults for a platform, tenant or project, including resource and operation rules and the decision timeout. |
 | `AgentSandboxNetworkPolicy` | The egress reach allowed to a group's or one session's sandboxes; ingress and egress are denied by default. |
 
 A group's usability is stated as a `Ready` condition, not as its phase word.
@@ -41,8 +41,8 @@ The core resource tools use the authorization classes below. Environment and gat
 | Session control (8) | `list_group_resources`, `list_permissions`, `describe_group`, `request_permission`, `get_request`, `list_requests`, `await_request`, `cancel_request` | The session's own state. No object grant is consulted, which is why a session can ask for scope it does not hold. |
 | Session capability (1) | `agent_environment` | The session's allowlist; the environment endpoint verifies this session's token and the same tool. The environment's composite record is not a group member (its anchor joins a group only when a person binds it) and it is not a production resource. |
 | Resource access (7) | `get_resource`, `list_resources`, `get_events`, `get_logs`, `render_member`, `validate_change`, `list_chart_versions` | The group's live membership and the session's authorizations, AND-ed over namespace, kind, labels, annotations and objects. `list_resources` filters each object through the same decision a single read uses. This is the only class a `PermissionRequest` approval may widen. |
-| Operation (3) | `resource_apply`, `resource_delete`, `pod_exec` | An `allow` authorization naming that operation on the target and the `direct` execution mode. The tools exist only in a sandbox session; a readonly session has no write path, and a grain workspace rejects them. Apply returns object identity rather than a manifest, and exec never returns the Pod manifest. |
-| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | The session's mode has to be `sandbox`, the write lands in the session's own sandbox namespace, and the group's kind policy bounds the manifest kinds. |
+| Operation (3) | `resource_apply`, `resource_delete`, `pod_exec` | An `allow` authorization naming that operation on the target and the `direct` execution mode. The session must expose the tool and permit the target. Namespace-grain workspaces reject these tools. Apply returns object identity rather than a manifest, and exec never returns the Pod manifest. |
+| Sandbox write (4) | `sandbox_apply`, `sandbox_rollback`, `run_smoke_test`, `destroy_sandbox` | `spec.sandbox.enabled` must be true, the write lands in the session's own sandbox namespace, and the group's kind policy bounds the manifest kinds. |
 | Submit (1) | `propose_change` | A proposal is checked target by target and then handed to a person. |
 | Modification request (5) | `request_scale_workload`, `request_set_container_image`, `request_restart_workload`, `request_delete_workload`, `request_create_deployment` | Request one operation for review. Tenant sessions support Deployment creation and deletion with explicit consent. |
 
@@ -143,7 +143,7 @@ the session can ask for the scope instead of guessing.
 
 A `PermissionRequest` approval only ever widens what a session *reads*; it never
 grants a write. A `PermissionRequest` naming a write tool is refused, and a
-sandbox write exists only because the session's mode is `sandbox`. Neither a
+sandbox write exists only because `spec.sandbox.enabled` is true. Neither a
 per-request modification approval nor a session's embedded default approval is
 an authorization: they grant no session access or write tool, and they execute
 that request's one recorded change as the approving human or the default-approved
@@ -167,7 +167,7 @@ read-only meaning.
 
 `apply`, `delete` and `exec` are direct operations. They require an `allow`
 authorization that names the operation on the target and sets `execution:
-direct`; the session must also be a sandbox session and carry the matching
+direct`; the session must also carry the matching
 tool. Without that explicit mode they are refused, even when the same
 authorization names the operation. Exec can be constrained by container name,
 command prefix, interactive use and timeout.
@@ -219,11 +219,10 @@ The agent-facing route is
 `reason` is the agent's untrusted account of why the change is wanted, never the
 decision basis.
 
-On submission the platform requires a `Ready` sandbox session that carries the
+On submission the platform requires a `Ready` session that carries the
 tool, resolves the applicable policies, reads the target in the member cluster,
 pins its UID and resourceVersion, and computes the immutable request digest and
-arguments digest. An applicable `allowedTools` restriction that excludes the
-tool refuses the submission before any request exists. From the live object it
+arguments digest. From the live object it
 renders the preview that is the decision basis: a summary, the field-level
 before/after changes where the operation has them, and expected impact. It may
 also store one read-only technical snapshot in a ConfigMap named `<request>-tech`
@@ -235,24 +234,9 @@ never execution input: execution rebuilds the write from the typed operation and
 pinned target. The agent receives the receipt only, never the snapshot or target
 content.
 
-After pinning the target, the group's kind policy must admit the target kind; a
-kind it excludes is refused at submission and checked again when an approved
-request executes. The platform then checks the requesting session's embedded
-`spec.modificationApproval.defaultApprovedMembers`. That policy is this session's
-own field, its grant must name this tool and target identity, and the target's
-UID must equal the stored UID. The target must still be a member of the
-session's group — a declared member (an environment anchor or an ordinary
-Kubernetes/custom resource) or an object its ownerReferences reach — and the
-owner must still hold live member RBAC for the exact operation. When these hold and no guardrail rejects the request or disallows the
-tool, the request starts `Executing` with its single execution claim and owner
-executor; the submission performs the write once and records `Applied`, `Failed`
-or `Unknown`. A stale UID, lost group membership or lost owner RBAC for a
-matched entry is refused (409/403) before a request exists and is not downgraded
-to normal approval. A different member, tool or target, or no grant, takes the
-normal human path. `status.policies` records the session reference first when
-the embedded policy applies, then each applicable guardrail. A default approval
-names the requesting session itself as its `policy` reference, and admission
-refuses one that names a different object or is absent from `status.policies`.
+Scope, target membership, tool selection and live permissions are checked
+independently of approval. A rule allowing automatic approval cannot expand
+access to resources. Resource group membership checks apply to group targets.
 
 The request name, `mr-...`, is derived from the session UID and the
 `idempotencyKey`. A retry with the same key and the same arguments answers the
@@ -261,36 +245,11 @@ The spec and the pinned target never change; a changed request is a new
 submission. A replayed default-approved submission returns its recorded receipt
 and never executes the write again.
 
-Unless an applicable `Reject` policy has already recorded it rejected, a request
-either matches the session's embedded default approval for a group member
-and tool or runs in two stages.
-
-**Embedded session-policy default approval.** The requesting session's own
-`spec.modificationApproval` is the only policy that can pre-approve. It may set
-the session's default action, decision timeout and allowed request tools, and
-list `defaultApprovedMembers`: up to 32 group members (`Deployment`,
-`StatefulSet` or `DaemonSet`), each named by cluster, namespace, kind, name and
-object UID with one or more request-only tools. A `DaemonSet` member cannot be
-granted `request_scale_workload`; a member's tools must be within the policy's
-`allowedTools` when that list is set; entries cannot repeat; and a session
-policy with `defaultAction: Reject` cannot list default-approved members. The
-backend resolves a missing member UID from the live target, checks that it is a
-group member (a declared environment anchor or ordinary Kubernetes/custom
-resource, or an object its ownerReferences reach) and checks the owner's live
-member RBAC for every granted tool. The embedded policy is part of the session: create may configure it, the
-session policy endpoint replaces or clears it, clone copies it, a terminal
-same-name rebuild inherits it by default unless explicitly changed or cleared,
-revoke leaves it inert on the retained record, and deleting the session object
-removes it. There is no standalone session-policy object.
-
-A matching session policy can authorize one execution in advance if the
-owner still has live access. The write runs as the owner, with the target UID,
-live group membership and owner live RBAC checked at submission and again at
-execution. `status.defaultApproval` records the session reference as its
-`policy`, the tool, owner, time and digest; there is no consent, approval ledger
-or escalation. Applicable guardrails still win: a `Reject` policy records a
-policy rejection and an excluded tool is refused at submission. An unmatched
-request stays on the normal path.
+The effective approval rule determines the next step. Manual direct operations
+such as Pod exec, environment shell, file and browser calls wait for consent
+on the original call. Approval resumes that call once. Automatic direct calls
+continue without creating a waiting request. For request tools, a pre-approved
+execution records its policy and pinned target in the request.
 
 - Only the owner sees a new `PendingUser` request. The server checks live
   member permissions for the exact operation. When the owner has access,
@@ -327,10 +286,10 @@ unavailable and an `Executing` claim whose lease expires before a result is
 written (the controller moves it to `Unknown`). No automatic retry runs: a
 failed or unknown attempt requires a fresh request.
 
-Every request has an absolute decision deadline: 15 minutes after creation by
-default. A policy `decisionTimeout` (accepted between 1 minute and 24 hours) and
-a submission's `requestedTimeout` can shorten that window but never extend the
-15-minute default; the shortest applicable bound wins. While a request is
+The administrator configures the default decision timeout. An explicit
+session timeout overrides it in either direction (1 minute to 24 hours).
+Clearing the override restores inheritance. The fallback is 15 minutes.
+A shorter requested timeout may further limit the request. While a request is
 `PendingUser` or `PendingAuthority`, the controller moves it to `TimedOut` when
 the deadline passes, and a decision arriving after the deadline records no
 decision. A default-approved request does not wait for the deadline: it starts
@@ -341,79 +300,17 @@ may cancel it, and once it is `PendingAuthority` an eligible authority who has
 not approved may cancel it too. A default-approved request is never pending, so
 no human consent, approval, rejection or cancellation action applies to it.
 
-A session's policy is embedded in `AgentSession.spec.modificationApproval`
-(`SessionModificationApproval`): `defaultAction` (`Manual` or `Reject`),
-`decisionTimeout`, `allowedTools` and `defaultApprovedMembers`. It is not a
-`ModificationApprovalPolicy` object. Creating a session may configure it through
-`POST /api/v1/cube/resourcegroups/:namespace/:name/sessions` (optional
-`spec.modificationApproval`), and
-`PUT /api/v1/cube/agentsessions/:namespace/:name/modification-approval` replaces
-or clears it for that session's owner with body `{"spec": <policy>}`; an
-absent, null or `{}` spec, or an empty/default-only policy, clears it, and only
-the session's owner may call it
-(a grain workspace refuses it). A normal create that omits the field stores no
-policy. Create and rebuild answer 202 with `{"session": session}`, and a
-successful policy write answers 200 with the updated session. Revoking keeps
-the policy inert on the retained terminal session; deleting the session object
-removes it (the human `DELETE` route only revokes and retains the record). The
-owner may also replace or clear a terminal session's policy; it stays inert
-there unless inherited by a later rebuild. The policy travels with the session:
-a clone creates a new-name session with an
-explicit copy of the source policy (source retained), and a rebuild of a
-terminal same-name session (`"recreate": true` at the top level of the create
-body) deletes the old record, creates a new session with a new UID and
-inherits the old policy unless the create body supplies another or explicitly
-clears it. The console always sends its selected policy (including `{}` after a
-clear), so a retry cannot accidentally inherit. Copying copies configuration
-only: members and owner RBAC are revalidated for the receiving session and
-owner.
+Use `POST /api/v1/cube/agentsessions/preview` to inspect a session and
+`POST /api/v1/cube/agentsessions` to create it. List sessions with
+`GET /api/v1/cube/agentsessions`. Use `PATCH /api/v1/cube/agentsessions/:namespace/:name`
+to change the session's `spec.approval`. Cloning and rebuilding preserve
+the approval configuration unless the user changes it. Request a token
+only after the session is ready.
 
-The embedded policy may list at most 32 `defaultApprovedMembers`: group members
-(`Deployment`, `StatefulSet` or `DaemonSet`), each named by cluster,
-namespace, kind, name and UID with one or more request-only tools. A `DaemonSet`
-cannot use `request_scale_workload`; member tools must be in the policy's
-`allowedTools` when that list is set; entries cannot repeat; and a policy with
-`defaultAction: Reject` cannot list default-approved members. The API resolves a
-missing cluster/UID from the live group member, checks the session group's
-cluster, that the target is a member of the group and the owner's live member
-RBAC for each tool. Static shape is also checked by the `AgentSession` webhook; the update
-webhook keeps owner, group UID and mode immutable while allowing the policy to
-change. The stale UID, membership and RBAC rules for a matched grant are
-described under [Modification requests](#modification-requests). The rebuild
-deletes the old terminal `AgentSession` CR and gives the replacement a new UID;
-its audit events, `ModificationRequest` records, grants and the
-`AgentSession.Rebuild` event (which records the previous UID and phase) remain,
-but the old session object itself is gone. Clone is the non-destructive path
-and retains the old record. Deletion must precede creation because the name
-cannot be reused while the old finalizer holds it. Cleanup can time out after
-deletion is requested, and replacement creation can fail after the old record
-is gone; either way the rebuild is refused and must be retried.
-
-`ModificationApprovalPolicy` objects are administrator guardrails only:
-`scope: tenant`, `project` or `platform`, with `defaultAction`,
-`decisionTimeout` and `allowedTools`. A tenant or project guardrail names its
-tenant or project; a platform guardrail names none. `scope: session`, `owner`,
-`sessionRef` and `defaultApprovedMembers` are removed and rejected (400); the
-list returns only guardrails the caller may manage through
-`/api/v1/cube/modificationapprovalpolicies`. Guardrail names remain deterministic
-from scope and scope identity; scope and identity are immutable and a second
-policy for the same scope conflicts. Guardrails only narrow: they cannot list
-default-approved members, and `Reject` in any guardrail wins over a session's
-default approval.
-
-For any applicable policy, `Manual` (the default) means a person must act before
-the deadline and no decision means `TimedOut`; `Reject` records the new request
-already `Rejected` with the rejecting policy and reason. An `allowedTools` list
-narrows the four request tools; an empty list adds no restriction, several lists
-intersect, and a tool excluded by the intersection is refused at submission
-before any record exists. Policies combine conservatively: `Reject` wins, the
-shortest timeout wins, and only an embedded session policy's explicit
-default-approved members are permissive. Policies are resolved when a request's
-initial status is written: adding, changing or clearing a policy, or replacing
-the session, affects later submissions only, and a completed pending request is
-not retroactively default-approved. A record left without initial status by a
-crashed initializer resolves the then-current policy; a recovered
-default-approved request executes at most once.
+Administrator defaults are managed under
+`/api/v1/cube/modificationapprovalpolicies`. Session overrides may tighten or
+relax the defaults within the owner's permissions. Rules can address resource
+types, operations and specific resource UIDs. Changes affect future decisions.
 
 The human request API is under `/api/v1/cube/modificationrequests`: `GET` lists
 the requests the caller may see (with optional `namespace` and `phase` filters),
@@ -437,23 +334,10 @@ same relation as the request detail and live read RBAC on the target kind in the
 target namespace, and contains no Secret content. A request whose snapshot was
 omitted, is missing or fails the stored binding check answers 409.
 
-In the console the modification queue lives under the approval centre at
-`/control/agent?tab=approvals&approval=modification`. Policy management is not
-inside 审批: the manager-only `策略` tab holds tenant, project and platform
-guardrail policies, while each session row in a resource group carries an
-`审批策略` action for that session's owner. The action opens a dialog for the
-embedded default action, decision timeout, allowed request tools and
-default-approved group members with tools; it replaces or clears that
-session's policy and explains that matching requests skip human approval and
-execute once as the owner under live checks. The action is hidden in
-namespace-grain workspaces. The session create dialog can configure the same
-policy. `继承策略自` lists the caller's owned sessions in that group, including
-recycle-bin records, and copies the chosen policy into an editable draft;
-`克隆会话` creates a new-name session with an explicit copy and retains the
-source, while `重建会话` on an owned terminal session replaces the same-name
-record with a new UID, warns that the old record is deleted and its token
-invalid, and preselects the old policy for editing or clearing. Clearing in any
-dialog sends an explicit empty policy. Owners can reach their personal
+Open `/control/agent/approvals?approval=modification` for the modification queue.
+Administrators manage defaults in 策略. Session owners configure overrides in the
+session wizard and can clear them to inherit administrator defaults.
+Owners can reach their personal
 queues in 审批. Resource group and session views remain subject to RBAC.
 Reviewers see other users' read or modification requests only after an
 explicit transfer within their authority. The `策略` tab requires management access.
@@ -589,7 +473,6 @@ and then to `POST /api/v1/cube/agentsessions` after reviewing the returned
   "metadata": {"name": "app-observer"},
   "spec": {
     "scope": {"kind": "Project", "ref": {"name": "demo", "cluster": "member-a"}},
-    "mode": "readonly",
     "selection": {"mode": "All"},
     "capabilities": ["environment"],
     "tools": ["list_permissions"],
@@ -599,8 +482,8 @@ and then to `POST /api/v1/cube/agentsessions` after reviewing the returned
 }
 ```
 
-The resource mode limits Kubernetes operations. Every selected gateway tool
-runs directly after authorization, including any selected writes. Choose
+Gateway shell, file and browser calls use the same session approval rules as
+resource group calls. Gateway-only tools retain their explicit delegation. Choose
 the smallest explicit list. Empty lists are rejected. To change this
 delegation, create a replacement session, check the new connection and
 revoke the old one. A session without this field gains no gateway access.
@@ -729,12 +612,7 @@ whose tools are every catalogue tool except the direct-operation class
 session write production itself; the `sandbox` preset carries the four
 modification request tools, which record a request for the normal human
 approval path or, when the session's embedded policy pre-approves that member
-and tool, execute once as the owner. That create body also accepts
-top-level `modificationApproval` (the same embedded policy value an ordinary
-session carries under `spec.modificationApproval`), and the policy is validated
-against the group and the caller's live RBAC. A
-namespace-grain workspace has only `analyze`, carrying the grain's own readonly
-tool set, because it has no sandbox, and refuses a non-empty embedded policy.
+and tool, execute once as the owner. A namespace-grain workspace supports only the `analyze` preset.
 
 The create answer carries the session and its group bounds, never a token. The
 token is signed only by the token endpoint once the session is `Ready`, and the

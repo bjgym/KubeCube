@@ -41,7 +41,6 @@ func TestObserverSessionsAndGrants(t *testing.T) {
 	s := &appv1.AgentSession{}
 	s.Spec.Owner.User = "owner"
 	s.Spec.Scope = &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Name: "orders", UID: "pid"}}
-	s.Spec.Mode = appv1.SessionModeReadOnly
 	s.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityPipeline}
 	s.Spec.Tools = []appv1.ToolName{appv1.ToolReleaseGet}
 	if err := ValidateAgentSession(ctx, nil, s); err != nil {
@@ -53,7 +52,10 @@ func TestObserverSessionsAndGrants(t *testing.T) {
 		"runtime": func(s *appv1.AgentSession) {
 			s.Spec.Capabilities = append(s.Spec.Capabilities, appv1.SessionCapabilityEnvironment)
 		},
-		"sandbox": func(s *appv1.AgentSession) { s.Spec.Mode = appv1.SessionModeSandbox },
+		"sandbox": func(s *appv1.AgentSession) {
+			enabled := true
+			s.Spec.Sandbox.Enabled = &enabled
+		},
 		"dynamic": func(s *appv1.AgentSession) {
 			s.Spec.Selection = &appv1.SessionSelection{Mode: appv1.SessionSelectionModeDynamic, Kinds: []string{"v1/Pod"}}
 		},

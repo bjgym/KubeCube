@@ -93,7 +93,6 @@ func grainAgentSession(storage, phase string) *appv1.AgentSession {
 				Cluster:   grainCluster,
 				Namespace: storage,
 			},
-			Mode: appv1.SessionModeReadOnly,
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhase(phase)},
 	}

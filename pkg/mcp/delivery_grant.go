@@ -78,6 +78,6 @@ func SignDeliveryGrant(secret string, s *appv1.AgentSession, tool appv1.ToolName
 	return signInternalGrant(secret, "kcdelg1", map[string]any{
 		"iss": EnvironmentGrantIssuer, "aud": "kubecube-agentenv-delivery", "jti": id, "iat": now.Unix(), "exp": expiry.Unix(),
 		"sid": string(s.UID), "sns": s.Namespace, "snm": s.Name, "sjti": s.Status.TokenJTI, "sexp": s.Status.ExpiresAt.Unix(), "sph": s.Status.Phase,
-		"owner": s.Spec.Owner.User, "mode": s.Spec.Mode, "tool": tool, "groups": groups, "args_sha256": fmt.Sprintf("%x", sha256.Sum256(raw)),
+		"owner": s.Spec.Owner.User, "mode": ModeReadOnly, "tool": tool, "groups": groups, "args_sha256": fmt.Sprintf("%x", sha256.Sum256(raw)),
 	})
 }

@@ -209,11 +209,7 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 			case "Failed", "Unknown":
 				g.Summary += " Inspect the target and audit record before retrying."
 			default:
-				if s.tenantScope() && (name == "request_create_deployment" || name == "request_delete_workload") {
-					g.Summary += " This Deployment request requires human approval."
-				} else {
-					g.Summary += " Human review or automatic execution may follow session policy."
-				}
+				g.Summary += " Human review or automatic execution may follow session policy."
 			}
 		}
 		if data["nextAction"] != "done" {

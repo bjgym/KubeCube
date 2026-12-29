@@ -38,6 +38,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
@@ -58,11 +59,11 @@ func setupTenantDeployment(t *testing.T, env appv1.Environment) (*writeRecorder,
 	t.Helper()
 	session := modTestSession()
 	session.Spec.GroupRef = appv1.GroupRef{}
-	session.Spec.Mode = appv1.SessionModeReadOnly
+	session.Spec.Sandbox.Enabled = nil
 	session.Spec.Scope = &appv1.SessionScope{Kind: appv1.SessionScopeKindTenant, Ref: appv1.ScopeRef{Name: modTestTenant, Cluster: testCluster, UID: "t1-uid"}}
 	session.Spec.Tools = []appv1.ToolName{appv1.ToolRequestCreateDeployment, appv1.ToolRequestDeleteWorkload}
 	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
-	session.Spec.Approval = &appv1.SessionApproval{DefaultAction: appv1.ApprovalActionAuto}
+	session.Spec.Approval = &appv1.SessionApproval{DefaultAction: appv1.ApprovalActionManual}
 	owner := &tenantv1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: modTestTenant, UID: "t1-uid"}}
 	ns := modTestNamespaceObject("mesh-runtime", modTestTenant, modTestProject, env)
 	ns.UID = "ns-123"
@@ -75,6 +76,37 @@ func tenantDeploymentBody(key, name string, create bool) string {
 		params = `,"image":"registry.k8s.io/pause:3.10","container":"pause","replicas":0`
 	}
 	return fmt.Sprintf(`{"namespace":"mesh-runtime","apiVersion":"apps/v1","kind":"Deployment","name":%q,"reason":"approval test","idempotencyKey":%q%s}`, name, key, params)
+}
+
+func TestTenantDeploymentUsesTheSessionApproval(t *testing.T) {
+	for _, want := range []appv1.ApprovalAction{
+		appv1.ApprovalActionAuto, appv1.ApprovalActionManual, appv1.ApprovalActionDeny,
+	} {
+		t.Run(string(want), func(t *testing.T) {
+			_, session := setupTenantDeployment(t, appv1.EnvironmentDev)
+			session.Spec.Approval = &appv1.SessionApproval{DefaultAction: want}
+			withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+				return user == testUser && verb == "create" && resource == "deployments" && namespace == "mesh-runtime"
+			})
+			target := appv1.ModificationTarget{
+				Cluster: testCluster, APIVersion: "apps/v1", Kind: "Deployment",
+				Namespace: "mesh-runtime", Name: "new",
+			}
+			raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(modTestDeploymentIn("mesh-runtime", "new", 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			targetObject := &unstructured.Unstructured{Object: raw}
+			decision, err := DecideSessionModification(context.Background(), session,
+				requestImpact(appv1.ToolRequestCreateDeployment, target, targetObject))
+			if err != nil {
+				t.Fatalf("deciding the tenant deployment: %v", err)
+			}
+			if decision.Action != want {
+				t.Fatalf("tenant deployment action = %s, want %s: %s", decision.Action, want, decision.Reason)
+			}
+		})
+	}
 }
 
 func TestTenantDeploymentManualApproval(t *testing.T) {

@@ -58,9 +58,9 @@ for _ in $(seq 1 30); do
 done
 assert_eq "Ready" "$phase" "the group is Ready after its members are observed"
 
-call POST "$(session_create_path "$KUBECUBE_NAMESPACE" rg-acceptance)" "$ADMIN_TOKEN" \
-  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg g "rg-acceptance" --arg user "$OWNER_USER" \
-    '{metadata:{name:"sess-readonly-acceptance",namespace:$ns},spec:{groupRef:{name:$g},owner:{user:$user},mode:"readonly",tools:["list_group_resources","get_resource","get_events","get_logs","render_member","validate_change","list_chart_versions"]}}')"
+call POST "/api/v1/cube/agentsessions" "$ADMIN_TOKEN" \
+  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg cluster "$MEMBER_CLUSTER" --arg g "rg-acceptance" --arg user "$OWNER_USER" \
+    '{metadata:{name:"sess-readonly-acceptance",namespace:$ns},spec:{groupRef:{cluster:$cluster,namespace:$ns,name:$g},owner:{user:$user},capabilities:["kubernetes","helm"],sandbox:{enabled:false},tools:["list_group_resources","get_resource","get_events","get_logs","render_member","validate_change","list_chart_versions"]}}')"
 assert_eq "202" "$CODE" "creating a session answers 202"
 assert_eq "" "$(jget '.session.status.tokenJTI' "$BODY")" "the creating answer carries no token"
 

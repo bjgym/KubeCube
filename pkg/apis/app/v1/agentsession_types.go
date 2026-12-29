@@ -34,9 +34,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// SessionMode is what a session may do. There is no mode that writes to a
-// production group: an agent writes only inside its sandbox, and a human lands
-// the change.
+// SessionMode is what a session may do. It is the wire value of the token and
+// the group policy, derived for a session from sandbox.enabled: a session with
+// a sandbox is sandbox, and every other session is readonly. There is no mode
+// that writes to a production group: an agent writes only inside its sandbox,
+// and a human lands the change.
 // +kubebuilder:validation:Enum=readonly;sandbox
 type SessionMode string
 
@@ -110,9 +112,7 @@ const (
 
 	ToolProposeChange ToolName = "propose_change"
 
-	// Modification requests: each creates one atomic ModificationRequest for a
-	// human to approve and execute. They are submission tools, not direct
-	// operations. Tenant Deployment submissions always require human review.
+	// Each submission creates an atomic ModificationRequest subject to session approval rules.
 
 	ToolRequestScaleWorkload     ToolName = "request_scale_workload"
 	ToolRequestSetContainerImage ToolName = "request_set_container_image"
@@ -228,8 +228,8 @@ type SessionOwner struct {
 // direct production grant, and a session with a direct grant may have no
 // sandbox. Its TTL is independent of the session's own TTL.
 type SandboxSpec struct {
-	// Enabled asks for a disposable sandbox. When omitted, a session with
-	// mode sandbox keeps its old meaning; a readonly session has no sandbox.
+	// Enabled is the sole control of whether the session has a sandbox. An
+	// omitted value is treated as false, which is a readonly session.
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
@@ -276,13 +276,6 @@ type AgentSessionSpec struct {
 	// resolve through this field. It must not change while the session lives.
 	// +optional
 	GroupRef GroupRef `json:"groupRef,omitempty"`
-
-	// Mode is readonly or sandbox. It is kept for legacy sessions; a new
-	// session may omit it and let sandbox.enabled and capabilities describe
-	// what it may do. A session that can write outside a sandbox must say so
-	// with an explicit capability and operation rule, never with mode alone.
-	// +optional
-	Mode SessionMode `json:"mode,omitempty"`
 
 	// Selection is the session's own resource range. It narrows the resources
 	// inside the scope and is applied before any baseline, manual or
@@ -430,7 +423,6 @@ type AgentSessionStatus struct {
 // AgentSession is the Schema for the agentsessions API
 // +kubebuilder:resource:categories="kubecube",scope="Namespaced"
 // +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.spec.groupRef.name`
-// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="ExpiresAt",type="date",JSONPath=`.status.expiresAt`
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"

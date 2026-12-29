@@ -125,13 +125,17 @@ func sessionSummaryOf(session *appv1.AgentSession) sessionSummary {
 	if session == nil {
 		return sessionSummary{}
 	}
+	mode := appv1.SessionModeReadOnly
+	if session.WantsSandbox() {
+		mode = appv1.SessionModeSandbox
+	}
 	summary := sessionSummary{
 		Namespace:               session.Namespace,
 		Name:                    session.Name,
 		UID:                     string(session.UID),
 		Owner:                   session.Spec.Owner.User,
 		Client:                  session.Spec.Owner.Client,
-		Mode:                    string(session.Spec.Mode),
+		Mode:                    string(mode),
 		Phase:                   string(session.Status.Phase),
 		Scope:                   session.Spec.Scope.DeepCopy(),
 		Selection:               session.Spec.Selection.DeepCopy(),

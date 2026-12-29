@@ -80,7 +80,7 @@ func newModificationAgentAuditRouter(session *appv1.AgentSession, captured *capt
 		c.Set(agentmw.ContextAgentSessionName, session.Name)
 		c.Set(agentmw.ContextAgentOwner, session.Spec.Owner.User)
 		c.Set(agentmw.ContextAgentSessionCluster, session.Spec.GroupRef.Cluster)
-		c.Set(agentmw.ContextAgentMode, string(session.Spec.Mode))
+		c.Set(agentmw.ContextAgentMode, string(sessionTokenMode(session)))
 		c.Set(constants.UserName, session.Spec.Owner.User)
 		c.Next()
 	})

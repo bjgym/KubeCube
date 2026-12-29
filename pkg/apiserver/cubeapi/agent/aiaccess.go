@@ -30,7 +30,8 @@ SOFTWARE.
 // Package agent's AI access surface is the preset-bounded way a person opens a
 // session for an AI work environment.
 //
-// The raw session API lets a caller choose a mode and a tool list. That shape
+// The raw session API lets a caller choose whether the session has a sandbox
+// and which tools it may use. That shape
 // is right for an administrator who is configuring one session, and wrong for
 // the console's one-action flow: the person configuring an AI environment is
 // choosing what the AI may do, not writing a session spec. These handlers take
@@ -197,23 +198,23 @@ func aiSandboxTools() []appv1.ToolName {
 	return out
 }
 
-// aiPresetOf resolves a preset name to the session mode and tool list for one
-// workspace. A namespace-grain workspace has no sandbox, so its analysis preset
-// carries the grain's own readonly tool set.
-func aiPresetOf(name string, grain bool) (appv1.SessionMode, []appv1.ToolName, bool) {
+// aiPresetOf resolves a preset name to its sandbox setting and tool list for
+// one workspace. A namespace-grain workspace has no sandbox, so its analysis
+// preset carries the grain's own readonly tool set.
+func aiPresetOf(name string, grain bool) (bool, []appv1.ToolName, bool) {
 	switch name {
 	case aiPresetAnalyze:
 		if grain {
-			return appv1.SessionModeReadOnly, agentgrain.GrainSessionTools(), true
+			return false, agentgrain.GrainSessionTools(), true
 		}
-		return appv1.SessionModeReadOnly, aiAnalyzeTools(), true
+		return false, aiAnalyzeTools(), true
 	case aiPresetSandbox:
 		if grain {
-			return "", nil, false
+			return false, nil, false
 		}
-		return appv1.SessionModeSandbox, aiSandboxTools(), true
+		return true, aiSandboxTools(), true
 	default:
-		return "", nil, false
+		return false, nil, false
 	}
 }
 
@@ -392,7 +393,7 @@ func (h *Handler) createAISession(c *gin.Context) {
 	}
 
 	grain := addr.Grain || agentgrain.IsGrainGroup(group)
-	mode, tools, known := aiPresetOf(request.Preset, grain)
+	sandbox, tools, known := aiPresetOf(request.Preset, grain)
 	if !known {
 		if request.Preset == aiPresetSandbox && grain {
 			fail(c, http.StatusBadRequest, "namespace-grain workspaces support readonly sessions only; the sandbox preset is not available")
@@ -449,8 +450,8 @@ func (h *Handler) createAISession(c *gin.Context) {
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:  mode,
-			Tools: tools,
+			Sandbox: appv1.SandboxSpec{Enabled: &sandbox},
+			Tools:   tools,
 		},
 	}
 	if request.TTLSeconds > 0 || request.TTLSeconds == aiUnlimitedTTLSeconds {

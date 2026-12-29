@@ -98,6 +98,7 @@ func sandboxSession(tools ...appv1.ToolName) *appv1.AgentSession {
 		}
 	}
 	expiresAt := metav1.NewTime(metav1.Now().Add(3600 * 1e9))
+	enabled := true
 	return &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "sess-1",
@@ -109,9 +110,9 @@ func sandboxSession(tools ...appv1.ToolName) *appv1.AgentSession {
 			GroupRef: appv1.GroupRef{
 				Name: testGroupName, UID: testGroupUID, Cluster: testCluster, Namespace: testNamespace,
 			},
-			Mode:  appv1.SessionModeSandbox,
 			Tools: tools,
 			Sandbox: appv1.SandboxSpec{
+				Enabled:  &enabled,
 				QuotaCap: corev1.ResourceList{corev1.ResourceRequestsCPU: resource.MustParse("1")},
 			},
 		},
@@ -165,7 +166,11 @@ func newSandboxRouter(session *appv1.AgentSession) *gin.Engine {
 		c.Set(agentmw.ContextAgentSessionName, session.Name)
 		c.Set(agentmw.ContextAgentOwner, session.Spec.Owner.User)
 		c.Set(agentmw.ContextAgentSessionCluster, session.Spec.GroupRef.Cluster)
-		c.Set(agentmw.ContextAgentMode, string(session.Spec.Mode))
+		mode := appv1.SessionModeReadOnly
+		if session.WantsSandbox() {
+			mode = appv1.SessionModeSandbox
+		}
+		c.Set(agentmw.ContextAgentMode, string(mode))
 		c.Set(agentmw.ContextAgentSandboxNS, session.Status.SandboxNamespace)
 		c.Set(agentmw.ContextAgentSandboxNSUID, session.Status.SandboxNamespaceUID)
 		c.Set(agentmw.ContextAgentSessionTools, session.Spec.Tools)
@@ -193,10 +198,12 @@ func bodyOf(t *testing.T, value interface{}) []byte {
 	return encoded
 }
 
-// readonlySessions cannot write: the mode is the boundary, not the tool list.
-func TestSandboxWriteNeedsSandboxMode(t *testing.T) {
+// readonlySessions cannot write: sandbox.enabled is the boundary, not the tool
+// list.
+func TestSandboxWriteNeedsSandboxEnabled(t *testing.T) {
 	session := sandboxSession()
-	session.Spec.Mode = appv1.SessionModeReadOnly
+	disabled := false
+	session.Spec.Sandbox.Enabled = &disabled
 	session.Status.SandboxNamespace = ""
 	session.Status.SandboxNamespaceUID = ""
 

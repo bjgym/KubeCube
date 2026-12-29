@@ -80,7 +80,6 @@ func newSession(groupUID, phase string) *appv1.AgentSession {
 				Cluster:   testCluster,
 				Namespace: testNamespace,
 			},
-			Mode: appv1.SessionModeReadOnly,
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhase(phase)},
 	}

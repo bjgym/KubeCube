@@ -88,51 +88,12 @@ func (r *createSessionRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// createSession opens a session for one group.
-//
-// The session is created and its phase is the controller's to write: a
-// read-only session becomes Ready on the next pass, and a sandbox session when
-// its sandbox exists. No token is issued here. A token signed before the object
-// records everything it carries would be a token the platform's own verifier
-// refuses, so the caller is told 202 and collects the token afterwards.
-//
-// The owner is the logged-in user and nothing in the body can change that. A
-// body that could name another owner would let anyone who may create a session
-// create one with somebody else's authority. The modification-approval policy
-// is part of the session (spec.approval): it may be configured here
-// and is copied by default when a terminal session is rebuilt or when a clone
-// sends the source session's policy.
-func (h *Handler) createSession(c *gin.Context) {
-	user, ok := requireCaller(c)
-	if !ok {
-		return
-	}
-	namespace, name := c.Param("namespace"), c.Param("name")
-
-	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
-	if !found {
-		return
-	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.CreateVerb, addr.MemberNamespace, "agentsessions", "") {
-		return
-	}
-
-	requested := &createSessionRequest{}
-	if err := decodeBody(c, requested); err != nil {
-		fail(c, http.StatusBadRequest, "the session could not be read: %s", err.Error())
-		return
-	}
-	if requested.Metadata.Name == "" {
-		fail(c, http.StatusBadRequest, "the session names no object")
-		return
-	}
-
-	h.createSessionForGroup(c, user, group, addr, requested)
-}
-
 // createSessionForGroup is the common creation path for a resource-group
-// session. The legacy route and the unified POST /agentsessions route both
-// resolve their target first and then arrive here.
+// session. The session is created and its phase is the controller's to write:
+// a readonly session becomes Ready on the next pass, and a sandbox session
+// when its sandbox exists. No token is issued here. A token signed before the
+// object records everything it carries would be a token the platform's own
+// verifier refuses, so the caller is told 202 and collects the token afterwards.
 func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv1.ResourceGroup, addr agentgrain.Address, requested *createSessionRequest) {
 	if string(group.UID) == "" {
 		fail(c, http.StatusConflict, "the group %s/%s has no UID yet, so a session cannot be bound to it", addr.MemberNamespace, group.Name)
@@ -140,16 +101,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 	}
 
 	grain := addr.Grain || agentgrain.IsGrainGroup(group)
-	requestedMode := sessionRequestMode(requested.Spec)
-	var mode appv1.SessionMode
-	var err error
-	if grain {
-		mode, err = grainSessionMode(requestedMode, appv1.SessionModeReadOnly)
-	} else {
-		mode, err = sessionModeOf(requestedMode, appv1.SessionModeReadOnly)
-	}
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
+	sandbox := requested.Spec.Sandbox.Enabled != nil && *requested.Spec.Sandbox.Enabled
+	if grain && sandbox {
+		fail(c, http.StatusBadRequest, "namespace-grain workspaces support readonly sessions only; sandbox is not available")
 		return
 	}
 
@@ -161,21 +115,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
-	var sessionScope *appv1.SessionScope
-	switch {
-	case requested.Spec.Scope != nil:
-		sessionScope = requested.Spec.Scope.DeepCopy()
-	case sessionNeedsExplicitScope(requested.Spec):
-		bound := canonicalResourceGroupScope(group)
-		sessionScope = &bound
-	}
-	if sessionScope != nil {
-		sessionScope.Kind = appv1.SessionScopeKindResourceGroup
-		sessionScope.Ref.Name = group.Name
-		sessionScope.Ref.UID = string(group.UID)
-		sessionScope.Ref.Cluster = group.Spec.Cluster
-		sessionScope.Ref.Namespace = group.Namespace
-	}
+	sessionScope := canonicalResourceGroupScope(group)
 	if err := permission.ValidateSessionTTL(requested.Spec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
@@ -186,10 +126,8 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		switch {
 		case grain:
 			tools = agentgrain.GrainSessionTools()
-		case requested.Spec.Scope != nil || sessionNeedsExplicitScope(requested.Spec):
-			tools = defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, requested.Spec.Capabilities)
 		default:
-			tools = defaultSessionTools(mode)
+			tools = defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, requested.Spec.Capabilities)
 		}
 	}
 	if err := validateTools(tools); err != nil {
@@ -251,6 +189,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 	var rebuildFrom *appv1.AgentSession
 	ownerClient := requested.Spec.Owner.Client
 	sandboxSpec := requested.Spec.Sandbox
+	sandboxSpec.Enabled = &sandbox
 	if oldExists && requested.Recreate {
 		switch {
 		case previous.Spec.GroupRef.UID != string(group.UID) || previous.Spec.GroupRef.Cluster != group.Spec.Cluster:
@@ -271,8 +210,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			ownerClient = rebuildFrom.Spec.Owner.Client
 		}
 		// A rebuild is the same session's successor: keep its tool allowlist and
-		// sandbox lifetime unless the request chose new ones for a new mode.
-		if len(requested.Spec.Tools) == 0 && mode == rebuildFrom.Spec.Mode && len(rebuildFrom.Spec.Tools) > 0 {
+		// sandbox lifetime unless the request chose new ones for a new sandbox
+		// setting.
+		if len(requested.Spec.Tools) == 0 && sandbox == rebuildFrom.WantsSandbox() && len(rebuildFrom.Spec.Tools) > 0 {
 			tools = append([]appv1.ToolName(nil), rebuildFrom.Spec.Tools...)
 			if err := validateTools(tools); err != nil {
 				fail(c, http.StatusBadRequest, "%s", err.Error())
@@ -289,7 +229,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 				}
 			}
 		}
-		if !grain && requested.Spec.Sandbox.TTL == nil && mode == appv1.SessionModeSandbox {
+		if !grain && requested.Spec.Sandbox.TTL == nil && sandbox {
 			sandboxSpec.TTL = rebuildFrom.Spec.Sandbox.TTL
 		}
 		if !grain {
@@ -336,14 +276,13 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 				User:   user,
 				Client: ownerClient,
 			},
-			Scope: sessionScope,
+			Scope: &sessionScope,
 			GroupRef: appv1.GroupRef{
 				Name:      group.Name,
 				UID:       string(group.UID),
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:                    mode,
 			Selection:               normalizedSessionSelection(requested.Spec.Selection),
 			Capabilities:            append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
 			EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), requested.Spec.EnvironmentCapabilities...),
@@ -469,48 +408,6 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		auditSessionApprovalMutation(c, audit.CreateAgentSessionModificationApproval, user, "create", "ok", "", session, session.Spec.Approval)
 	}
 	succeedAccepted(c, gin.H{"session": session})
-}
-
-// listSessions answers the sessions opened for one group.
-func (h *Handler) listSessions(c *gin.Context) {
-	user, ok := requireCaller(c)
-	if !ok {
-		return
-	}
-	namespace, name := c.Param("namespace"), c.Param("name")
-
-	group, addr, found := getGroup(c.Request.Context(), c, requestCluster(c), namespace, name)
-	if !found {
-		return
-	}
-	if !authorizeNow(c, group.Spec.Cluster, user, constants.ListVerb, addr.MemberNamespace, "agentsessions", "") {
-		return
-	}
-
-	cli, err := pivot()
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return
-	}
-
-	list := &appv1.AgentSessionList{}
-	if err := cli.Direct().List(c.Request.Context(), list, client.InNamespace(group.Namespace)); err != nil {
-		fail(c, http.StatusInternalServerError, "listing agent sessions: %s", err.Error())
-		return
-	}
-
-	// A session records the group it belongs to by UID. The list is filtered on
-	// that rather than on the group's name, because a name can be deleted and
-	// created again and the sessions of the old group must not follow it.
-	items := make([]appv1.AgentSession, 0, len(list.Items))
-	for i := range list.Items {
-		if list.Items[i].Spec.GroupRef.UID == string(group.UID) {
-			presentSession(addr, &list.Items[i])
-			items = append(items, list.Items[i])
-		}
-	}
-
-	succeed(c, listResult{Total: len(items), Items: items})
 }
 
 // getSession answers one session.
@@ -684,49 +581,6 @@ func (h *Handler) issueToken(c *gin.Context) {
 	succeed(c, gin.H{"token": token, "session": session})
 }
 
-// sessionModeOf works out which mode a new session gets and refuses a value the
-// platform does not know.
-//
-// An absent mode follows the group's default and then the platform's, because a
-// caller that did not choose should get the narrow answer rather than the widest
-// one.
-func sessionModeOf(requested, groupDefault appv1.SessionMode) (appv1.SessionMode, error) {
-	mode := requested
-	if mode == "" {
-		mode = groupDefault
-	}
-	if mode == "" {
-		mode = appv1.SessionModeReadOnly
-	}
-
-	switch mode {
-	case appv1.SessionModeReadOnly, appv1.SessionModeSandbox:
-		return mode, nil
-	default:
-		return "", errString("the session asks for mode " + string(mode) + ", which is neither readonly nor sandbox")
-	}
-}
-
-// grainSessionMode restricts a namespace-grain session to readonly.
-//
-// A grain has no sandbox namespace and no member-side write webhook, so a
-// sandbox request is refused with a clear 400 rather than accepted and held. An
-// absent mode follows the group's default only when that default is readonly;
-// a group that somehow asks for sandbox is refused as well.
-func grainSessionMode(requested, groupDefault appv1.SessionMode) (appv1.SessionMode, error) {
-	mode := requested
-	if mode == "" {
-		mode = groupDefault
-	}
-	if mode == "" {
-		mode = appv1.SessionModeReadOnly
-	}
-	if mode != appv1.SessionModeReadOnly {
-		return "", errString("namespace-grain workspaces support readonly sessions only; sandbox is not available")
-	}
-	return appv1.SessionModeReadOnly, nil
-}
-
 // validateTools refuses a tool list the platform does not offer.
 //
 // The enum on the CRD refuses these too, but it refuses them as an unreadable
@@ -743,27 +597,4 @@ func validateTools(tools []appv1.ToolName) error {
 		}
 	}
 	return nil
-}
-
-// defaultSessionTools is the tool list a session gets when it does not choose
-// one: every tool its mode can reach. A read-only session is not offered the
-// sandbox writes, direct operations or modification request tools, because a
-// list that named them would describe an ability the mode refuses anyway;
-// propose_change and request_permission stay on it because a readonly session
-// may still propose a change and ask for scope.
-func defaultSessionTools(mode appv1.SessionMode) []appv1.ToolName {
-	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
-	for _, name := range appv1.ToolNames() {
-		if name == appv1.ToolRequestCreateDeployment || appv1.IsDeliveryTool(name) || appv1.IsVerificationTool(name) {
-			continue
-		}
-		if mode != appv1.SessionModeSandbox &&
-			(permission.ClassOf(name) == permission.ClassSandboxWrite ||
-				permission.ClassOf(name) == permission.ClassOperation ||
-				permission.IsSandboxOnlyRequestTool(name)) {
-			continue
-		}
-		out = append(out, name)
-	}
-	return out
 }

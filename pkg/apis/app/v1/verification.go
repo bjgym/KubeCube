@@ -51,7 +51,7 @@ func HasVerificationTool(tools []ToolName) bool {
 // IsVerificationSession confines the suite to a single environment anchor.
 // A family grant or a developer session does not confer verification rights.
 func (s *AgentSession) IsVerificationSession() bool {
-	if s == nil || s.Spec.Mode != SessionModeReadOnly || s.WantsSandbox() || s.Spec.Scope == nil || s.Spec.Scope.Kind != SessionScopeKindResourceGroup ||
+	if s == nil || s.WantsSandbox() || s.Spec.Scope == nil || s.Spec.Scope.Kind != SessionScopeKindResourceGroup ||
 		len(s.Spec.Tools) != 3 || len(s.Spec.Capabilities) != 1 || s.Spec.Capabilities[0] != SessionCapabilityEnvironment ||
 		len(s.Spec.EnvironmentCapabilities) != 1 || s.Spec.EnvironmentCapabilities[0] != EnvironmentCapabilityVerifyReadonlySource {
 		return false

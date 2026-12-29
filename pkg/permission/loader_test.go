@@ -51,7 +51,6 @@ func loaderSession() *appv1.AgentSession {
 		Spec: appv1.AgentSessionSpec{
 			Owner:    appv1.SessionOwner{User: "op"},
 			GroupRef: appv1.GroupRef{Name: "shop-web", UID: "group-uid", Cluster: "member-a", Namespace: "demo-space1"},
-			Mode:     appv1.SessionModeReadOnly,
 		},
 	}
 }

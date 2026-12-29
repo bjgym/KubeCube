@@ -217,7 +217,7 @@ func TestGrantOfAcceptsGroupScopedManualAndTTL(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "sess-1", Namespace: "demo-space1", UID: "session-1"},
 		Spec: appv1.AgentSessionSpec{
 			GroupRef: appv1.GroupRef{Name: "shop", UID: "group-1", Namespace: "demo-space1"},
-			Mode:     appv1.SessionModeSandbox,
+			Sandbox:  appv1.SandboxSpec{Enabled: func() *bool { v := true; return &v }()},
 		},
 	}
 	now := time.Now()

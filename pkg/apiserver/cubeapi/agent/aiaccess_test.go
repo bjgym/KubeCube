@@ -65,7 +65,6 @@ func aiSessionObject(uid, preset string, phase appv1.SessionPhase, jti string, e
 				Cluster:   testCluster,
 				Namespace: testNamespace,
 			},
-			Mode:  appv1.SessionModeReadOnly,
 			Tools: aiAnalyzeTools(),
 		},
 		Status: appv1.AgentSessionStatus{
@@ -115,8 +114,8 @@ func TestCreateAISessionResolvesPresetAndForcesOwner(t *testing.T) {
 	if answer.Session.Spec.Owner.User != testUser {
 		t.Errorf("owner = %q, want the caller %q", answer.Session.Spec.Owner.User, testUser)
 	}
-	if answer.Session.Spec.Mode != appv1.SessionModeReadOnly {
-		t.Errorf("mode = %q, want readonly", answer.Session.Spec.Mode)
+	if answer.Session.WantsSandbox() {
+		t.Errorf("the analyze preset enabled a sandbox")
 	}
 	if answer.Session.Annotations[aiPresetAnnotation] != aiPresetAnalyze {
 		t.Errorf("the stored preset annotation = %q", answer.Session.Annotations[aiPresetAnnotation])
@@ -164,8 +163,8 @@ func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
 	}
 	var answer aiAnswers
 	decodeInto(t, recorder, &answer)
-	if answer.Session.Spec.Mode != appv1.SessionModeSandbox {
-		t.Errorf("mode = %q, want sandbox", answer.Session.Spec.Mode)
+	if !answer.Session.WantsSandbox() {
+		t.Errorf("the sandbox preset did not enable sandbox.enabled")
 	}
 	tools := map[appv1.ToolName]bool{}
 	for _, tool := range answer.Session.Spec.Tools {

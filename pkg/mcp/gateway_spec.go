@@ -56,8 +56,9 @@ func ValidateGatewaySpec(spec *appv1.AgentSessionSpec) error {
 	if s := spec.Selection; s == nil || s.Mode != appv1.SessionSelectionModeAll || len(s.Kinds)+len(s.Resources)+len(s.MatchLabels) != 0 {
 		return fmt.Errorf("the AgentEnv gateway requires selection All within its tenant or project")
 	}
-	if a := spec.Approval; a == nil || a.DefaultAction != appv1.ApprovalActionAuto || len(a.KindRules)+len(a.ResourceRules) != 0 {
-		return fmt.Errorf("the selected AgentEnv gateway tools execute directly and require explicit Auto approval without overrides")
-	}
+	// Gateway shell, file and browser calls follow the session's approval rules
+	// and the inherited administrator defaults through the shared decision path.
+	// A gateway session may therefore omit approval or select Manual/Deny; an
+	// Auto is an explicit delegation, never something this validation forces.
 	return ValidateAgentEnvGateway(scope.Kind(spec.Scope.Kind), []scope.Capability{scope.CapabilityEnvironment}, spec.AgentEnvGateway)
 }

@@ -60,7 +60,6 @@ func scopedSession(kind appv1.SessionScopeKind, name, uid, cluster, namespace st
 			Selection:    selection,
 			Capabilities: capabilities,
 			Tools:        tools,
-			Mode:         appv1.SessionModeReadOnly,
 		},
 	}
 }

@@ -55,7 +55,7 @@ var basicKinds = []schema.GroupVersionKind{
 
 func basicReadOperations(session *appv1.AgentSession, facts scope.Facts) []appv1.PermissionOperation {
 	if !facts.Scoped || (facts.Scope.Kind != scope.KindTenant && facts.Scope.Kind != scope.KindProject) ||
-		session.Spec.Mode != appv1.SessionModeReadOnly || session.Spec.Owner.User == "" || facts.Scope.Ref.Cluster == "" ||
+		session.WantsSandbox() || session.Spec.Owner.User == "" || facts.Scope.Ref.Cluster == "" ||
 		!scope.HasCapability(facts.Capabilities, scope.CapabilityKubernetes) {
 		return nil
 	}

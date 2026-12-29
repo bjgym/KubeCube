@@ -70,7 +70,7 @@ func TestResolve(t *testing.T) {
 	if resolved.UID != established.UID || resolved.TokenJTI != established.TokenJTI {
 		t.Errorf("resolved = %+v, want the session's identity", resolved)
 	}
-	if resolved.Mode != session.Spec.Mode || resolved.GroupUID != session.Spec.GroupRef.UID {
+	if resolved.Mode != ModeSandbox || resolved.GroupUID != session.Spec.GroupRef.UID {
 		t.Errorf("resolved = %+v, want the session's scope", resolved)
 	}
 	if resolved.ExpiresAt.IsZero() {
@@ -150,7 +150,7 @@ func TestResolveRefuses(t *testing.T) {
 		},
 		{
 			name:   "a session whose mode changed",
-			change: func(s *appv1.AgentSession) { s.Spec.Mode = appv1.SessionModeReadOnly },
+			change: func(s *appv1.AgentSession) { s.Spec.Sandbox.Enabled = nil },
 		},
 		{
 			name:   "a session moved to another group",

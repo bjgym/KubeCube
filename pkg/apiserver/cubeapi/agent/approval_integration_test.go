@@ -36,10 +36,12 @@ import (
 	"net/http"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
@@ -272,13 +274,15 @@ func TestTenantScopedModificationApprovalCompletes(t *testing.T) {
 	session.Spec.GroupRef = appv1.GroupRef{}
 	session.Spec.Scope = &appv1.SessionScope{
 		Kind: appv1.SessionScopeKindTenant,
-		Ref:  appv1.ScopeRef{Name: modTestTenant},
+		Ref:  appv1.ScopeRef{Name: modTestTenant, UID: "t1-uid", Cluster: testCluster},
 	}
+	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
 	session.Spec.Approval = &appv1.SessionApproval{
 		KindRules: []appv1.KindApprovalRule{{Kind: "Deployment", Action: appv1.ApprovalActionAuto}},
 	}
+	tenant := &tenantv1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: modTestTenant, UID: "t1-uid"}}
 	recorder, session := modTestPlatformWithSession(t, appv1.EnvironmentDev,
-		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, nil, nil)
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, []client.Object{tenant}, nil)
 	withModificationRBAC(t, func(string, string, string, string) bool { return true })
 	router := newModificationAgentRouter(session)
 
@@ -303,6 +307,33 @@ func TestTenantScopedModificationApprovalCompletes(t *testing.T) {
 	if len(recorder.calls) != 1 || len(recorder.impersonations) != 1 ||
 		recorder.impersonations[0].UserName != testUser {
 		t.Fatalf("tenant scoped write identity = calls %+v impersonations %+v", recorder.calls, recorder.impersonations)
+	}
+}
+
+// A tenant Deployment request follows the session's own approval policy like
+// any other member write; it has no forced human stage.
+func TestTenantDeploymentAutoApprovalExecutes(t *testing.T) {
+	for _, method := range []string{"create", "delete"} {
+		t.Run(method, func(t *testing.T) {
+			recorder, session := setupTenantDeployment(t, appv1.EnvironmentDev)
+			modTestSetSessionApproval(t, session, &appv1.SessionApproval{DefaultAction: appv1.ApprovalActionAuto})
+			withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+				return user == testUser && verb == method && resource == "deployments" && namespace == "mesh-runtime"
+			})
+			action, name := agentapi.ModificationActionDelete, "old"
+			if method == "create" {
+				action, name = agentapi.ModificationActionCreateDeployment, "new"
+			}
+			submitted := submitModification(t, newModificationAgentRouter(session), action,
+				tenantDeploymentBody("auto-"+method, name, method == "create"))
+			if submitted.Code != http.StatusAccepted {
+				t.Fatalf("auto-approved %s = %d: %s", method, submitted.Code, submitted.Body.String())
+			}
+			receipt := decodeReceipt(t, submitted)
+			if receipt.Phase != string(appv1.ModificationRequestPhaseApplied) || len(recorder.calls) != 1 {
+				t.Fatalf("auto-approved %s phase = %s, writes = %d", method, receipt.Phase, len(recorder.calls))
+			}
+		})
 	}
 }
 

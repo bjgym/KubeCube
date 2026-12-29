@@ -91,9 +91,8 @@ func TestAgentSessionReadsTheDesignedShape(t *testing.T) {
 	  "spec": {
 	    "owner": {"user": "alice", "client": "claude-desktop"},
 	    "groupRef": {"name": "shop-web", "uid": "8f2c-4d91", "cluster": "member-a", "namespace": "kubecube-project-demo-space1"},
-	    "mode": "sandbox",
 	    "tools": ["describe_group", "sandbox_apply", "request_permission", "await_request"],
-	    "sandbox": {"ttl": "2h", "quotaCap": {"cpu": "1"}}
+	    "sandbox": {"enabled": true, "ttl": "2h", "quotaCap": {"cpu": "1"}}
 	  },
 	  "status": {
 	    "phase": "Ready",
@@ -116,8 +115,8 @@ func TestAgentSessionReadsTheDesignedShape(t *testing.T) {
 	if session.Spec.Owner.User != "alice" || session.Spec.GroupRef.UID != "8f2c-4d91" {
 		t.Errorf("spec = %+v, want the owner and the group", session.Spec)
 	}
-	if session.Spec.Mode != SessionModeSandbox || len(session.Spec.Tools) != 4 {
-		t.Errorf("spec = %+v, want the mode and the allowlist", session.Spec)
+	if !session.WantsSandbox() || len(session.Spec.Tools) != 4 {
+		t.Errorf("spec = %+v, want an enabled sandbox and the allowlist", session.Spec)
 	}
 	if session.Status.SandboxNamespace != "kubecube-agent-sess-7f3a" ||
 		session.Status.SandboxNamespaceUID != "3d91-77aa" {

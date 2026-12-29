@@ -43,7 +43,7 @@ import (
 
 func TestVerificationRequiresExplicitGroupAndOnlyOneAnchor(t *testing.T) {
 	s, g, targets := environmentTestSession(), environmentTestGroup(), environmentTestTargets()
-	s.Spec.Mode = appv1.SessionModeReadOnly
+	s.Spec.Sandbox.Enabled = nil
 	g.Status.Phase = appv1.GroupPhaseReady
 	s.Spec.Tools = []appv1.ToolName{appv1.ToolVerificationStart, appv1.ToolVerificationStatus, appv1.ToolVerificationCancel}
 	s.Spec.EnvironmentCapabilities = []appv1.EnvironmentCapability{appv1.EnvironmentCapabilityVerifyReadonlySource}

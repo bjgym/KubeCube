@@ -229,7 +229,6 @@ func sessionObject(uid string, phase appv1.SessionPhase, jti string) *appv1.Agen
 				Cluster:   testCluster,
 				Namespace: testNamespace,
 			},
-			Mode: appv1.SessionModeReadOnly,
 			Tools: []appv1.ToolName{
 				appv1.ToolListGroupResources,
 				appv1.ToolListPermissions,
@@ -496,8 +495,8 @@ func TestManualAPIWithoutLoginIs401(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject()}, nil)
 
 	recorder := perform(newManualRouter(), http.MethodPost,
-		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/sessions", "",
-		[]byte(`{"metadata":{"name":"sess-1"},"spec":{"mode":"readonly"}}`))
+		"/api/v1/cube/agentsessions", "",
+		[]byte(`{"metadata":{"name":"sess-1"},"spec":{"groupRef":{"name":"`+testGroupName+`","namespace":"`+testNamespace+`","cluster":"`+testCluster+`"}}}`))
 
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("POST session without a login = %d, want 401", recorder.Code)
@@ -511,8 +510,8 @@ func TestManualAPIRefusesWhenAuthorizeRefuses(t *testing.T) {
 	})
 
 	recorder := perform(newManualRouter(), http.MethodPost,
-		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/sessions", testUser,
-		[]byte(`{"metadata":{"name":"sess-1"},"spec":{"mode":"readonly"}}`))
+		"/api/v1/cube/agentsessions", testUser,
+		[]byte(`{"metadata":{"name":"sess-1"},"spec":{"groupRef":{"name":"`+testGroupName+`","namespace":"`+testNamespace+`","cluster":"`+testCluster+`"}}}`))
 
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("POST session without a grant = %d, want 403: %s", recorder.Code, recorder.Body.String())
@@ -525,9 +524,9 @@ func TestCreateSessionForcesOwnerAndAnswers202WithoutToken(t *testing.T) {
 
 	router := newManualRouter()
 	recorder := perform(router, http.MethodPost,
-		"/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/sessions", testUser,
+		"/api/v1/cube/agentsessions", testUser,
 		[]byte(`{"metadata":{"name":"sess-1","namespace":"`+testNamespace+`"},
-			"spec":{"mode":"readonly","owner":{"user":"mallory","client":"acceptance"},
+			"spec":{"groupRef":{"name":"`+testGroupName+`","namespace":"`+testNamespace+`","cluster":"`+testCluster+`"},"owner":{"user":"mallory","client":"acceptance"},
 			"tools":["list_group_resources","get_resource"]}}`))
 
 	if recorder.Code != http.StatusAccepted {

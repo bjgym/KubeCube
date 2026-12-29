@@ -53,7 +53,7 @@ import (
 
 const gatewayRequest = `{"metadata":{"name":"test-session"},"spec":{
  "scope":{"kind":"Project","ref":{"cluster":"member-a","name":"demo"}},
- "mode":"readonly","selection":{"mode":"All"},"tools":["list_permissions"],
+ "selection":{"mode":"All"},"tools":["list_permissions"],
  "capabilities":["environment"],"approval":{"defaultAction":"Auto"},
  "agentEnvGateway":{"scope":"user","tools":["env_list","app_env_create"]}}}`
 
@@ -69,7 +69,6 @@ func TestGatewaySessionPreviewCreationAndCall(t *testing.T) {
 		status   int
 	}{
 		{`"user"`, `"ci"`, http.StatusForbidden},
-		{`"Auto"`, `"Manual"`, http.StatusBadRequest},
 		{`"env_list"`, `"unknown"`, http.StatusBadRequest},
 		{`"env_list","app_env_create"`, "", http.StatusBadRequest},
 		{`"environment"`, `"kubernetes"`, http.StatusBadRequest},
@@ -77,6 +76,12 @@ func TestGatewaySessionPreviewCreationAndCall(t *testing.T) {
 		got := perform(router, http.MethodPost, path, testUser, []byte(strings.Replace(gatewayRequest, tc.from, tc.to, 1)))
 		if got.Code != tc.status {
 			t.Fatalf("gateway %s = %d %s", tc.to, got.Code, got.Body)
+		}
+	}
+	for _, policy := range []string{"Manual", "Deny", "Auto"} {
+		body := strings.Replace(gatewayRequest, `"Auto"`, `"`+policy+`"`, 1)
+		if rec := perform(router, http.MethodPost, path+"/preview", testUser, []byte(body)); rec.Code != 200 {
+			t.Fatalf("gateway %s policy: %d %s", policy, rec.Code, rec.Body)
 		}
 	}
 	preview := perform(router, http.MethodPost, path+"/preview", testUser, []byte(gatewayRequest))
@@ -196,7 +201,7 @@ func TestGatewayCIRequiresAdministratorOfLiveTarget(t *testing.T) {
 func TestEnvironmentCreationRetainsCapabilityNarrowing(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	withAuthorize(t, allowAll)
-	rec := perform(newManualRouter(), http.MethodPost, "/api/v1/cube/resourcegroups/"+testNamespace+"/"+testGroupName+"/sessions", testUser, []byte(`{"metadata":{"name":"env-session"},"spec":{"mode":"readonly","tools":["agent_environment"],"capabilities":["environment"],"environmentCapabilities":["status"]}}`))
+	rec := perform(newManualRouter(), http.MethodPost, "/api/v1/cube/agentsessions", testUser, []byte(`{"metadata":{"name":"env-session"},"spec":{"groupRef":{"name":"`+testGroupName+`","namespace":"`+testNamespace+`","cluster":"`+testCluster+`"},"tools":["agent_environment"],"capabilities":["environment"],"environmentCapabilities":["status"]}}`))
 	if rec.Code != 202 || !strings.Contains(rec.Body.String(), `"environmentCapabilities":["status"]`) {
 		t.Fatalf("narrowed session %d %s", rec.Code, rec.Body)
 	}

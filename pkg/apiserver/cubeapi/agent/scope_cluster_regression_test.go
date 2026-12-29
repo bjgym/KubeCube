@@ -42,6 +42,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
@@ -162,6 +163,74 @@ func TestTenantProjectReadHonoursScopeBoundaries(t *testing.T) {
 	}
 }
 
+// Tenant and project sessions use the same explicit direct authorization as a
+// resource-group session: the selected tool, Kubernetes capability, live owner
+// RBAC and a direct execution grant are all required for Pod exec.
+func TestTenantProjectPodExecUsesExplicitDirectGrant(t *testing.T) {
+	for _, test := range []struct {
+		kind appv1.SessionScopeKind
+		name string
+	}{
+		{appv1.SessionScopeKindTenant, modTestTenant},
+		{appv1.SessionScopeKindProject, modTestProject},
+	} {
+		t.Run(string(test.kind), func(t *testing.T) {
+			startPlatform(t, nil, []client.Object{
+				modTestNamespaceObject(testNamespace, modTestTenant, modTestProject, appv1.EnvironmentDev),
+			})
+			withMemberMapper(t, memberMapper())
+			withMemberReads(t, newFakeDynamic(podWithIdentity("web-0", "pod-uid", "44")))
+			allowDirectWrites(t, "create")
+
+			previous := runPodExec
+			var gotNamespace, gotName, gotContainer string
+			var gotCommand []string
+			runPodExec = func(_ context.Context, _ *memberAccess, namespace, name, container string, command []string) (podExecResult, error) {
+				gotNamespace, gotName, gotContainer, gotCommand = namespace, name, container, command
+				return podExecResult{Stdout: "ok\n"}, nil
+			}
+			t.Cleanup(func() { runPodExec = previous })
+
+			resolver := permission.Set{
+				Scoped: true,
+				Scope: permscope.Session{Kind: permscope.Kind(test.kind), Ref: permscope.Ref{
+					Name: test.name, UID: "scope-uid", Cluster: testCluster,
+				}},
+				Namespaces:   []string{testNamespace},
+				Capabilities: []permscope.Capability{permscope.CapabilityKubernetes},
+				Grants: []permission.Grant{{
+					Name:       "exec-direct",
+					Effect:     appv1.PermissionEffectAllow,
+					Operations: []appv1.PermissionOperation{appv1.OperationExec},
+					Execution:  appv1.ExecutionDirect,
+					Scope:      permission.Scope{Namespaces: []string{testNamespace}},
+				}},
+			}
+			session := readySession()
+			session.Spec.GroupRef = appv1.GroupRef{}
+			session.Spec.Scope = &appv1.SessionScope{
+				Kind: test.kind,
+				Ref:  appv1.ScopeRef{Name: test.name, UID: "scope-uid", Cluster: testCluster},
+			}
+			session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
+			session.Spec.Tools = []appv1.ToolName{appv1.ToolPodExec}
+			session.Spec.Approval = &appv1.SessionApproval{
+				KindRules: []appv1.KindApprovalRule{{Kind: "Pod", Action: appv1.ApprovalActionAuto}},
+			}
+			router := newSurfaceRouter(session, resolver)
+			recorder := perform(router, http.MethodPost,
+				agentapi.Prefix+"/resources/"+testNamespace+"/Pod/web-0/exec?apiVersion=v1", "",
+				[]byte(`{"container":"app","command":["echo","ok"]}`))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("exec = %d: %s", recorder.Code, recorder.Body.String())
+			}
+			if gotNamespace != testNamespace || gotName != "web-0" || gotContainer != "app" || len(gotCommand) != 2 {
+				t.Fatalf("exec ran with %s/%s/%s %v", gotNamespace, gotName, gotContainer, gotCommand)
+			}
+		})
+	}
+}
+
 // A tenant-scoped modification submission that omits the target cluster takes
 // the cluster from the session's effective scope, and the approval decision
 // stays inside that scope.
@@ -172,11 +241,13 @@ func TestTenantScopedModificationUsesEffectiveScopeCluster(t *testing.T) {
 		Kind: appv1.SessionScopeKindTenant,
 		Ref:  appv1.ScopeRef{Name: modTestTenant, UID: "tenant-uid", Cluster: testCluster},
 	}
+	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
 	session.Spec.Approval = &appv1.SessionApproval{
 		KindRules: []appv1.KindApprovalRule{{Kind: "Deployment", Action: appv1.ApprovalActionAuto}},
 	}
+	tenant := &tenantv1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: modTestTenant, UID: "tenant-uid"}}
 	recorder, session := modTestPlatformWithSession(t, appv1.EnvironmentDev,
-		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, nil, nil)
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, []client.Object{tenant}, nil)
 	withModificationRBAC(t, func(string, string, string, string) bool { return true })
 	router := newModificationAgentRouter(session)
 

@@ -39,31 +39,6 @@ import (
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
-// sessionRequestMode resolves the mode a create request asks for. A new
-// session may omit mode and state sandbox.enabled instead; a legacy request
-// keeps naming mode directly.
-func sessionRequestMode(spec appv1.AgentSessionSpec) appv1.SessionMode {
-	if spec.Mode != "" {
-		return spec.Mode
-	}
-	if spec.Sandbox.Enabled != nil {
-		if *spec.Sandbox.Enabled {
-			return appv1.SessionModeSandbox
-		}
-		return appv1.SessionModeReadOnly
-	}
-	return ""
-}
-
-// sessionNeedsExplicitScope reports whether a request carries one of the
-// three-level fields that require scope semantics. Approval alone is not a
-// scope: an old session may carry a modification policy and stay legacy.
-func sessionNeedsExplicitScope(spec appv1.AgentSessionSpec) bool {
-	return spec.Scope != nil ||
-		spec.Selection != nil ||
-		len(spec.Capabilities) > 0
-}
-
 // normalizedSessionSelection returns a copy of the API selection with the
 // older "Inherit" spelling folded into All. The shared scope vocabulary names
 // the inherited mode All, and a stored session should not depend on which
@@ -140,11 +115,7 @@ func validateScopedSessionFields(spec *appv1.AgentSessionSpec) error {
 		return fmt.Errorf("verification requires a dedicated readonly resource group session for one environment")
 	}
 	if appv1.HasDeliveryTool(spec.Tools) {
-		s := &appv1.AgentSession{Spec: *spec}
-		if s.Spec.Mode == "" {
-			s.Spec.Mode = appv1.SessionModeReadOnly
-		}
-		if !s.IsDeliveryObserver() {
+		if !(&appv1.AgentSession{Spec: *spec}).IsDeliveryObserver() {
 			return fmt.Errorf("delivery tools require a dedicated readonly project session with the pipeline capability")
 		}
 	}

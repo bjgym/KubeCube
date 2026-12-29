@@ -65,7 +65,7 @@ func TestDeliveryThroughMCP(t *testing.T) {
 	expiry := metav1.NewTime(now.Add(time.Hour))
 	s := &appv1.AgentSession{ObjectMeta: metav1.ObjectMeta{Name: "obs", Namespace: "project", UID: "observer"},
 		Spec: appv1.AgentSessionSpec{
-			Owner: appv1.SessionOwner{User: "obs"}, Mode: appv1.SessionModeReadOnly, Scope: &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Name: "orders", UID: "p1"}},
+			Owner: appv1.SessionOwner{User: "obs"}, Scope: &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Name: "orders", UID: "p1"}},
 			Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityPipeline},
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, TokenJTI: "session-jti", ExpiresAt: &expiry},

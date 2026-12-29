@@ -38,6 +38,7 @@ import (
 	"sort"
 
 	"github.com/gin-gonic/gin"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
@@ -194,4 +195,51 @@ func gatewayStillAllowed(ctx context.Context, previous, live *appv1.AgentSession
 		}
 	}
 	return ""
+}
+
+// AgentEnv names each anchor after its environment ID. Pin the exact namespace
+// and UID before asking for approval. AgentEnv still enforces caller ownership.
+func gatewayTarget(ctx context.Context, claims mcp.EnvironmentGrantClaims, raw json.RawMessage) (mcp.EnvironmentTarget, error) {
+	var args struct {
+		ID string `json:"env_id"`
+	}
+	var target mcp.EnvironmentTarget
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return target, err
+	}
+	if claims.GatewayScope == "env" {
+		if args.ID != "" {
+			return target, fmt.Errorf("a fixed environment cannot be overridden")
+		}
+		args.ID = claims.EnvironmentID
+	}
+	if args.ID == "" {
+		return target, fmt.Errorf("an environment ID is required")
+	}
+	cli, err := platformMemberClient(claims.Cluster)
+	if err != nil {
+		return target, err
+	}
+	list := &appv1.AgentEnvironmentList{}
+	if err := cli.List(ctx, list, client.MatchingFields{"metadata.name": args.ID}); err != nil {
+		return target, err
+	}
+	for i := range list.Items {
+		obj := &list.Items[i]
+		if obj.Name != args.ID || obj.Spec.EnvironmentID != args.ID || obj.DeletionTimestamp != nil || obj.UID == "" {
+			continue
+		}
+		idx := sort.SearchStrings(claims.Namespaces, obj.Namespace)
+		if idx >= len(claims.Namespaces) || claims.Namespaces[idx] != obj.Namespace {
+			continue
+		}
+		if target.AnchorUID != "" {
+			return target, fmt.Errorf("ambiguous environment ID")
+		}
+		target = mcp.EnvironmentTarget{Name: obj.Name, Namespace: obj.Namespace, AnchorUID: string(obj.UID), ResourceVersion: obj.ResourceVersion, EnvironmentID: args.ID}
+	}
+	if target.AnchorUID == "" {
+		return target, fmt.Errorf("no live environment in the session scope")
+	}
+	return target, nil
 }

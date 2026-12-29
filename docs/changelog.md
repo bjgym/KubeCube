@@ -1,3 +1,11 @@
+# v1.8.9
+
+- Admit scoped modification requests and carry the environment target cluster through the approval decision.
+
+# v1.8.8
+
+- Use session approvals for Gateway calls and scoped Kubernetes operations. Use sandbox.enabled as the sole session sandbox switch.
+
 # v1.8.7
 
 - Apply administrator resource and operation defaults through the same decision and validation path as session overrides.
@@ -386,6 +394,10 @@
 - logagent v1.0.0
 - kubecube-audit v1.2.0
 - kubecube-webconsole v1.2.4
+
+# v1.8.9
+
+- Admit scoped modification requests and carry the environment target cluster through the approval decision.
 
 # v1.8.8
 

@@ -243,7 +243,7 @@ func checkSessionGrainReadOnly(session *appv1.AgentSession) error {
 	if !sessionGrainRestricted(session) {
 		return nil
 	}
-	if session.Spec.Mode == appv1.SessionModeSandbox || session.WantsSandbox() {
+	if session.WantsSandbox() {
 		return fmt.Errorf("a namespace-grain workspace supports readonly sessions only; a sandbox session has no sandbox namespace and no member-side write webhook")
 	}
 	disallowed := agentgrain.GrainDisallowedTools(session.Spec.Tools)

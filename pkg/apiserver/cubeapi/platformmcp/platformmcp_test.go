@@ -46,7 +46,6 @@ import (
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
-	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/audit"
 	authjwt "github.com/kubecube-io/kubecube/pkg/authentication/authenticators/jwt"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
@@ -310,7 +309,6 @@ func resourceSessionToken(t *testing.T, user string) string {
 		SessionNamespace: "demo",
 		SessionName:      "web-session",
 		GroupUID:         "group-uid-1",
-		Mode:             appv1.SessionModeReadOnly,
 		Tools:            []string{"list_group_resources"},
 		StandardClaims: jwt.StandardClaims{
 			Audience:  "mcp",

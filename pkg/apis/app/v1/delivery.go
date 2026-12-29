@@ -60,7 +60,7 @@ func HasDeliveryTool(tools []ToolName) bool {
 // IsDeliveryObserver separates the pipeline observer from interactive, sandbox
 // and submission sessions, including when a client submits a mixed allowlist.
 func (s *AgentSession) IsDeliveryObserver() bool {
-	if s == nil || s.Spec.Mode != SessionModeReadOnly || len(s.Spec.Tools) == 0 || s.Spec.Scope == nil ||
+	if s == nil || len(s.Spec.Tools) == 0 || s.Spec.Scope == nil ||
 		s.Spec.Scope.Kind != SessionScopeKindProject || s.Spec.GroupRef != (GroupRef{}) || s.WantsSandbox() ||
 		len(s.Spec.Capabilities) != 1 || s.Spec.Capabilities[0] != SessionCapabilityPipeline || len(s.Spec.EnvironmentCapabilities) != 0 {
 		return false

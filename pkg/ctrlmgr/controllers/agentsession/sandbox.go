@@ -468,7 +468,6 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	meta.RemoveStatusCondition(&status.Conditions, SandboxObjectConflictCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
-	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
 	meta.RemoveStatusCondition(&status.Conditions, GrainUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, ScopeUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxExpiredCondition)

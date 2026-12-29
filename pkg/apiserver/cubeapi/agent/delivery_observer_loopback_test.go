@@ -81,7 +81,7 @@ func TestDeliveryObserverLoopback(t *testing.T) {
 	session := &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{Name: "obs", Namespace: "project", UID: "observer"},
 		Spec: appv1.AgentSessionSpec{
-			Owner: appv1.SessionOwner{User: "obs"}, Mode: appv1.SessionModeReadOnly,
+			Owner:        appv1.SessionOwner{User: "obs"},
 			Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Name: "shop", UID: "project-1"}},
 			Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityPipeline}},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, TokenJTI: "session-jti", ExpiresAt: &expiry}}

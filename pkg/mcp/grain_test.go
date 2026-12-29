@@ -67,7 +67,6 @@ func grainMCPSession() *appv1.AgentSession {
 				Cluster:   grainMCPCluster,
 				Namespace: storage,
 			},
-			Mode:  appv1.SessionModeReadOnly,
 			Tools: agentgrain.GrainSessionTools(),
 		},
 		Status: appv1.AgentSessionStatus{

@@ -505,9 +505,6 @@ func (s Set) gate(ctx context.Context, operation appv1.PermissionOperation, targ
 	if !s.selectionAllows(ctx, *target) {
 		return Decision{Outcome: OutcomeDenied, Reason: "the target is outside the session's selected resources"}, false
 	}
-	if !scope.ScopeAllowsOperation(s.Scope.Kind, operation) {
-		return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("a %s scope does not allow the %s operation", s.Scope.Kind, operation)}, false
-	}
 	capability, known := scope.OperationCapability(operation)
 	if !known {
 		return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the operation %s names no capability", operation)}, false

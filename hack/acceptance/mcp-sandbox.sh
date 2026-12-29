@@ -35,9 +35,9 @@ say "M2: sandbox write path"
 login_token "$LOGIN_USER" "$LOGIN_PASS"
 ADMIN_TOKEN="$LOGIN_TOKEN"
 
-call POST "$(session_create_path "$KUBECUBE_NAMESPACE" rg-acceptance)" "$ADMIN_TOKEN" \
-  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg user "$OWNER_USER" \
-    '{metadata:{name:"sess-sandbox-acceptance",namespace:$ns},spec:{groupRef:{name:"rg-acceptance"},owner:{user:$user},mode:"sandbox",tools:["list_group_resources","get_resource","render_member","validate_change","list_chart_versions","sandbox_apply","sandbox_rollback","run_smoke_test","destroy_sandbox","propose_change"],sandbox:{ttl:"1h"}}}')"
+call POST "/api/v1/cube/agentsessions" "$ADMIN_TOKEN" \
+  "$(jq -nc --arg ns "$KUBECUBE_NAMESPACE" --arg cluster "$MEMBER_CLUSTER" --arg user "$OWNER_USER" \
+    '{metadata:{name:"sess-sandbox-acceptance",namespace:$ns},spec:{groupRef:{cluster:$cluster,namespace:$ns,name:"rg-acceptance"},owner:{user:$user},capabilities:["kubernetes","sandbox","helm"],tools:["list_group_resources","get_resource","render_member","validate_change","list_chart_versions","sandbox_apply","sandbox_rollback","run_smoke_test","destroy_sandbox","propose_change"],sandbox:{enabled:true,ttl:"1h"}}}')"
 assert_eq "202" "$CODE" "creating a sandbox session answers 202"
 
 for _ in $(seq 1 120); do

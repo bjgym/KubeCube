@@ -160,14 +160,7 @@ func validateModificationSpec(request *appv1.ModificationRequest) error {
 	if spec.SessionRef.Namespace == "" || spec.SessionRef.Name == "" || spec.SessionRef.UID == "" {
 		return fmt.Errorf("a modification request names its session by namespace, name and UID")
 	}
-	if spec.GroupRef == (appv1.GroupRef{}) {
-		if spec.Target.Kind != "Deployment" || (spec.Operation.Tool != appv1.ToolRequestCreateDeployment && spec.Operation.Tool != appv1.ToolRequestDeleteWorkload) {
-			return fmt.Errorf("a request outside a resource group may only create or delete a Deployment")
-		}
-		if request.Status.DefaultApproval != nil {
-			return fmt.Errorf("a request outside a resource group requires human approval")
-		}
-	} else if spec.GroupRef.Namespace == "" || spec.GroupRef.Name == "" || spec.GroupRef.Cluster == "" || spec.GroupRef.UID == "" {
+	if ref := spec.GroupRef; ref != (appv1.GroupRef{}) && (ref.Namespace == "" || ref.Name == "" || ref.Cluster == "" || ref.UID == "") {
 		return fmt.Errorf("a modification request names its group by namespace, name, cluster and UID")
 	}
 	if err := modification.ValidateStored(spec.Target, spec.Operation, request.Name); err != nil {

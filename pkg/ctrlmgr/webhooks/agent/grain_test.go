@@ -130,7 +130,6 @@ func TestValidateAgentSessionGrainGroupLookupUsesStorageNamespace(t *testing.T) 
 				Cluster:   grainAdmissionCluster,
 				Namespace: storage,
 			},
-			Mode:  appv1.SessionModeReadOnly,
 			Tools: agentgrain.GrainSessionTools(),
 			Sandbox: appv1.SandboxSpec{
 				TTL: &metav1.Duration{Duration: 2 * time.Hour},

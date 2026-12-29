@@ -414,14 +414,14 @@ func Catalogue() []Tool {
 			Name:        "request_delete_workload",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Create a single atomic modification request to delete one allowlisted workload. Tenant sessions can request deletion only of an apps/v1 Deployment, always with human review. In a resource-group sandbox, automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
+			Description: "Create a single atomic modification request to delete one allowlisted workload. A human may review it or automatic approval may execute it immediately. This request does not grant permission for later calls. Check the returned phase before retrying.",
 			InputSchema: modificationRequestSchema(nil),
 		},
 		{
 			Name:        "request_create_deployment",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Submit a single atomic modification request for a new apps/v1 Deployment in the session's tenant. A human must approve before creation. The server builds a restricted single-container template. This request never updates an existing Deployment and does not grant permission for later calls. Track requestId with get_request.",
+			Description: "Submit a single atomic modification request for a new apps/v1 Deployment within the session scope. A human may review it or automatic approval may execute it immediately. The server builds a restricted single-container template. This request never updates an existing Deployment and does not grant permission for later calls. Track requestId with get_request.",
 			InputSchema: modificationRequestSchema(map[string]interface{}{
 				"replicas":  integerProp("Initial replica count. Use zero for an approval test without starting Pods."),
 				"container": stringProp("Name of the single container."),

@@ -115,9 +115,8 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	sandboxNetwork.PUT("/resourcegroups/:namespace/:name/sandbox-network-policy", h.putSandboxNetworkPolicy)
 	sandboxNetwork.DELETE("/resourcegroups/:namespace/:name/sandbox-network-policy", h.deleteSandboxNetworkPolicy)
 
-	// Sessions and the one token a session may carry.
-	r.GET("/resourcegroups/:namespace/:name/sessions", h.listSessions)
-	r.POST("/resourcegroups/:namespace/:name/sessions", h.createSession)
+	// Sessions and the one token a session may carry. Creation and listing
+	// live only on the unified /agentsessions surface below.
 	r.GET("/agentsessions/:namespace/:name", h.getSession)
 	r.DELETE("/agentsessions/:namespace/:name", h.revokeSession)
 	r.POST("/agentsessions/:namespace/:name/token", h.issueToken)
@@ -154,15 +153,12 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	permissions.POST("/agentpermissions/:namespace/:name/restore", h.restoreAgentPermission)
 	permissions.GET("/agentpermissions/:namespace/:name/resolved", h.resolveAgentPermission)
 
-	// Unified session management across the three scopes. The legacy
-	// /resourcegroups/:namespace/:name/sessions routes above stay as compatible
-	// entries into the same creation logic.
+	// Unified session management across the three scopes.
 	r.GET("/agentsessions", h.listAgentSessions)
 	r.POST("/agentsessions", h.createAgentSession)
 	r.POST("/agentsessions/preview", h.previewAgentSession)
 	r.PATCH("/agentsessions/:namespace/:name", h.patchAgentSession)
 	r.GET("/agentsessions/:namespace/:name/effective-permissions", h.effectiveSessionPermissions)
-	r.POST("/agentsessions/:namespace/:name/simulate", h.simulateSession)
 
 	// The authorization and approval family shares one route table. Permission
 	// requests, modification requests, change requests and their policies are

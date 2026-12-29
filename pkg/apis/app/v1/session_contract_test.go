@@ -102,13 +102,17 @@ func TestAgentSessionReadsTheThreeLevelShape(t *testing.T) {
 	}
 
 	// A legacy session is still readable without a scope, selection or
-	// capabilities: the old shape has to keep its meaning.
+	// capabilities: the old shape has to keep its meaning. The retired mode
+	// field is ignored rather than read as a sandbox request.
 	legacy := AgentSession{}
-	if err := json.Unmarshal([]byte(`{"spec":{"groupRef":{"name":"web","uid":"group-uid","cluster":"cluster-a","namespace":"dev"},"mode":"readonly"}}`), &legacy); err != nil {
+	if err := json.Unmarshal([]byte(`{"spec":{"groupRef":{"name":"web","uid":"group-uid","cluster":"cluster-a","namespace":"dev"},"mode":"sandbox"}}`), &legacy); err != nil {
 		t.Fatalf("legacy Unmarshal: %v", err)
 	}
 	if legacy.Spec.GroupRef.UID != "group-uid" || legacy.Spec.Scope != nil || legacy.Spec.Selection != nil {
 		t.Errorf("legacy session = %+v, want the groupRef-only shape", legacy.Spec)
+	}
+	if legacy.WantsSandbox() {
+		t.Errorf("legacy session = %+v, want the retired mode field to leave sandbox disabled", legacy.Spec)
 	}
 	if scope, explicit := legacy.EffectiveScope(); explicit || scope.Kind != SessionScopeKindResourceGroup || scope.Ref.UID != "group-uid" {
 		t.Errorf("legacy EffectiveScope = (%+v, %v), want the group's UID as a ResourceGroup scope", scope, explicit)

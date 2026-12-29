@@ -130,10 +130,6 @@ func (s Session) namespaceScope() bool {
 	return s.Scoped && (s.Scope.Kind == scope.KindTenant || s.Scope.Kind == scope.KindProject)
 }
 
-func (s Session) tenantScope() bool {
-	return s.Scoped && s.Scope.Kind == scope.KindTenant
-}
-
 // describe_session is a filtered view of list_permissions. It has no
 // independent grant, route or token claim.
 func (s Session) platformTool(name string) (Tool, bool) {
@@ -166,11 +162,10 @@ func (r *Refusal) Error() string {
 // checks the same facts again on the request it receives, because this surface
 // is replaceable and the boundary is not.
 func (s Session) Authorize(tool Tool) error {
-	// Validation runs in a sandbox even for a dry run. A tenant may submit a
-	// reviewed Deployment deletion without the sandbox used by group sessions.
+	// Validation still needs a sandbox. Scoped requests use the approval evaluator.
 	name := appv1.ToolName(tool.Name)
 	needsSandbox := tool.Tier == TierSandboxWrite || name == appv1.ToolValidateChange ||
-		(name == appv1.ToolRequestDeleteWorkload && !s.tenantScope())
+		(name == appv1.ToolRequestDeleteWorkload && !s.Scoped)
 	switch {
 	case s.UID == "":
 		return &Refusal{Tool: tool.Name, Reason: "no session was established"}
@@ -209,8 +204,8 @@ func (s Session) Authorize(tool Tool) error {
 			Tool:   tool.Name,
 			Reason: fmt.Sprintf("a %s session may not call a tool in the %s tier", s.Mode, tool.Tier),
 		}
-	case name == appv1.ToolRequestCreateDeployment && !s.tenantScope():
-		return &Refusal{Tool: tool.Name, Reason: "a Deployment creation request requires a tenant session"}
+	case name == appv1.ToolRequestCreateDeployment && !s.Scoped:
+		return &Refusal{Tool: tool.Name, Reason: "a Deployment creation request requires a scoped session"}
 	case needsSandbox && (s.namespaceScope() || s.Mode != ModeSandbox):
 		return &Refusal{Tool: tool.Name, Reason: "this tool requires a resource-group session with a live sandbox"}
 	case needsSandbox && s.SandboxNamespaceUID == "":

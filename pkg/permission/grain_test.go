@@ -90,7 +90,6 @@ func grainLoaderSession(storage string) *appv1.AgentSession {
 				Cluster:   grainFallbackCluster,
 				Namespace: storage,
 			},
-			Mode: appv1.SessionModeReadOnly,
 		},
 	}
 }

@@ -50,7 +50,8 @@ import (
 
 func sandboxOperationSession(tools ...appv1.ToolName) *appv1.AgentSession {
 	session := readySession()
-	session.Spec.Mode = appv1.SessionModeSandbox
+	enabled := true
+	session.Spec.Sandbox.Enabled = &enabled
 	session.Spec.Tools = tools
 	return session
 }

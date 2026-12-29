@@ -96,13 +96,9 @@ const (
 	// its expiry cannot be bounded and the session stays Pending.
 	GroupUnavailableCondition = "GroupUnavailable"
 
-	// UnsupportedModeCondition says the session's mode is not one the platform
-	// knows; an unknown mode is refused rather than read as readonly (N2).
-	UnsupportedModeCondition = "UnsupportedMode"
-
-	// GrainUnsupportedCondition says a namespace-grain session asks for a mode or
-	// a tool a namespace-grain workspace does not have. The session stays Pending
-	// and no sandbox namespace is created for it.
+	// GrainUnsupportedCondition says a namespace-grain session asks for a
+	// sandbox or a tool a namespace-grain workspace does not have. The session
+	// stays Pending and no sandbox namespace is created for it.
 	GrainUnsupportedCondition = "GrainUnsupported"
 
 	// ScopeUnsupportedCondition says a tenant- or project-scoped session asked
@@ -195,15 +191,10 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 		}
 	}
 
-	switch session.Spec.Mode {
-	case "", appv1.SessionModeReadOnly, appv1.SessionModeSandbox:
-		if session.WantsSandbox() {
-			return r.ensureSandbox(ctx, session, now)
-		}
-		return r.makeReady(ctx, session, now)
-	default:
-		return ctrl.Result{}, r.holdUnknownMode(ctx, session)
+	if session.WantsSandbox() {
+		return r.ensureSandbox(ctx, session, now)
 	}
+	return r.makeReady(ctx, session, now)
 }
 
 // makeReady records the deadline for a readonly session or a session whose
@@ -253,7 +244,6 @@ func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession,
 	status.ObservedGeneration = session.Generation
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxUnsupportedCondition)
-	meta.RemoveStatusCondition(&status.Conditions, UnsupportedModeCondition)
 	meta.RemoveStatusCondition(&status.Conditions, GrainUnsupportedCondition)
 	meta.RemoveStatusCondition(&status.Conditions, ScopeUnsupportedCondition)
 
@@ -290,7 +280,7 @@ func grainUnsupportedOf(session *appv1.AgentSession) (reason, message string, un
 	if session == nil {
 		return "", "", false
 	}
-	if session.Spec.Mode == appv1.SessionModeSandbox {
+	if session.WantsSandbox() {
 		return "SandboxNotSupported",
 			"namespace-grain workspaces support readonly sessions only; a sandbox session has no sandbox namespace and no member-side write webhook",
 			true
@@ -328,21 +318,6 @@ func (r *Reconciler) holdGrainUnsupported(ctx context.Context, session *appv1.Ag
 		ObservedGeneration: session.Generation,
 	})
 	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
-}
-
-// holdUnknownMode refuses a mode the platform does not know.
-func (r *Reconciler) holdUnknownMode(ctx context.Context, session *appv1.AgentSession) error {
-	status := session.Status
-	status.Phase = appv1.SessionPhasePending
-	status.ObservedGeneration = session.Generation
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:               UnsupportedModeCondition,
-		Status:             metav1.ConditionTrue,
-		Reason:             "UnknownMode",
-		Message:            fmt.Sprintf("the mode %q is not one of readonly, sandbox", session.Spec.Mode),
-		ObservedGeneration: session.Generation,
-	})
-	return r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
 }
 
 // expire retires a session that reached its expiry: the token id goes first,

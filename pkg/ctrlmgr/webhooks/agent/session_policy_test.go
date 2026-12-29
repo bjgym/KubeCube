@@ -221,7 +221,6 @@ func TestTenantAndProjectSessionsCannotAskForASandbox(t *testing.T) {
 func TestGrainWorkspaceStaysReadonly(t *testing.T) {
 	session := scopedSession(appv1.SessionScopeKindResourceGroup)
 	session.Annotations = map[string]string{constants.AgentMemberNamespaceAnnotation: "gym"}
-	session.Spec.Mode = appv1.SessionModeReadOnly
 	enabled := true
 	session.Spec.Sandbox.Enabled = &enabled
 	if err := ValidateAgentSession(context.Background(), nil, session); err == nil {

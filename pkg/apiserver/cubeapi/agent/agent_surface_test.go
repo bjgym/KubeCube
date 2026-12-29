@@ -97,7 +97,7 @@ func newSurfaceRouter(session *appv1.AgentSession, resolver permission.Resolver,
 		c.Set(agentmw.ContextAgentSessionName, session.Name)
 		c.Set(agentmw.ContextAgentOwner, session.Spec.Owner.User)
 		c.Set(agentmw.ContextAgentSessionCluster, session.Spec.GroupRef.Cluster)
-		c.Set(agentmw.ContextAgentMode, string(session.Spec.Mode))
+		c.Set(agentmw.ContextAgentMode, string(sessionTokenMode(session)))
 		c.Set(constants.UserName, session.Spec.Owner.User)
 		c.Request = c.Request.WithContext(permission.WithResolver(c.Request.Context(), resolver))
 		c.Next()
@@ -423,7 +423,7 @@ func TestAgentSurfaceRegistersEveryCatalogueTool(t *testing.T) {
 	}`)
 
 	for tool, route := range mcp.RoutesFor() {
-		path, err := route.Path(mcp.Session{UID: string(session.UID), Mode: session.Spec.Mode}, arguments)
+		path, err := route.Path(mcp.Session{UID: string(session.UID), Mode: sessionTokenMode(session)}, arguments)
 		if err != nil {
 			t.Errorf("tool %s builds no path: %v", tool, err)
 			continue
@@ -447,13 +447,13 @@ func TestAgentSurfaceSessionInfoCarriesScopeWithoutCredentials(t *testing.T) {
 	}
 	var answer struct {
 		Session struct {
-			UID       string   `json:"uid"`
-			GroupUID  string   `json:"groupUID"`
-			Owner     string   `json:"owner"`
-			Mode      string   `json:"mode"`
-			Tools     []string `json:"tools"`
-			Phase     string   `json:"phase"`
-			ExpiresAt string   `json:"expiresAt"`
+			UID            string   `json:"uid"`
+			GroupUID       string   `json:"groupUID"`
+			Owner          string   `json:"owner"`
+			SandboxEnabled *bool    `json:"sandboxEnabled"`
+			Tools          []string `json:"tools"`
+			Phase          string   `json:"phase"`
+			ExpiresAt      string   `json:"expiresAt"`
 		} `json:"session"`
 	}
 	decodeInto(t, recorder, &answer)
@@ -461,8 +461,8 @@ func TestAgentSurfaceSessionInfoCarriesScopeWithoutCredentials(t *testing.T) {
 	if answer.Session.UID != "uid-1" || answer.Session.GroupUID != testGroupUID || answer.Session.Owner != testUser {
 		t.Errorf("session info = %+v, want the authenticated session", answer.Session)
 	}
-	if answer.Session.Mode != string(appv1.SessionModeReadOnly) || answer.Session.Phase != string(appv1.SessionPhaseReady) {
-		t.Errorf("session mode/phase = %q/%q", answer.Session.Mode, answer.Session.Phase)
+	if answer.Session.SandboxEnabled == nil || *answer.Session.SandboxEnabled || answer.Session.Phase != string(appv1.SessionPhaseReady) {
+		t.Errorf("session sandbox/phase = %v/%q", answer.Session.SandboxEnabled, answer.Session.Phase)
 	}
 	if len(answer.Session.Tools) == 0 || answer.Session.ExpiresAt == "" {
 		t.Errorf("session info carries no tools or expiry: %+v", answer.Session)
@@ -655,7 +655,7 @@ func surfaceGrainSession(storage string) *appv1.AgentSession {
 				Cluster:   surfaceGrainCluster,
 				Namespace: storage,
 			},
-			Mode:  appv1.SessionModeReadOnly,
+
 			Tools: agentgrain.GrainSessionTools(),
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, ExpiresAt: &expiresAt},
@@ -1106,4 +1106,11 @@ func TestScopeProbeSessionPermissions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func sessionTokenMode(session *appv1.AgentSession) appv1.SessionMode {
+	if session.WantsSandbox() {
+		return appv1.SessionModeSandbox
+	}
+	return appv1.SessionModeReadOnly
 }

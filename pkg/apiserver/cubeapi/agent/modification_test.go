@@ -137,7 +137,7 @@ func modTestSession() *appv1.AgentSession {
 			GroupRef: appv1.GroupRef{
 				Name: testGroupName, UID: testGroupUID, Cluster: testCluster, Namespace: modTestNamespace,
 			},
-			Mode: appv1.SessionModeSandbox,
+			Sandbox: appv1.SandboxSpec{Enabled: func() *bool { v := true; return &v }()},
 			Tools: []appv1.ToolName{
 				appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage,
 				appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload,
@@ -325,7 +325,7 @@ func newModificationAgentRouter(session *appv1.AgentSession) *gin.Engine {
 		c.Set(agentmw.ContextAgentSessionName, session.Name)
 		c.Set(agentmw.ContextAgentOwner, session.Spec.Owner.User)
 		c.Set(agentmw.ContextAgentSessionCluster, session.Spec.GroupRef.Cluster)
-		c.Set(agentmw.ContextAgentMode, string(session.Spec.Mode))
+		c.Set(agentmw.ContextAgentMode, string(sessionTokenMode(session)))
 		c.Set(constants.UserName, session.Spec.Owner.User)
 		c.Next()
 	})
@@ -802,7 +802,7 @@ func TestModificationSubmissionGuards(t *testing.T) {
 
 	// A readonly session cannot submit even if a tool name was granted.
 	readonly := modTestSession()
-	readonly.Spec.Mode = appv1.SessionModeReadOnly
+	readonly.Spec.Sandbox.Enabled = nil
 	recorder = submitModification(t, newModificationAgentRouter(readonly), agentapi.ModificationActionScale, scaleBody("readonly-1", 2))
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("readonly session submit = %d, want 403: %s", recorder.Code, recorder.Body.String())
@@ -867,7 +867,7 @@ func TestModificationSubmissionRefusesKindTheGroupDenies(t *testing.T) {
 // member of that group, which is what refuses an outside object.
 func TestExplicitGroupSessionWithoutSandboxSubmitsOnlyGroupMembers(t *testing.T) {
 	session := modTestSession()
-	session.Spec.Mode = appv1.SessionModeReadOnly
+	session.Spec.Sandbox.Enabled = nil
 	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
 	session.Spec.Scope = &appv1.SessionScope{
 		Kind: appv1.SessionScopeKindResourceGroup,

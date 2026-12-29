@@ -197,7 +197,7 @@ func TestSandboxIsBuiltThenWaitsForOwnerRBAC(t *testing.T) {
 	group.Spec.Agent.SandboxQuotaCap = corev1.ResourceList{
 		corev1.ResourceRequestsCPU: resource.MustParse("500m"),
 	}
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	session.Spec.Sandbox.QuotaCap = corev1.ResourceList{
 		corev1.ResourceRequestsCPU: resource.MustParse("2"),
 	}
@@ -292,7 +292,7 @@ func TestSandboxIsBuiltThenWaitsForOwnerRBAC(t *testing.T) {
 // NamespaceCreated message would make the failure look like a slow start.
 func TestSandboxObjectFailureIsRecordedOnItsCondition(t *testing.T) {
 	group := newGroup()
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	sandbox := newFakeSandboxCluster()
 	quotaErr := fmt.Errorf("admission webhook denied: parent quota not found")
 	sandbox.quotaErr = quotaErr
@@ -358,7 +358,7 @@ func TestSandboxQuotaIsTheMinimumOfTheCeilings(t *testing.T) {
 // never adopted.
 func TestSandboxNamespaceOfAnotherSessionIsNotAdopted(t *testing.T) {
 	group := newGroup()
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	sandbox := newFakeSandboxCluster()
 	namespaceName := resourcegroup.SandboxNamespaceName(testSessionName)
 	sandbox.namespaces[namespaceName] = &corev1.Namespace{
@@ -382,7 +382,7 @@ func TestSandboxNamespaceOfAnotherSessionIsNotAdopted(t *testing.T) {
 // the old one (N14).
 func TestReplacedSandboxClearsTheToken(t *testing.T) {
 	group := newGroup()
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	namespaceName := resourcegroup.SandboxNamespaceName(testSessionName)
 	session.Status = appv1.AgentSessionStatus{
 		Phase:               appv1.SessionPhasePending,
@@ -416,7 +416,7 @@ func TestReplacedSandboxClearsTheToken(t *testing.T) {
 func TestSandboxExpiryDeletesTheNamespace(t *testing.T) {
 	expired := metav1.NewTime(time.Now().Add(-time.Minute))
 	namespaceName := resourcegroup.SandboxNamespaceName(testSessionName)
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	session.Status = appv1.AgentSessionStatus{
 		Phase:               appv1.SessionPhaseReady,
 		ExpiresAt:           &expired,
@@ -447,7 +447,7 @@ func TestSandboxExpiryDeletesTheNamespace(t *testing.T) {
 // Deleting a session disposes of its sandbox before the object goes.
 func TestSandboxDeleteDeletesTheNamespace(t *testing.T) {
 	namespaceName := resourcegroup.SandboxNamespaceName(testSessionName)
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	session.Finalizers = []string{holdFinalizer}
 	session.Status = appv1.AgentSessionStatus{
 		Phase:            appv1.SessionPhaseReady,
@@ -477,7 +477,7 @@ func TestSandboxDeleteDeletesTheNamespace(t *testing.T) {
 // A smoke test's Job result is written back into the session's record.
 func TestPendingSmokeTestIsRefreshedFromItsJob(t *testing.T) {
 	namespaceName := resourcegroup.SandboxNamespaceName(testSessionName)
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	session.Status = appv1.AgentSessionStatus{
 		Phase:               appv1.SessionPhaseReady,
 		SandboxNamespace:    namespaceName,

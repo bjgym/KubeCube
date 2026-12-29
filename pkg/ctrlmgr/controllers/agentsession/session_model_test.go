@@ -44,7 +44,7 @@ import (
 func TestSessionTTLUsesSpecAndIgnoresSandboxTTL(t *testing.T) {
 	group := newGroup()
 	group.Spec.Agent.MaxSessionTTL = &metav1.Duration{Duration: 4 * time.Hour}
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Spec.TTL = &metav1.Duration{Duration: 3 * time.Hour}
 	session.Spec.Sandbox.TTL = &metav1.Duration{Duration: time.Hour}
 
@@ -61,7 +61,7 @@ func TestSessionTTLUsesSpecAndIgnoresSandboxTTL(t *testing.T) {
 }
 
 func TestPermanentSessionLifetimeTransitions(t *testing.T) {
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Spec.TTL = &metav1.Duration{}
 	r, cli := newReconciler(t, newGroup(), session)
 	mustReconcile(t, r, testSessionName)
@@ -98,7 +98,7 @@ func TestPermanentSessionLifetimeTransitions(t *testing.T) {
 func TestPermanentSessionRechecksGroupCap(t *testing.T) {
 	ctx := context.Background()
 	group := newGroup()
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Spec.TTL = &metav1.Duration{}
 	r, cli := newReconciler(t, group, session)
 	mustReconcile(t, r, testSessionName)
@@ -121,7 +121,7 @@ func TestPermanentSessionRechecksGroupCap(t *testing.T) {
 }
 
 func TestPermanentSessionKeepsGroupAndSandboxBounds(t *testing.T) {
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	session.Spec.TTL = &metav1.Duration{}
 	group := newGroup()
 	group.Spec.Agent.MaxSessionTTL = &metav1.Duration{Duration: time.Hour}
@@ -145,7 +145,7 @@ func TestPermanentSessionKeepsGroupAndSandboxBounds(t *testing.T) {
 
 func TestSandboxExpiryIsIndependentOfSessionExpiry(t *testing.T) {
 	now := time.Now()
-	session := newSession(appv1.SessionModeSandbox)
+	session := newSession(true)
 	session.Spec.Sandbox.TTL = &metav1.Duration{Duration: time.Hour}
 	sessionExpiry := now.Add(2 * time.Hour)
 
@@ -162,7 +162,7 @@ func TestSandboxExpiryIsIndependentOfSessionExpiry(t *testing.T) {
 }
 
 func TestTenantReadonlySessionBecomesReadyWithoutAGroup(t *testing.T) {
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Spec.GroupRef = appv1.GroupRef{}
 	session.Spec.Scope = &appv1.SessionScope{
 		Kind: appv1.SessionScopeKindTenant,
@@ -200,7 +200,7 @@ func TestTenantReadonlySessionBecomesReadyWithoutAGroup(t *testing.T) {
 }
 
 func TestTenantSessionCannotAskForASandbox(t *testing.T) {
-	session := newSession(appv1.SessionModeReadOnly)
+	session := newSession(false)
 	session.Spec.GroupRef = appv1.GroupRef{}
 	session.Spec.Scope = &appv1.SessionScope{
 		Kind: appv1.SessionScopeKindProject,

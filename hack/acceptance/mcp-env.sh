@@ -166,12 +166,6 @@ member_body() { # apiVersion kind name
   jq -nc --arg av "$1" --arg k "$2" --arg n "$3" '{apiVersion:$av, kind:$k, name:$n}'
 }
 
-# session_create_path is where a session is created. Sessions hang under their
-# group; the platform has no cluster-level route that creates one.
-session_create_path() { # namespace group
-  printf '/api/v1/cube/resourcegroups/%s/%s/sessions' "$1" "$2"
-}
-
 jget() { # query payload
   printf '%s' "$2" | jq -r "$1 // empty" 2>/dev/null || true
 }
@@ -307,12 +301,6 @@ self_test() {
   assert_eq '{"apiVersion":"apps/v1","kind":"Deployment","name":"web"}' \
     "$(member_body apps/v1 Deployment web)" \
     "a member declaration carries apiVersion, kind and name"
-
-  # A session is created under its group. The platform has no route that creates
-  # one at the cluster level.
-  assert_eq "/api/v1/cube/resourcegroups/shop-staging/shop-web/sessions" \
-    "$(session_create_path shop-staging shop-web)" \
-    "a session is created under its resource group"
 
   rm -rf "$tmp"
   printf '\nself-test: %d passed, %d failed\n' "$PASSED" "$FAILED"

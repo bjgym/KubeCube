@@ -96,7 +96,6 @@ func testSessionObject(expiresIn time.Duration) *appv1.AgentSession {
 			GroupRef: appv1.GroupRef{
 				Name: testGroup, UID: testGroupUID, Cluster: testCluster, Namespace: testNamespace,
 			},
-			Mode: appv1.SessionModeReadOnly,
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, ExpiresAt: &expiresAt},
 	}

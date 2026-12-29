@@ -470,9 +470,6 @@ func TestModificationRequestToolsAreTypedSubmissions(t *testing.T) {
 				t.Errorf("%s is class %q at tier %q, want a submission at the submit tier", tool.Name, tool.Class, tool.Tier)
 			}
 			approval := "automatic approval may execute it immediately"
-			if tt.tool == appv1.ToolRequestCreateDeployment {
-				approval = "human must approve"
-			}
 			for _, phrase := range []string{"single atomic modification request", "human", approval, "does not grant permission"} {
 				if !strings.Contains(tool.Description, phrase) {
 					t.Errorf("%s description does not say %q: %s", tool.Name, phrase, tool.Description)
@@ -741,10 +738,10 @@ func TestDeploymentRequestScope(t *testing.T) {
 		{"tenant", tenant, true, true},
 		{"tenant without selection", unselected, false, false},
 		{"tenant without Kubernetes", noCapability, false, false},
-		{"project", project, false, false},
-		{"readonly group", group, false, false},
-		{"group sandbox", sandbox, false, true},
-		{"expired sandbox", expired, false, false},
+		{"project", project, true, true},
+		{"readonly group", group, true, true},
+		{"group sandbox", sandbox, true, true},
+		{"expired sandbox", expired, true, true},
 		{"legacy readonly", legacyRead, false, false},
 		{"legacy sandbox", legacy, false, true},
 	} {
@@ -764,8 +761,8 @@ func TestDeploymentRequestScope(t *testing.T) {
 				}
 				if allowed && tc.create {
 					guide := object(object(result, "_meta"), "kubecube.io/guide")
-					if !strings.Contains(value(guide, "summary"), "requires human approval") {
-						t.Errorf("%s does not explain tenant review: %v", name, guide)
+					if !strings.Contains(value(guide, "summary"), "follow session policy") {
+						t.Errorf("%s does not explain session policy: %v", name, guide)
 					}
 				}
 			}

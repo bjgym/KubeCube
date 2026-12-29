@@ -275,7 +275,7 @@ func describeSession(c *gin.Context) {
 			"groupNamespace": session.Spec.GroupRef.Namespace,
 			"groupName":      session.Spec.GroupRef.Name,
 			"owner":          session.Spec.Owner.User,
-			"mode":           session.Spec.Mode,
+			"sandboxEnabled": session.WantsSandbox(),
 			"tools":          session.Spec.Tools,
 			"scope":          session.Spec.Scope,
 			"selection":      session.Spec.Selection,
@@ -502,11 +502,11 @@ func describeGroup(c *gin.Context) {
 		// group needs instead of waiting for a change nothing will make.
 		"conditions": group.Status.Conditions,
 		"session": gin.H{
-			"uid":       string(session.UID),
-			"phase":     session.Status.Phase,
-			"mode":      session.Spec.Mode,
-			"tools":     session.Spec.Tools,
-			"expiresAt": session.Status.ExpiresAt,
+			"uid":            string(session.UID),
+			"phase":          session.Status.Phase,
+			"sandboxEnabled": session.WantsSandbox(),
+			"tools":          session.Spec.Tools,
+			"expiresAt":      session.Status.ExpiresAt,
 		},
 	})
 }
@@ -597,8 +597,8 @@ func listPermissions(c *gin.Context) {
 			guidance += " For additional reads, request permission within this scope."
 		}
 		answer["session"] = gin.H{
-			"scope": gin.H{"kind": set.Scope.Kind, "name": boundary.Name, "cluster": boundary.Cluster},
-			"mode":  session.Spec.Mode, "selection": gin.H{"mode": set.Selection.Normalized().Mode},
+			"scope":          gin.H{"kind": set.Scope.Kind, "name": boundary.Name, "cluster": boundary.Cluster},
+			"sandboxEnabled": session.WantsSandbox(), "selection": gin.H{"mode": set.Selection.Normalized().Mode},
 			"capabilities": sessionCapabilityNames(session.Spec.Capabilities), "namespaces": namespaces,
 			"baseline": baseline, "guidance": guidance,
 		}

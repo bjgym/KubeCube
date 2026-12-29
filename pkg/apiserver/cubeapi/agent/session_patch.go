@@ -139,25 +139,17 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 		return
 	}
 
-	requestedMode := patched.Spec.Mode
-	if requestedMode == "" {
-		requestedMode = session.Spec.Mode
-	}
-	mode, err := sessionModeOf(requestedMode, session.Spec.Mode)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
-		return
-	}
-	patched.Spec.Mode = mode
+	sandbox := patched.WantsSandbox()
+	patched.Spec.Sandbox.Enabled = &sandbox
 
 	effective, _ := patched.EffectiveScope()
 	if effective.Kind != appv1.SessionScopeKindResourceGroup &&
-		(mode == appv1.SessionModeSandbox || patched.WantsSandbox() || patched.Spec.Sandbox.TTL != nil) {
-		fail(c, http.StatusBadRequest, "tenant and project sessions are readonly and have no sandbox")
+		(sandbox || patched.Spec.Sandbox.TTL != nil) {
+		fail(c, http.StatusBadRequest, "tenant and project sessions have no sandbox")
 		return
 	}
 	if addr.Grain {
-		if mode == appv1.SessionModeSandbox || patched.WantsSandbox() {
+		if sandbox {
 			fail(c, http.StatusBadRequest, "namespace-grain workspaces support readonly sessions only")
 			return
 		}

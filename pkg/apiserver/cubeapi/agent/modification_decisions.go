@@ -527,6 +527,17 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 			result.Message = "TARGET_CHANGED: " + err.Error()
 			return result
 		}
+	} else if request.Spec.Operation.Tool == appv1.ToolRequestCreateDeployment {
+		ns, nsErr := readMemberNamespace(ctx, target.Cluster, target.Namespace)
+		if nsErr != nil {
+			result.Message = "TARGET_CHANGED: reading the target namespace before execution failed: " + nsErr.Error()
+			return result
+		}
+		object, err = resolveRequestObject(ctx, request.Spec.Operation, &target, ns.UID)
+		if err != nil {
+			result.Message = "TARGET_CHANGED: " + err.Error()
+			return result
+		}
 	} else {
 		object, err = resolveModificationTarget(ctx, target.Cluster, &target)
 		if err != nil {

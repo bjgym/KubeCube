@@ -218,8 +218,8 @@ func TestScopedDeploymentApproval(t *testing.T) {
 	}
 	create := validModificationRequest(appv1.EnvironmentProd, 1)
 	create.Spec.GroupRef = appv1.GroupRef{}
-	if err := ValidateModificationRequest(create); err == nil {
-		t.Fatal("a group-less request must not authorize scaling")
+	if err := ValidateModificationRequest(create); err != nil {
+		t.Fatalf("scoped scale request refused: %v", err)
 	}
 	create.Spec.Target.UID = "namespace:shop-uid"
 	create.Spec.Target.ResourceVersion = "absent"
@@ -254,8 +254,8 @@ func TestScopedDeploymentApproval(t *testing.T) {
 			}
 			auto := request.DeepCopy()
 			autoApproveRequest(auto, "alice")
-			if err := ValidateModificationRequestUpdate(fresh, auto); err == nil {
-				t.Fatal("accepted group-less standing approval")
+			if err := ValidateModificationRequestUpdate(fresh, auto); (err != nil) != (request == create) {
+				t.Fatalf("unexpected standing approval result: %v", err)
 			}
 			partial := request.DeepCopy()
 			partial.Spec.GroupRef.Name = "partial"
@@ -265,8 +265,8 @@ func TestScopedDeploymentApproval(t *testing.T) {
 			other := request.DeepCopy()
 			other.Spec.Target.Kind = "StatefulSet"
 			updateDigest(other)
-			if err := ValidateModificationRequest(other); err == nil {
-				t.Fatal("non-Deployment accepted outside a group")
+			if err := ValidateModificationRequest(other); (err != nil) != (request == create) {
+				t.Fatalf("unexpected StatefulSet validation result: %v", err)
 			}
 		})
 	}
@@ -895,6 +895,14 @@ func TestDirectPreviewBindsArguments(t *testing.T) {
 	s.RequestDigest, _ = modification.RequestDigest(r.Name, s.Target, s.Operation, s.Preview, nil)
 	if err := ValidateModificationRequest(r); err != nil {
 		t.Fatal(err)
+	}
+	s.GroupRef = appv1.GroupRef{Cluster: "member-a"}
+	if ValidateModificationRequest(r) == nil {
+		t.Fatal("incomplete group reference accepted")
+	}
+	s.GroupRef = appv1.GroupRef{}
+	if err := ValidateModificationRequest(r); err != nil {
+		t.Fatalf("scoped Pod exec: %v", err)
 	}
 	s.ArgsDigest = "other"
 	if ValidateModificationRequest(r) == nil {

@@ -503,17 +503,18 @@ func OperationCapability(operation appv1.PermissionOperation) (Capability, bool)
 }
 
 // IsMutatingOperation reports whether an operation changes a member or runs
-// code in it. Tenant and project sessions do not reach these directly; only a
-// resource-group session may be granted them.
+// code in it. It remains a target-protection predicate; it is not a scope-kind
+// ceiling.
 func IsMutatingOperation(operation appv1.PermissionOperation) bool {
 	return operation == appv1.OperationApply || operation == appv1.OperationDelete || operation == appv1.OperationExec
 }
 
-// ScopeAllowsTool reports whether a scope level may ever use a tool. This is
-// the capability ceiling from the design: tenant and project sessions read,
-// analyse and submit, while direct writes, exec and sandbox writes belong to a
-// resource-group session. It does not grant anything; a grant and the
-// session's own capability list still have to allow the call.
+// ScopeAllowsTool reports whether a scope level may use a tool. Generic
+// Kubernetes reads, writes, exec and modification requests are available to
+// every scope and are still bounded by a grant, the session capability and its
+// explicit tool list. Dedicated families keep their own boundaries: delivery
+// tools belong to project sessions, while environment and sandbox tools belong
+// to resource-group sessions.
 func ScopeAllowsTool(kind Kind, tool appv1.ToolName) bool {
 	if appv1.IsDeliveryTool(tool) {
 		return kind == KindProject
@@ -521,39 +522,19 @@ func ScopeAllowsTool(kind Kind, tool appv1.ToolName) bool {
 	if !kind.Valid() {
 		return false
 	}
-	if tool == appv1.ToolRequestCreateDeployment {
-		return kind == KindTenant
-	}
 	if kind == KindResourceGroup {
 		return true
 	}
-	// Environment tools are an environment capability a resource-group
-	// session uses; a tenant or project session reads environment information
-	// through its own range, not by running environment operations.
 	if IsEnvironmentTool(string(tool)) {
 		return false
 	}
 	switch tool {
-	case appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec,
-		appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest,
+	case appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest,
 		appv1.ToolDestroySandbox:
 		return false
 	default:
 		return true
 	}
-}
-
-// ScopeAllowsOperation reports whether a scope level may ever perform an
-// operation. Tenant and project sessions may read and ask; a direct write,
-// delete or exec needs a resource-group session.
-func ScopeAllowsOperation(kind Kind, operation appv1.PermissionOperation) bool {
-	if !kind.Valid() {
-		return false
-	}
-	if kind == KindResourceGroup {
-		return true
-	}
-	return !IsMutatingOperation(operation)
 }
 
 // Outcome is the unified answer one authorization question has. It lives in

@@ -146,7 +146,8 @@ func callEnvironmentTool(c *gin.Context) {
 		if !ok {
 			return
 		}
-		forwardEnvironmentCall(c, &session, nil, mcp.EnvironmentDecision{}, claims, raw)
+		capability, _ := mcp.EnvironmentCapabilityForTool(tool)
+		forwardEnvironmentCall(c, &session, nil, mcp.EnvironmentDecision{Capability: capability}, claims, raw)
 		return
 	}
 	arguments := map[string]json.RawMessage{}
@@ -205,27 +206,12 @@ func callEnvironmentTool(c *gin.Context) {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
 	}
-	if operation, ok := scope.ApprovalOperationForEnvironmentCapability(decision.Capability); ok && (mcp.EnvironmentToolWritesState(tool) || modification.IsDirectTool(appv1.ToolName(tool))) {
-		t := decision.Target
-		impact := ModificationImpact{Operation: operation, Tool: appv1.ToolName(tool), Cluster: group.Spec.Cluster, APIVersion: appv1.GroupVersion.String(), Kind: resourcegroup.AnchorKind, Namespace: t.Namespace, Name: t.Name, UID: t.AnchorUID, Exists: true}
-		approved, ok := approveCall(c, &session, impact, t.ResourceVersion, forwarded)
-		if !ok {
-			return
-		}
-		if approved != nil {
-			defer finishCall(c, approved)
-			if reason := environmentCallStillAllowed(c.Request.Context(), &session, group, decision, tool); reason != "" {
-				refuseDirectWrite(c, reason)
-				return
-			}
-		}
-	}
 	capabilities := make([]string, 0, len(mcp.EffectiveEnvironmentCapabilities(&session, group)))
 	for _, capability := range mcp.EffectiveEnvironmentCapabilities(&session, group) {
 		capabilities = append(capabilities, string(capability))
 	}
 	claims := mcp.EnvironmentGrantClaims{
-		GroupUID: facts.Scope.Ref.UID, EnvironmentID: decision.Target.EnvironmentID, AnchorUID: decision.Target.AnchorUID, Tool: tool, Capability: string(decision.Capability), Capabilities: capabilities,
+		Cluster: facts.Scope.Ref.Cluster, GroupUID: facts.Scope.Ref.UID, EnvironmentID: decision.Target.EnvironmentID, AnchorUID: decision.Target.AnchorUID, Tool: tool, Capability: string(decision.Capability), Capabilities: capabilities,
 	}
 	forwardEnvironmentCall(c, &session, group, decision, claims, forwarded)
 }
@@ -234,6 +220,37 @@ func callEnvironmentTool(c *gin.Context) {
 func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, claims mcp.EnvironmentGrantClaims, forwarded json.RawMessage) {
 	ctx := c.Request.Context()
 	tool := claims.Tool
+	if operation, ok := scope.ApprovalOperationForEnvironmentCapability(decision.Capability); ok && (mcp.EnvironmentToolWritesState(tool) || modification.IsDirectTool(appv1.ToolName(tool))) {
+		t := decision.Target
+		if claims.GatewayScope != "" {
+			var err error
+			t, err = gatewayTarget(ctx, claims, forwarded)
+			if err != nil {
+				refuseDirectWrite(c, err.Error())
+				return
+			}
+			claims.Namespaces = []string{t.Namespace}
+		}
+		impact := ModificationImpact{Operation: operation, Tool: appv1.ToolName(tool), Cluster: claims.Cluster, APIVersion: appv1.GroupVersion.String(), Kind: resourcegroup.AnchorKind, Namespace: t.Namespace, Name: t.Name, UID: t.AnchorUID, Exists: true}
+		approved, ok := approveCall(c, session, impact, t.ResourceVersion, forwarded)
+		if !ok {
+			return
+		}
+		if approved != nil {
+			defer finishCall(c, approved)
+			if claims.GatewayScope != "" {
+				current, err := gatewayTarget(ctx, claims, forwarded)
+				if err != nil || current.AnchorUID != t.AnchorUID {
+					refuseDirectWrite(c, "the environment changed during approval")
+					return
+				}
+			}
+			if reason := environmentCallStillAllowed(ctx, session, group, decision, tool); reason != "" {
+				refuseDirectWrite(c, reason)
+				return
+			}
+		}
+	}
 	endpoint := environmentInternalEndpoint()
 	if endpoint == "" {
 		fail(c, http.StatusServiceUnavailable, "the agentenv internal environment endpoint is not configured")

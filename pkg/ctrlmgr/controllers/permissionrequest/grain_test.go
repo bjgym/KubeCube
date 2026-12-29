@@ -99,7 +99,6 @@ func grainPRSessionObject(storage string, expiresIn time.Duration) *appv1.AgentS
 				Cluster:   grainPRCluster,
 				Namespace: storage,
 			},
-			Mode: appv1.SessionModeReadOnly,
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, ExpiresAt: &expiresAt},
 	}

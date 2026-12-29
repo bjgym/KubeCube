@@ -376,15 +376,8 @@ func (s *AgentSession) SelectionMode() SessionSelectionMode {
 	return s.Spec.Selection.Mode
 }
 
-// WantsSandbox reports whether the session asks for a sandbox. The explicit
-// sandbox.enabled value wins; sessions written before it existed fall back to
-// their mode.
+// WantsSandbox reports whether the session asks for a sandbox. Sandbox.enabled
+// is the only control: a nil or false value is a readonly session.
 func (s *AgentSession) WantsSandbox() bool {
-	if s == nil {
-		return false
-	}
-	if s.Spec.Sandbox.Enabled != nil {
-		return *s.Spec.Sandbox.Enabled
-	}
-	return s.Spec.Mode == SessionModeSandbox
+	return s != nil && s.Spec.Sandbox.Enabled != nil && *s.Spec.Sandbox.Enabled
 }

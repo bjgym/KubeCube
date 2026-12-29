@@ -31,7 +31,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -40,7 +39,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -171,8 +169,6 @@ func (h *Handler) createAgentSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	canonical := canonicalResourceGroupScope(group)
-	requested.Spec.Scope = &canonical
 	h.createSessionForGroup(c, user, group, addr, requested)
 }
 
@@ -423,14 +419,8 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 		return nil, false
 	}
 
-	sessionMode, err := sessionModeOf(sessionRequestMode(requested.Spec), "")
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
-		return nil, false
-	}
-	if sessionMode == appv1.SessionModeSandbox || requested.Spec.Sandbox.TTL != nil ||
-		(requested.Spec.Sandbox.Enabled != nil && *requested.Spec.Sandbox.Enabled) {
-		fail(c, http.StatusBadRequest, "tenant and project sessions are readonly and have no sandbox")
+	if requested.Spec.Sandbox.Enabled != nil && *requested.Spec.Sandbox.Enabled || requested.Spec.Sandbox.TTL != nil {
+		fail(c, http.StatusBadRequest, "tenant and project sessions have no sandbox")
 		return nil, false
 	}
 
@@ -469,6 +459,7 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 	if requested.Spec.TTL != nil {
 		sessionTTL = &metav1.Duration{Duration: requested.Spec.TTL.Duration}
 	}
+	sandboxDisabled := false
 	session := &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: target.namespace,
@@ -480,12 +471,12 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 				Client: requested.Spec.Owner.Client,
 			},
 			Scope:           &scope,
-			Mode:            sessionMode,
 			Selection:       normalizedSessionSelection(requested.Spec.Selection),
 			Capabilities:    append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
 			AgentEnvGateway: requested.Spec.AgentEnvGateway.DeepCopy(),
 			Tools:           tools,
 			Approval:        requested.Spec.Approval.DeepCopy(),
+			Sandbox:         appv1.SandboxSpec{Enabled: &sandboxDisabled},
 			TTL:             sessionTTL,
 		},
 	}
@@ -555,15 +546,9 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 		return nil, false
 	}
 	grain := addr.Grain || agentgrain.IsGrainGroup(group)
-	var mode appv1.SessionMode
-	var err error
-	if grain {
-		mode, err = grainSessionMode(sessionRequestMode(requested.Spec), appv1.SessionModeReadOnly)
-	} else {
-		mode, err = sessionModeOf(sessionRequestMode(requested.Spec), appv1.SessionModeReadOnly)
-	}
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
+	sandbox := requested.Spec.Sandbox.Enabled != nil && *requested.Spec.Sandbox.Enabled
+	if grain && sandbox {
+		fail(c, http.StatusBadRequest, "namespace-grain workspaces support readonly sessions only; sandbox is not available")
 		return nil, false
 	}
 	if err := validateResourceGroupScope(requested.Spec.Scope, group, addr.MemberNamespace); err != nil {
@@ -585,10 +570,8 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 		switch {
 		case grain:
 			tools = agentgrain.GrainSessionTools()
-		case requested.Spec.Scope != nil || sessionNeedsExplicitScope(requested.Spec):
-			tools = defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, requested.Spec.Capabilities)
 		default:
-			tools = defaultSessionTools(mode)
+			tools = defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, requested.Spec.Capabilities)
 		}
 	}
 	if err := validateTools(tools); err != nil {
@@ -606,11 +589,6 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 		}
 	}
 
-	var sessionScope *appv1.SessionScope
-	if requested.Spec.Scope != nil || sessionNeedsExplicitScope(requested.Spec) {
-		sessionScope = bound.DeepCopy()
-		sessionScope.Ref.Namespace = group.Namespace
-	}
 	var sessionTTL *metav1.Duration
 	if requested.Spec.TTL != nil {
 		sessionTTL = &metav1.Duration{Duration: requested.Spec.TTL.Duration}
@@ -625,14 +603,13 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 				User:   user,
 				Client: requested.Spec.Owner.Client,
 			},
-			Scope: sessionScope,
+			Scope: &bound,
 			GroupRef: appv1.GroupRef{
 				Name:      group.Name,
 				UID:       string(group.UID),
 				Cluster:   group.Spec.Cluster,
 				Namespace: group.Namespace,
 			},
-			Mode:                    mode,
 			Selection:               normalizedSessionSelection(requested.Spec.Selection),
 			Capabilities:            append([]appv1.SessionCapability(nil), requested.Spec.Capabilities...),
 			EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), requested.Spec.EnvironmentCapabilities...),
@@ -643,6 +620,7 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 	}
 	if !grain {
 		session.Spec.Sandbox = requested.Spec.Sandbox
+		session.Spec.Sandbox.Enabled = &sandbox
 	} else {
 		agentgrain.ApplyAddress(session, addr)
 	}
@@ -720,284 +698,6 @@ func buildSessionResolver(ctx context.Context, session *appv1.AgentSession) (per
 		return nil, nil, nil, err
 	}
 	return resolver, group, objects, nil
-}
-
-// simulateTargetInput is the target a simulation may name either nested under
-// target or flat on the request.
-type simulateTargetInput struct {
-	Namespace   string            `json:"namespace"`
-	APIVersion  string            `json:"apiVersion"`
-	Kind        string            `json:"kind"`
-	Name        string            `json:"name"`
-	UID         string            `json:"uid,omitempty"`
-	Labels      map[string]string `json:"labels,omitempty"`
-	Annotations map[string]string `json:"annotations,omitempty"`
-}
-
-// simulateRequest is one operation a caller wants to know the outcome of. It
-// is a read-only question: the handler never sends the operation anywhere.
-type simulateRequest struct {
-	Tool        string               `json:"tool,omitempty"`
-	Operation   string               `json:"operation,omitempty"`
-	Target      *simulateTargetInput `json:"target,omitempty"`
-	Namespace   string               `json:"namespace,omitempty"`
-	APIVersion  string               `json:"apiVersion,omitempty"`
-	Kind        string               `json:"kind,omitempty"`
-	Name        string               `json:"name,omitempty"`
-	UID         string               `json:"uid,omitempty"`
-	Labels      map[string]string    `json:"labels,omitempty"`
-	Annotations map[string]string    `json:"annotations,omitempty"`
-	Manifest    json.RawMessage      `json:"manifest,omitempty"`
-}
-
-// simulationView is the answer to a simulation: the unified outcome, the grant
-// that decided it, and the target it was about.
-type simulationView struct {
-	Outcome   string               `json:"outcome"`
-	Decision  string               `json:"decision"`
-	Allowed   bool                 `json:"allowed"`
-	Reason    string               `json:"reason,omitempty"`
-	Grant     string               `json:"grant,omitempty"`
-	GrantUID  string               `json:"grantUID,omitempty"`
-	Tool      string               `json:"tool,omitempty"`
-	Operation string               `json:"operation"`
-	Source    string               `json:"source,omitempty"`
-	Hint      bool                 `json:"hint,omitempty"`
-	Target    *simulateTargetInput `json:"target,omitempty"`
-}
-
-// simulateSession answers whether an operation would be allowed, refused or
-// sent to an approval flow, without performing it.
-func (h *Handler) simulateSession(c *gin.Context) {
-	user, ok := requireCaller(c)
-	if !ok {
-		return
-	}
-	namespace, name := c.Param("namespace"), c.Param("name")
-	session, addr, found := getSessionObject(c.Request.Context(), c, requestCluster(c), namespace, name)
-	if !found {
-		return
-	}
-	cluster, err := sessionCluster(session)
-	if err != nil {
-		fail(c, http.StatusConflict, "%s", err.Error())
-		return
-	}
-	if !authorizeNow(c, cluster, user, constants.GetVerb, addr.MemberNamespace, "agentsessions", "") {
-		return
-	}
-
-	request := &simulateRequest{}
-	if err := decodeBody(c, request); err != nil {
-		fail(c, http.StatusBadRequest, "the simulation could not be read: %s", err.Error())
-		return
-	}
-	operation, tool, ok := simulationOperation(c, request)
-	if !ok {
-		return
-	}
-	targetInput := simulationTargetOf(request)
-	if targetInput == nil || targetInput.Namespace == "" || targetInput.APIVersion == "" ||
-		targetInput.Kind == "" || targetInput.Name == "" {
-		fail(c, http.StatusBadRequest, "the simulation names no complete target: namespace, apiVersion, kind and name are required")
-		return
-	}
-	gv, err := schema.ParseGroupVersion(targetInput.APIVersion)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "the target apiVersion %q cannot be parsed: %s", targetInput.APIVersion, err.Error())
-		return
-	}
-	target := permission.Target{
-		Namespace:   targetInput.Namespace,
-		UID:         targetInput.UID,
-		GVK:         gv.WithKind(targetInput.Kind),
-		Name:        targetInput.Name,
-		Labels:      targetInput.Labels,
-		Annotations: targetInput.Annotations,
-	}
-	target, existing := readSimulationObject(c.Request.Context(), session, target)
-	if existing != nil {
-		targetInput.UID = string(existing.GetUID())
-	}
-
-	resolver, _, _, err := buildSessionResolver(c.Request.Context(), session)
-	if err != nil {
-		fail(c, http.StatusBadGateway, "evaluating the session: %s", err.Error())
-		return
-	}
-	decision := resolver.DecideOperation(c.Request.Context(), operation, target)
-	outcome := decisionOutcome(decision)
-	reason := decision.Reason
-	grant := decision.Grant
-	grantUID := decision.GrantUID
-	source := ""
-
-	if outcome == permission.OutcomeAllowed && permission.IsMutatingOperation(operation) {
-		impacts, noOp := simulationImpacts(session, operation, tool, target, existing, request.Manifest)
-		if !noOp {
-			approval, err := directWriteApproval(c.Request.Context(), session, impacts...)
-			if err != nil {
-				fail(c, http.StatusBadGateway, "evaluating the write's approval rules: %s", err.Error())
-				return
-			}
-			if approval != nil {
-				if mapped := approvalOutcome(approval.Action); mapped != permission.OutcomeAllowed {
-					outcome = mapped
-					reason = approval.Reason
-					source = approval.Source
-				}
-			}
-		}
-	}
-
-	view := simulationView{
-		Outcome:   string(outcome),
-		Decision:  string(outcome),
-		Allowed:   outcome == permission.OutcomeAllowed,
-		Reason:    reason,
-		Grant:     grant,
-		GrantUID:  grantUID,
-		Tool:      string(tool),
-		Operation: string(operation),
-		Source:    source,
-		Hint:      decision.Hint || outcome == permission.OutcomePermissionRequired,
-		Target:    targetInput,
-	}
-	succeed(c, view)
-}
-
-// simulationOperation reads the operation a simulation asks about. A resource
-// tool name is accepted as the shorthand for the operation it carries.
-func simulationOperation(c *gin.Context, request *simulateRequest) (appv1.PermissionOperation, appv1.ToolName, bool) {
-	var operation appv1.PermissionOperation
-	var tool appv1.ToolName
-	switch {
-	case request.Operation != "":
-		operation = appv1.PermissionOperation(request.Operation)
-	case request.Tool != "":
-		tool = appv1.ToolName(request.Tool)
-		mapped, ok := permission.OperationForTool(tool)
-		if !ok {
-			fail(c, http.StatusBadRequest, "the tool %q names no object operation a simulation can answer", request.Tool)
-			return "", "", false
-		}
-		operation = mapped
-	default:
-		fail(c, http.StatusBadRequest, "the simulation needs an operation or a resource tool")
-		return "", "", false
-	}
-	if !permission.IsOperation(operation) {
-		fail(c, http.StatusBadRequest, "the operation %q is not one this platform decides", request.Operation)
-		return "", "", false
-	}
-	if tool == "" {
-		for _, candidate := range permission.ToolsForOperation(operation) {
-			tool = candidate
-			break
-		}
-	}
-	return operation, tool, true
-}
-
-// simulationTargetOf reads the target from the nested field, falling back to
-// the flat fields for a request written in the shorter form.
-func simulationTargetOf(request *simulateRequest) *simulateTargetInput {
-	if request == nil {
-		return nil
-	}
-	if request.Target != nil {
-		return request.Target
-	}
-	if request.Namespace == "" && request.APIVersion == "" && request.Kind == "" && request.Name == "" {
-		return nil
-	}
-	return &simulateTargetInput{
-		Namespace:   request.Namespace,
-		APIVersion:  request.APIVersion,
-		Kind:        request.Kind,
-		Name:        request.Name,
-		UID:         request.UID,
-		Labels:      request.Labels,
-		Annotations: request.Annotations,
-	}
-}
-
-// simulationImpacts derives the operations an apply would perform and the
-// single impact a delete or exec carries. noOp is true when an apply would
-// change nothing, which needs no approval flow.
-func simulationImpacts(session *appv1.AgentSession, operation appv1.PermissionOperation, tool appv1.ToolName, target permission.Target, existing *unstructured.Unstructured, manifest json.RawMessage) ([]ModificationImpact, bool) {
-	cluster, _ := sessionCluster(session)
-	base := directImpact(cluster, string(operation), tool, target, existing, existing != nil, false)
-
-	switch operation {
-	case appv1.OperationApply:
-		if len(manifest) == 0 {
-			base.Operation = "apply"
-			base.Incomplete = true
-			return []ModificationImpact{base}, false
-		}
-		desired := &unstructured.Unstructured{}
-		if err := json.Unmarshal(manifest, &desired.Object); err != nil {
-			base.Operation = "apply"
-			base.Incomplete = true
-			return []ModificationImpact{base}, false
-		}
-		if desired.GetAPIVersion() == "" {
-			desired.SetAPIVersion(target.GVK.GroupVersion().String())
-		}
-		if desired.GetKind() == "" {
-			desired.SetKind(target.GVK.Kind)
-		}
-		if desired.GetNamespace() == "" {
-			desired.SetNamespace(target.Namespace)
-		}
-		if desired.GetName() == "" {
-			desired.SetName(target.Name)
-		}
-		impacts, complete := ModificationImpactsForApply(existing, desired)
-		if complete && len(impacts) == 0 {
-			return nil, true
-		}
-		return impacts, false
-	default:
-		return []ModificationImpact{base}, false
-	}
-}
-
-// readSimulationObject reads the live target when the session's scope can
-// reach it. A simulation still answers with the caller's description when the
-// read is impossible; it must not turn "the object does not exist" into a 404
-// the real operation would not have produced for a create.
-func readSimulationObject(ctx context.Context, session *appv1.AgentSession, target permission.Target) (permission.Target, *unstructured.Unstructured) {
-	if session == nil {
-		return target, nil
-	}
-	effective, _ := session.EffectiveScope()
-	if effective.Kind != appv1.SessionScopeKindResourceGroup {
-		return target, nil
-	}
-	cluster, err := sessionCluster(session)
-	if err != nil {
-		return target, nil
-	}
-	access, err := memberAccessForRead(cluster, session.Spec.Owner.User, string(session.UID))
-	if err != nil {
-		return target, nil
-	}
-	gvk, gvr, err := access.resolve(target.GVK.GroupVersion().String(), target.GVK.Kind)
-	if err != nil {
-		return target, nil
-	}
-	object, err := access.dynamic.Resource(gvr).Namespace(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
-	if err != nil {
-		return target, nil
-	}
-	target.GVK = gvk
-	target.UID = string(object.GetUID())
-	target.ResourceVersion = object.GetResourceVersion()
-	target.Labels = object.GetLabels()
-	target.Annotations = object.GetAnnotations()
-	return target, object
 }
 
 // waitForSessionGone waits for a rebuilt session's old object to be removed.

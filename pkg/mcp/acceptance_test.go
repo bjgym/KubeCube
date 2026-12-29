@@ -60,7 +60,6 @@ func scopedMCPSession(selection *appv1.SessionSelection, capabilities []appv1.Se
 			Selection:    selection,
 			Capabilities: capabilities,
 			Tools:        tools,
-			Mode:         appv1.SessionModeReadOnly,
 		},
 		Status: appv1.AgentSessionStatus{
 			Phase:     appv1.SessionPhaseReady,

@@ -171,11 +171,13 @@ func sandboxExpiryOf(session *appv1.AgentSession) time.Time {
 // effectiveMode gives a scoped session the mode its token gate needs. The
 // three-level model decides writes by capabilities and operation rules rather
 // than by mode; the token still carries readonly or sandbox so existing
-// readers, the sandbox gate and old tokens keep one vocabulary. A legacy
-// session keeps exactly the mode it recorded.
+// readers, the sandbox gate and old tokens keep one vocabulary. Unscoped tokens derive the same flag from the sandbox request.
 func effectiveMode(session *appv1.AgentSession, facts scope.Facts) appv1.SessionMode {
 	if !facts.Scoped {
-		return session.Spec.Mode
+		if session.WantsSandbox() {
+			return appv1.SessionModeSandbox
+		}
+		return appv1.SessionModeReadOnly
 	}
 	// A scoped session's sandbox lifetime is independent of the session's.
 	// When the controller clears the sandbox UID the session stays usable for

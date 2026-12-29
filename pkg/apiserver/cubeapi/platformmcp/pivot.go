@@ -111,23 +111,23 @@ type ResourceGroupSummary struct {
 }
 
 type AgentSessionSummary struct {
-	Namespace   string     `json:"namespace"`
-	Name        string     `json:"name"`
-	UID         string     `json:"uid,omitempty"`
-	Owner       string     `json:"owner,omitempty"`
-	Client      string     `json:"client,omitempty"`
-	Phase       string     `json:"phase,omitempty"`
-	Mode        string     `json:"mode,omitempty"`
-	ScopeKind   string     `json:"scopeKind,omitempty"`
-	ScopeName   string     `json:"scopeName,omitempty"`
-	GroupName   string     `json:"groupName,omitempty"`
-	GroupUID    string     `json:"groupUID,omitempty"`
-	Cluster     string     `json:"cluster,omitempty"`
-	Tools       []string   `json:"tools,omitempty"`
-	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
-	Revoked     bool       `json:"revoked,omitempty"`
-	TokenIssued bool       `json:"tokenIssued,omitempty"`
-	Grain       bool       `json:"grain,omitempty"`
+	Namespace      string     `json:"namespace"`
+	Name           string     `json:"name"`
+	UID            string     `json:"uid,omitempty"`
+	Owner          string     `json:"owner,omitempty"`
+	Client         string     `json:"client,omitempty"`
+	Phase          string     `json:"phase,omitempty"`
+	SandboxEnabled bool       `json:"sandboxEnabled"`
+	ScopeKind      string     `json:"scopeKind,omitempty"`
+	ScopeName      string     `json:"scopeName,omitempty"`
+	GroupName      string     `json:"groupName,omitempty"`
+	GroupUID       string     `json:"groupUID,omitempty"`
+	Cluster        string     `json:"cluster,omitempty"`
+	Tools          []string   `json:"tools,omitempty"`
+	ExpiresAt      *time.Time `json:"expiresAt,omitempty"`
+	Revoked        bool       `json:"revoked,omitempty"`
+	TokenIssued    bool       `json:"tokenIssued,omitempty"`
+	Grain          bool       `json:"grain,omitempty"`
 }
 
 type RequestSummary struct {
@@ -617,20 +617,20 @@ func agentSessionSummary(item *appv1.AgentSession) AgentSessionSummary {
 	}
 	cluster := item.Spec.GroupRef.Cluster
 	out := AgentSessionSummary{
-		Namespace:   item.Namespace,
-		Name:        item.Name,
-		UID:         string(item.UID),
-		Owner:       item.Spec.Owner.User,
-		Client:      item.Spec.Owner.Client,
-		Phase:       string(item.Status.Phase),
-		Mode:        string(item.Spec.Mode),
-		GroupName:   item.Spec.GroupRef.Name,
-		GroupUID:    item.Spec.GroupRef.UID,
-		Cluster:     cluster,
-		Tools:       tools,
-		ExpiresAt:   timePtr(item.Status.ExpiresAt),
-		Revoked:     item.Status.Phase == appv1.SessionPhaseRevoked,
-		TokenIssued: item.Status.TokenJTI != "",
+		Namespace:      item.Namespace,
+		Name:           item.Name,
+		UID:            string(item.UID),
+		Owner:          item.Spec.Owner.User,
+		Client:         item.Spec.Owner.Client,
+		Phase:          string(item.Status.Phase),
+		SandboxEnabled: item.WantsSandbox(),
+		GroupName:      item.Spec.GroupRef.Name,
+		GroupUID:       item.Spec.GroupRef.UID,
+		Cluster:        cluster,
+		Tools:          tools,
+		ExpiresAt:      timePtr(item.Status.ExpiresAt),
+		Revoked:        item.Status.Phase == appv1.SessionPhaseRevoked,
+		TokenIssued:    item.Status.TokenJTI != "",
 	}
 	if kind, name, scopeCluster := sessionScopeOf(item); kind != "" || name != "" {
 		out.ScopeKind = kind

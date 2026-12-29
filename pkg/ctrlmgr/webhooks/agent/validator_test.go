@@ -109,7 +109,6 @@ func TestValidateAgentSession(t *testing.T) {
 	valid := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
 		Owner:    appv1.SessionOwner{User: "alice"},
 		GroupRef: appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
-		Mode:     appv1.SessionModeReadOnly,
 		Tools:    []appv1.ToolName{appv1.ToolGetResource},
 	}}
 	if err := ValidateAgentSession(context.Background(), nil, valid); err != nil {
@@ -317,7 +316,6 @@ func TestValidateAgentSessionUpdateAllowsPolicyChangeButNotIdentity(t *testing.T
 	base := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
 		Owner:    appv1.SessionOwner{User: "alice"},
 		GroupRef: appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
-		Mode:     appv1.SessionModeSandbox,
 		Tools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload},
 		Approval: &appv1.SessionApproval{
 			KindRules: []appv1.KindApprovalRule{{Kind: "Deployment", Action: appv1.ApprovalActionManual}},
@@ -348,7 +346,7 @@ func TestValidateAgentSessionUpdateAllowsPolicyChangeButNotIdentity(t *testing.T
 		t.Fatalf("adding approval rules refused: %v", err)
 	}
 
-	// The session's identity, group and mode stay fixed.
+	// The session's identity and group stay fixed.
 	changedOwner := base.DeepCopy()
 	changedOwner.Spec.Owner = appv1.SessionOwner{User: "bob"}
 	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedOwner); err == nil {
@@ -358,11 +356,6 @@ func TestValidateAgentSessionUpdateAllowsPolicyChangeButNotIdentity(t *testing.T
 	changedGroup.Spec.GroupRef.UID = "other-group-uid"
 	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedGroup); err == nil {
 		t.Fatal("a session's group was allowed to change")
-	}
-	changedMode := base.DeepCopy()
-	changedMode.Spec.Mode = appv1.SessionModeReadOnly
-	if err := ValidateAgentSessionUpdate(context.Background(), nil, base, changedMode); err == nil {
-		t.Fatal("a session's mode was allowed to change")
 	}
 }
 
@@ -392,7 +385,6 @@ func TestValidateAgentSessionDecisionTimeout(t *testing.T) {
 		return &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
 			Owner:    appv1.SessionOwner{User: "alice"},
 			GroupRef: appv1.GroupRef{Name: "g", UID: "group-uid", Namespace: "space", Cluster: "member-a"},
-			Mode:     appv1.SessionModeSandbox,
 			Tools:    []appv1.ToolName{appv1.ToolRequestScaleWorkload},
 			Approval: &appv1.SessionApproval{DecisionTimeout: timeout},
 		}}

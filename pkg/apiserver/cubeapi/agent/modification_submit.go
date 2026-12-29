@@ -296,9 +296,8 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the session is %s, and a modification is proposed from a %s session", session.Status.Phase, appv1.SessionPhaseReady)
 		return
 	}
-	tenantRequest := tenantDeploymentTool(&session, tool)
-	if !tenantRequest && (!session.WantsSandbox() && !explicitGroupRequestSession(&session) || tool == appv1.ToolRequestCreateDeployment) {
-		fail(c, http.StatusForbidden, "this modification requires a sandbox session, an explicit resource-group session with the Kubernetes capability, or a tenant Deployment request")
+	if !modificationRequestSession(&session) {
+		fail(c, http.StatusForbidden, "this modification requires a sandbox session or an explicit scoped session with the Kubernetes capability")
 		return
 	}
 	if !sessionHasTool(session, tool) {
@@ -379,13 +378,11 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusBadRequest, "%s", err.Error())
 		return
 	}
-
-	if tenantRequest {
-		if err := checkTenantDeploymentScope(ctx, &session, target); err != nil {
-			failModificationSubmit(c, err)
-			return
-		}
+	if err := checkModificationTargetScope(ctx, &session, target); err != nil {
+		failModificationSubmit(c, err)
+		return
 	}
+
 	targetNS, err := readMemberNamespace(ctx, target.Cluster, target.Namespace)
 	if err != nil {
 		failTargetRead(c, err)
@@ -709,10 +706,11 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 	if status.ApprovalSnapshot != nil {
 		status.ApprovalSnapshot.Digest = existing.Spec.RequestDigest
 	}
-	if tenantDeploymentTool(session, typeName) {
-		if err := checkTenantDeploymentScope(ctx, session, target); err != nil {
-			return nil, err
-		}
+	if !modificationRequestSession(session) {
+		return nil, modFail(http.StatusForbidden, "the session no longer supports this modification")
+	}
+	if err := checkModificationTargetScope(ctx, session, target); err != nil {
+		return nil, err
 	}
 	targetObject, err := resolveRequestObject(ctx, operation, &target, targetNS.UID)
 	if err != nil {

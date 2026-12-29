@@ -373,9 +373,6 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 	if err := validateSessionScope(session); err != nil {
 		return err
 	}
-	if session.Spec.Mode != "" && session.Spec.Mode != appv1.SessionModeReadOnly && session.Spec.Mode != appv1.SessionModeSandbox {
-		return fmt.Errorf("the mode %q is neither readonly nor sandbox", session.Spec.Mode)
-	}
 	if appv1.HasVerificationTool(session.Spec.Tools) && !session.IsVerificationSession() {
 		return fmt.Errorf("verification requires a dedicated readonly session for a single environment")
 	}
@@ -437,9 +434,6 @@ func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, 
 	}
 	if appv1.HasDeliveryTool(old.Spec.Tools) != appv1.HasDeliveryTool(current.Spec.Tools) || (appv1.HasDeliveryTool(current.Spec.Tools) && !current.IsDeliveryObserver()) {
 		return fmt.Errorf("a delivery observer requires an independent session")
-	}
-	if old.Spec.Mode != current.Spec.Mode {
-		return fmt.Errorf("a session's mode cannot change: the token it was issued carries one")
 	}
 	return nil
 }

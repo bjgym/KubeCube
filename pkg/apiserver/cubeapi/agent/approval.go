@@ -280,12 +280,6 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	// owner's live RBAC for this exact operation; a target that no longer
 	// satisfies those facts is refused rather than silently downgraded to
 	// manual approval.
-	if tenantDeploymentTool(session, tool) && (decision.Action == appv1.ApprovalActionAuto || decision.Action == appv1.ApprovalActionManual) {
-		result.Action = appv1.ApprovalActionManual
-		result.Source = "tenant-deployment"
-		result.Reason = "tenant Deployment requests always require human approval"
-		return result, nil
-	}
 	checkedDefaultApproval := false
 	groupRequest := impact.ReviewRequest && effective.Kind == appv1.SessionScopeKindResourceGroup
 	// Auto checks live membership in resolveDefaultApproval. A manual request

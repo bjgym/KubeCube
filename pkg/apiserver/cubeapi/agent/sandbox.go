@@ -159,8 +159,8 @@ type sandboxTarget struct {
 
 // sandboxTargetOf establishes the sandbox one write tool runs in.
 //
-// The order is the rule: the session has to be Ready, its mode has to be
-// sandbox, the tool has to be in its allowlist, and the namespace has to be the
+// The order is the rule: the session has to be Ready, sandbox.enabled has to be
+// true, the tool has to be in its allowlist, and the namespace has to be the
 // one the session recorded 闂?read live, because the object the session was
 // created under is not the one that exists now (N3).
 func sandboxTargetOf(c *gin.Context, tool appv1.ToolName) (*sandboxTarget, bool) {
@@ -173,8 +173,8 @@ func sandboxTargetOf(c *gin.Context, tool appv1.ToolName) (*sandboxTarget, bool)
 		fail(c, http.StatusConflict, "the session is %s, and a sandbox write needs a %s session", session.Status.Phase, appv1.SessionPhaseReady)
 		return nil, false
 	}
-	if session.Spec.Mode != appv1.SessionModeSandbox {
-		fail(c, http.StatusForbidden, "the session is %s, and %s writes to a sandbox", session.Spec.Mode, tool)
+	if !session.WantsSandbox() {
+		fail(c, http.StatusForbidden, "the session is readonly, and %s writes to a sandbox", tool)
 		return nil, false
 	}
 	if !sandboxToolListed(session, tool) {

@@ -73,7 +73,6 @@ func scopedSessionObject(kind appv1.SessionScopeKind, name, uid string, expiresI
 				Kind: kind,
 				Ref:  appv1.ScopeRef{Name: name, UID: uid},
 			},
-			Mode: appv1.SessionModeReadOnly,
 		},
 		Status: appv1.AgentSessionStatus{Phase: appv1.SessionPhaseReady, ExpiresAt: &expiresAt},
 	}

@@ -84,7 +84,7 @@ func grainGroupObject(storage string) *appv1.ResourceGroup {
 	}
 }
 
-func grainSessionObject(storage string, mode appv1.SessionMode, tools []appv1.ToolName) *appv1.AgentSession {
+func grainSessionObject(storage string, sandbox bool, tools []appv1.ToolName) *appv1.AgentSession {
 	return &appv1.AgentSession{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        grainSessionName,
@@ -100,8 +100,8 @@ func grainSessionObject(storage string, mode appv1.SessionMode, tools []appv1.To
 				Cluster:   grainClusterName,
 				Namespace: storage,
 			},
-			Mode:  mode,
-			Tools: tools,
+			Sandbox: appv1.SandboxSpec{Enabled: &sandbox},
+			Tools:   tools,
 		},
 	}
 }
@@ -140,7 +140,7 @@ func TestGrainSandboxSessionIsRefusedWithoutSandbox(t *testing.T) {
 	sandbox := newFakeSandboxCluster()
 	r, fakeClient := newSandboxReconciler(t, sandbox,
 		grainGroupObject(storage),
-		grainSessionObject(storage, appv1.SessionModeSandbox, agentgrain.GrainSessionTools()))
+		grainSessionObject(storage, true, agentgrain.GrainSessionTools()))
 
 	if _, err := reconcileGrainSession(t, r, storage); err != nil {
 		t.Fatalf("reconcile failed: %v", err)
@@ -177,7 +177,7 @@ func TestEnsureSandboxRefusesGrainSession(t *testing.T) {
 	sandbox := newFakeSandboxCluster()
 	r, fakeClient := newSandboxReconciler(t, sandbox,
 		grainGroupObject(storage),
-		grainSessionObject(storage, appv1.SessionModeSandbox, agentgrain.GrainSessionTools()))
+		grainSessionObject(storage, true, agentgrain.GrainSessionTools()))
 	session := readGrainSession(t, fakeClient, storage)
 
 	if _, err := r.ensureSandbox(context.Background(), session, time.Now()); err != nil {
@@ -201,7 +201,7 @@ func TestGrainSessionWithDisallowedToolsIsRefused(t *testing.T) {
 	sandbox := newFakeSandboxCluster()
 	r, fakeClient := newSandboxReconciler(t, sandbox,
 		grainGroupObject(storage),
-		grainSessionObject(storage, appv1.SessionModeReadOnly, []appv1.ToolName{
+		grainSessionObject(storage, false, []appv1.ToolName{
 			appv1.ToolGetResource,
 			appv1.ToolSandboxApply,
 			appv1.ToolRequestPermission,
@@ -240,7 +240,7 @@ func TestGrainReadonlySessionBecomesReady(t *testing.T) {
 	sandbox := newFakeSandboxCluster()
 	r, fakeClient := newSandboxReconciler(t, sandbox,
 		grainGroupObject(storage),
-		grainSessionObject(storage, appv1.SessionModeReadOnly, agentgrain.GrainSessionTools()))
+		grainSessionObject(storage, false, agentgrain.GrainSessionTools()))
 
 	if _, err := reconcileGrainSession(t, r, storage); err != nil {
 		t.Fatalf("reconcile failed: %v", err)
@@ -277,7 +277,7 @@ func TestGrainReadonlySessionBecomesReady(t *testing.T) {
 func TestGrainReadySessionIsHeldWhenToolsAreNotSupported(t *testing.T) {
 	storage := grainStorage()
 	expiresAt := metav1.NewTime(metav1.Now().Add(time.Hour))
-	session := grainSessionObject(storage, appv1.SessionModeReadOnly, []appv1.ToolName{
+	session := grainSessionObject(storage, false, []appv1.ToolName{
 		appv1.ToolGetResource,
 		appv1.ToolProposeChange,
 	})
@@ -312,7 +312,7 @@ func TestNormalSandboxSessionStillGetsItsNamespace(t *testing.T) {
 	sandbox := newFakeSandboxCluster()
 	r, fakeClient := newSandboxReconciler(t, sandbox,
 		newGroup(),
-		newSession(appv1.SessionModeSandbox))
+		newSession(true))
 
 	mustReconcile(t, r, testSessionName)
 
@@ -354,7 +354,7 @@ func TestGrainSessionDetectedFromClusterWithoutAddressAnnotation(t *testing.T) {
 	}
 
 	storage := grainStorage()
-	session := grainSessionObject(storage, appv1.SessionModeSandbox, agentgrain.GrainSessionTools())
+	session := grainSessionObject(storage, true, agentgrain.GrainSessionTools())
 	session.Annotations = nil
 	sandbox := newFakeSandboxCluster()
 	r, fakeClient := newSandboxReconciler(t, sandbox, grainGroupObject(storage), session)
