@@ -943,6 +943,47 @@ func TestPrepareToolsReturnConfirmationAndNoExternalNavigation(t *testing.T) {
 	}
 }
 
+func TestPrepareAgentSessionSchemaAndPrefill(t *testing.T) {
+	now := time.Now()
+	h, _ := newHandlerFor(now, allowAuthorization, &fakePivot{}, nil, nil)
+	router := newMCPRouter(h)
+	headers := map[string]string{"Authorization": "Bearer " + consoleToken(t, "alice")}
+
+	listed := decodeRPC(t, postJSON(router, Prefix, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, headers))
+	var properties map[string]interface{}
+	for _, raw := range listed["result"].(map[string]interface{})["tools"].([]interface{}) {
+		tool := raw.(map[string]interface{})
+		if tool["name"] == "prepare_agent_session" {
+			properties = tool["inputSchema"].(map[string]interface{})["properties"].(map[string]interface{})
+		}
+	}
+	if properties == nil {
+		t.Fatal("prepare_agent_session is missing from tools/list")
+	}
+	for _, key := range []string{"action", "cluster", "namespace", "group", "session", "ttl"} {
+		if _, exists := properties[key]; !exists {
+			t.Errorf("prepare_agent_session lost the accepted %q input", key)
+		}
+	}
+	if len(properties) != 6 {
+		t.Errorf("prepare_agent_session advertises %d inputs, want 6: %v", len(properties), properties)
+	}
+
+	recorder := postJSON(router, Prefix, rpcBody(t, "prepare_agent_session", map[string]interface{}{
+		"action": "create", "cluster": "cluster-a", "namespace": "demo", "group": "web",
+		"session": "staging", "ttl": "2h",
+	}), headers)
+	result := decodeRPC(t, recorder)["result"].(map[string]interface{})
+	if result["isError"].(bool) {
+		t.Fatalf("prepare_agent_session = %s", recorder.Body.String())
+	}
+	prepared := result["structuredContent"].(map[string]interface{})["result"].(map[string]interface{})
+	prefill := prepared["prefill"].(map[string]interface{})
+	if len(prefill) != 6 || prefill["action"] != "create" || prefill["session"] != "staging" || prefill["ttl"] != "2h" {
+		t.Errorf("prepare_agent_session prefill = %v", prefill)
+	}
+}
+
 func TestPrepareToolStillChecksRBAC(t *testing.T) {
 	now := time.Now()
 	h, _ := newHandlerFor(now, func(context.Context, string, string, authorizer.Attributes) error {

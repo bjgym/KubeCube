@@ -93,7 +93,7 @@ for an external grant.
 | `prefill_console_form` | assistant/external | none; returns a human confirmation and console path, never submits |
 | `prepare_resource_group` | assistant/external | `resourcegroups` create/patch; returns human confirmation |
 | `prepare_resource_group_member` | assistant/external | `resourcegroups/members` create/delete; returns human confirmation |
-| `prepare_agent_session` | assistant/external | `agentsessions` create/delete; returns human confirmation |
+| `prepare_agent_session` | assistant/external | `agentsessions` create/delete; returns human confirmation, the wizard re-checks permissions |
 | `prepare_permission_decision` | assistant/external | request queue RBAC; returns human confirmation, never a decision |
 | `prepare_platform_user` | assistant/external | `users` update; returns human confirmation |
 | `prepare_platform_quota` | assistant/external | `resourcequotas` or `cuberesourcequotas` update; returns human confirmation |
@@ -132,11 +132,14 @@ For the assistant, the same confirmation is attached as `navigation` with
 `consolePath` as data) is returned; no navigation metadata is attached.
 
 Session tools read session records only. They never return a session token and
-never confer the resource MCP's session authority. The platform MCP exposes
-read/query tools, navigation and prepare-only confirmation flows; direct write
-tools that issue credentials or widen permissions remain deliberately absent.
-Audit records are queried through the audit service's platform-admin boundary;
-every call this surface makes is itself audited as described below.
+never confer the resource MCP's session authority. `prepare_agent_session` accepts
+`action`, `cluster`, `namespace`, `group`, `session` and `ttl`; mode and tools are
+not its inputs, and the unified session wizard checks permissions when the human
+completes the form. The platform MCP exposes read/query tools, navigation and
+prepare-only confirmation flows; direct write tools that issue credentials or
+widen permissions remain deliberately absent. Audit records are queried through
+the audit service's platform-admin boundary; every call this surface makes is
+itself audited as described below.
 
 Every tool asks the caller's live RBAC at call time. No authorization decision
 is cached: removing a RoleBinding or revoking an external grant takes effect on

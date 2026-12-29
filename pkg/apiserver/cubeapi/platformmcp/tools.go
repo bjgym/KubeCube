@@ -331,8 +331,6 @@ func defaultTools(h *Handler) []Tool {
 				"namespace": stringProp("Namespace of the resource group."),
 				"group":     stringProp("Resource group name."),
 				"session":   stringProp("Optional session name."),
-				"mode":      stringProp("Optional session mode."),
-				"tools":     stringArrayProp("Optional requested tools."),
 				"ttl":       stringProp("Optional lifetime, for example 2h."),
 			}, "action", "namespace", "group"),
 			ReadOnly:   true,
@@ -1146,14 +1144,12 @@ func (h *Handler) toolPrepareResourceGroupMember(ctx context.Context, call *Call
 
 func (h *Handler) toolPrepareAgentSession(ctx context.Context, call *Call) (interface{}, error) {
 	var args struct {
-		Action    string   `json:"action"`
-		Cluster   string   `json:"cluster"`
-		Namespace string   `json:"namespace"`
-		Group     string   `json:"group"`
-		Session   string   `json:"session"`
-		Mode      string   `json:"mode"`
-		Tools     []string `json:"tools"`
-		TTL       string   `json:"ttl"`
+		Action    string `json:"action"`
+		Cluster   string `json:"cluster"`
+		Namespace string `json:"namespace"`
+		Group     string `json:"group"`
+		Session   string `json:"session"`
+		TTL       string `json:"ttl"`
 	}
 	if err := call.Decode(&args); err != nil {
 		return nil, err
@@ -1176,13 +1172,9 @@ func (h *Handler) toolPrepareAgentSession(ctx context.Context, call *Call) (inte
 		return nil, err
 	}
 	note := "The session form is completed by a human; this tool did not create, revoke or issue a session token."
-	if _, grain := h.grainManaged(cluster); grain {
-		note += " A namespace-grain workspace supports readonly sessions only."
-	}
 	prefill := map[string]interface{}{
 		"action": action, "cluster": cluster, "namespace": namespace, "group": group,
-		"session": strings.TrimSpace(args.Session), "mode": strings.TrimSpace(args.Mode),
-		"tools": append([]string(nil), args.Tools...), "ttl": strings.TrimSpace(args.TTL),
+		"session": strings.TrimSpace(args.Session), "ttl": strings.TrimSpace(args.TTL),
 	}
 	return confirmation("agent_session_"+action, "资源会话表单",
 		groupDetailPath(namespace, group, cluster), prefill, note), nil
@@ -1683,14 +1675,6 @@ func objectSchema(properties map[string]interface{}, required ...string) map[str
 
 func stringProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "string", "description": description}
-}
-
-func stringArrayProp(description string) map[string]interface{} {
-	return map[string]interface{}{
-		"type":        "array",
-		"description": description,
-		"items":       map[string]interface{}{"type": "string"},
-	}
 }
 
 func objectProp(description string) map[string]interface{} {
