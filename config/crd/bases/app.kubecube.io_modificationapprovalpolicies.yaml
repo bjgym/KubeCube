@@ -152,19 +152,108 @@ spec:
                   type: string
                 type: array
               decisionTimeout:
-                description: DecisionTimeout shortens the absolute decision deadline
-                  for covered requests. It can never lengthen the platform maximum.
+                description: DecisionTimeout is inherited unless the session overrides
+                  it.
                 type: string
               defaultAction:
-                description: DefaultAction is Manual or Reject. An omitted value is
-                  treated as Manual, which already denies by inaction.
+                description: DefaultAction is Manual, Auto or Reject. An omitted value
+                  is treated as Manual, which already denies by inaction.
                 enum:
                 - Manual
                 - Reject
+                - Auto
                 type: string
+              kindRules:
+                description: KindRules and ResourceRules use the same matchers as
+                  a session.
+                items:
+                  description: KindApprovalRule sets the approval action for one resource
+                    type, optionally narrowed to named operations. An empty operation
+                    list covers every operation on that kind; a rule with operations
+                    is more specific than the bare kind rule.
+                  properties:
+                    action:
+                      description: Action is Auto, Manual, ChangeRequest or Deny.
+                      enum:
+                      - Auto
+                      - Manual
+                      - ChangeRequest
+                      - Change
+                      - Deny
+                      - Forbidden
+                      type: string
+                    kind:
+                      description: Kind is the resource kind, either "Deployment"
+                        or the qualified "apps/v1/Deployment".
+                      type: string
+                    operations:
+                      description: Operations narrows the rule. Empty covers every
+                        operation.
+                      items:
+                        description: 'ApprovalOperation is one action an approval
+                          rule covers. It is a string rather than a closed enum because
+                          the tool catalogue grows: a rule that names an operation
+                          is only acted on when the tool registry also knows it, and
+                          a rule naming nothing is rejected at admission.'
+                        type: string
+                      type: array
+                  required:
+                  - action
+                  - kind
+                  type: object
+                type: array
               project:
                 description: Project is the project name governed when Scope is project.
                 type: string
+              resourceRules:
+                items:
+                  description: ResourceApprovalRule sets the approval action for one
+                    concrete object, optionally narrowed to named operations. The
+                    UID is what binds the exception to an instance; a replacement
+                    object needs a new rule.
+                  properties:
+                    action:
+                      description: Action is Auto, Manual, ChangeRequest or Deny.
+                      enum:
+                      - Auto
+                      - Manual
+                      - ChangeRequest
+                      - Change
+                      - Deny
+                      - Forbidden
+                      type: string
+                    apiVersion:
+                      description: APIVersion and Kind identify the type, for display
+                        and matching.
+                      type: string
+                    cluster:
+                      description: Cluster the object lives in.
+                      type: string
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    operations:
+                      description: Operations narrows the rule. Empty covers every
+                        operation.
+                      items:
+                        description: 'ApprovalOperation is one action an approval
+                          rule covers. It is a string rather than a closed enum because
+                          the tool catalogue grows: a rule that names an operation
+                          is only acted on when the tool registry also knows it, and
+                          a rule naming nothing is rejected at admission.'
+                        type: string
+                      type: array
+                    uid:
+                      description: UID of the concrete object.
+                      type: string
+                  required:
+                  - action
+                  - uid
+                  type: object
+                type: array
               scope:
                 description: Scope is the level at which this policy applies.
                 enum:

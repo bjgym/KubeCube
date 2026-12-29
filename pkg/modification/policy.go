@@ -66,6 +66,7 @@ type PolicyMatch struct {
 // named tools. Pre-approval comes from the session's own spec.approval rules and
 // is not carried here.
 type PolicyResolution struct {
+	defaults       []appv1.SessionApproval
 	Reject         bool
 	RejectedBy     *appv1.ObjectRef
 	Policies       []appv1.ObjectRef
@@ -148,14 +149,14 @@ func ValidatePolicy(policy *appv1.ModificationApprovalPolicy) error {
 	if err := validateCommonPolicyFields(spec.DefaultAction, spec.DecisionTimeout, spec.AllowedTools); err != nil {
 		return err
 	}
-	return nil
+	return ValidateApproval(&appv1.SessionApproval{KindRules: spec.KindRules, ResourceRules: spec.ResourceRules})
 }
 
 func validateCommonPolicyFields(action appv1.ModificationPolicyDefaultAction, timeout *metav1.Duration, allowedTools []appv1.ToolName) error {
 	switch action {
-	case "", appv1.ModificationPolicyDefaultActionManual, appv1.ModificationPolicyDefaultActionReject:
+	case "", appv1.ModificationPolicyDefaultActionManual, appv1.ModificationPolicyDefaultActionAuto, appv1.ModificationPolicyDefaultActionReject:
 	default:
-		return fmt.Errorf("the policy default action %q is neither Manual nor Reject", action)
+		return fmt.Errorf("the policy default action %q must be Manual, Auto or Reject", action)
 	}
 	if timeout != nil {
 		if err := ValidateDecisionTimeout(timeout); err != nil {
@@ -235,6 +236,11 @@ func ResolvePolicies(guardrails []appv1.ModificationApprovalPolicy, match Policy
 	sort.Slice(matched, func(i, j int) bool { return matched[i].Name < matched[j].Name })
 	for i := range matched {
 		policy := &matched[i]
+		action := appv1.ApprovalAction(policy.Spec.DefaultAction)
+		if action == "Reject" {
+			action = appv1.ApprovalActionDeny
+		}
+		resolution.defaults = append(resolution.defaults, appv1.SessionApproval{DefaultAction: action, KindRules: policy.Spec.KindRules, ResourceRules: policy.Spec.ResourceRules})
 		apply(appv1.ObjectRef{Namespace: policy.Namespace, Name: policy.Name, UID: string(policy.UID)},
 			policy.Spec.DefaultAction, policy.Spec.DecisionTimeout, policy.Spec.AllowedTools)
 	}
@@ -280,4 +286,17 @@ func RefOf(policy appv1.ModificationApprovalPolicy) appv1.ObjectRef {
 // RefKey is a compact map key for an ObjectRef.
 func RefKey(ref appv1.ObjectRef) string {
 	return ref.Namespace + "/" + ref.Name + "/" + ref.UID
+}
+
+// InheritedAction resolves each matching administrator policy before combining
+// scopes. Explicit session rules and defaults are applied above this result.
+func (r PolicyResolution) InheritedAction(target ApprovalTarget, op appv1.ApprovalOperation) appv1.ApprovalAction {
+	result := appv1.ApprovalActionManual
+	for i := range r.defaults {
+		action := DecideApproval(ApprovalConstraints{Session: &r.defaults[i]}, target, op).Action
+		if i == 0 || actionRank(action) < actionRank(result) {
+			result = action
+		}
+	}
+	return result
 }

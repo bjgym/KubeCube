@@ -249,25 +249,22 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	// generic spelling, which only the legacy apply rule covers.
 	operation = modification.ResolveApplyOperation(operation, impact.Exists)
 
-	inheritedDefault := appv1.ApprovalActionManual
-	if resolution.Reject {
-		inheritedDefault = appv1.ApprovalActionDeny
-	}
-	constraints := modification.ApprovalConstraints{
-		SessionForbidden: sessionForbidden,
-		GroupLimits:      groupLimits,
-		ForceChange:      impact.Incomplete,
-		Session:          effectiveSessionApproval(session),
-		Default:          inheritedDefault,
-	}
-	decision := modification.DecideApproval(constraints, modification.ApprovalTarget{
+	approvalTarget := modification.ApprovalTarget{
 		Cluster:    cluster,
 		Namespace:  impact.Namespace,
 		APIVersion: impact.APIVersion,
 		Kind:       impact.Kind,
 		UID:        impact.UID,
 		Name:       impact.Name,
-	}, operation)
+	}
+	constraints := modification.ApprovalConstraints{
+		SessionForbidden: sessionForbidden,
+		GroupLimits:      groupLimits,
+		ForceChange:      impact.Incomplete,
+		Session:          effectiveSessionApproval(session),
+		Default:          resolution.InheritedAction(approvalTarget, operation),
+	}
+	decision := modification.DecideApproval(constraints, approvalTarget, operation)
 
 	result := &SessionModificationDecision{
 		Action:     decision.Action,

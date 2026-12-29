@@ -47,11 +47,12 @@ const (
 // "Manual" still means deny by inaction; "Reject" makes that denial immediate
 // and records the policy identity. A session's own approval rules sit above
 // this inherited default and may relax it.
-// +kubebuilder:validation:Enum=Manual;Reject
+// +kubebuilder:validation:Enum=Manual;Reject;Auto
 type ModificationPolicyDefaultAction string
 
 const (
 	ModificationPolicyDefaultActionManual ModificationPolicyDefaultAction = "Manual"
+	ModificationPolicyDefaultActionAuto   ModificationPolicyDefaultAction = "Auto"
 	ModificationPolicyDefaultActionReject ModificationPolicyDefaultAction = "Reject"
 )
 
@@ -72,13 +73,16 @@ type ModificationApprovalPolicySpec struct {
 	// +optional
 	Project string `json:"project,omitempty"`
 
-	// DefaultAction is Manual or Reject. An omitted value is treated as Manual,
+	// DefaultAction is Manual, Auto or Reject. An omitted value is treated as Manual,
 	// which already denies by inaction.
 	// +optional
 	DefaultAction ModificationPolicyDefaultAction `json:"defaultAction,omitempty"`
 
-	// DecisionTimeout shortens the absolute decision deadline for covered
-	// requests. It can never lengthen the platform maximum.
+	// KindRules and ResourceRules use the same matchers as a session.
+	KindRules     []KindApprovalRule     `json:"kindRules,omitempty"`
+	ResourceRules []ResourceApprovalRule `json:"resourceRules,omitempty"`
+
+	// DecisionTimeout is inherited unless the session overrides it.
 	// +optional
 	DecisionTimeout *metav1.Duration `json:"decisionTimeout,omitempty"`
 

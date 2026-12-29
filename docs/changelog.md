@@ -1,3 +1,7 @@
+# v1.8.7
+
+- Apply administrator resource and operation defaults through the same decision and validation path as session overrides.
+
 # v1.9.3
 
 ## Fix

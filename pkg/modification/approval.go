@@ -421,3 +421,100 @@ func ApprovalOperationForTool(tool appv1.ToolName) (appv1.ApprovalOperation, boo
 		return "", false
 	}
 }
+
+// ValidateApproval checks the shared rule shape for sessions and administrator policies.
+func ValidateApproval(approval *appv1.SessionApproval) error {
+	if approval == nil {
+		return nil
+	}
+	if approval.DefaultAction != "" && !validSessionApprovalAction(approval.DefaultAction) {
+		return fmt.Errorf("the approval default action %q is not Auto, Manual, ChangeRequest or Deny", approval.DefaultAction)
+	}
+	if err := ValidateDecisionTimeout(approval.DecisionTimeout); err != nil {
+		return err
+	}
+	kindSeen := make(map[string]appv1.ApprovalAction, len(approval.KindRules))
+	for i, rule := range approval.KindRules {
+		if rule.Kind == "" {
+			return fmt.Errorf("approval kind rule %d names no kind", i)
+		}
+		if !validSessionApprovalAction(rule.Action) {
+			return fmt.Errorf("approval kind rule for %q has the unknown action %q", rule.Kind, rule.Action)
+		}
+		if err := ValidateApprovalOperations(rule.Operations); err != nil {
+			return err
+		}
+		key := rule.Kind + "|" + sessionApprovalOperationsKey(rule.Operations)
+		if previous, ok := kindSeen[key]; ok {
+			if previous != rule.Action {
+				return fmt.Errorf("approval rules for kind %q and operations %q disagree: %s and %s",
+					rule.Kind, sessionApprovalOperationsKey(rule.Operations), previous, rule.Action)
+			}
+			return fmt.Errorf("the approval rules list kind %q and operations %q more than once",
+				rule.Kind, sessionApprovalOperationsKey(rule.Operations))
+		}
+		kindSeen[key] = rule.Action
+	}
+	resourceSeen := make(map[string]appv1.ApprovalAction, len(approval.ResourceRules))
+	for i, rule := range approval.ResourceRules {
+		if rule.UID == "" {
+			return fmt.Errorf("approval resource rule %d names no UID", i)
+		}
+		if !validSessionApprovalAction(rule.Action) {
+			return fmt.Errorf("approval resource rule for %s has the unknown action %q", rule.UID, rule.Action)
+		}
+		if err := ValidateApprovalOperations(rule.Operations); err != nil {
+			return err
+		}
+		key := rule.UID + "|" + sessionApprovalOperationsKey(rule.Operations)
+		if previous, ok := resourceSeen[key]; ok {
+			if previous != rule.Action {
+				return fmt.Errorf("approval rules for resource %q and operations %q disagree: %s and %s",
+					rule.UID, sessionApprovalOperationsKey(rule.Operations), previous, rule.Action)
+			}
+			return fmt.Errorf("the approval rules list resource %q and operations %q more than once",
+				rule.UID, sessionApprovalOperationsKey(rule.Operations))
+		}
+		resourceSeen[key] = rule.Action
+	}
+	return nil
+}
+
+// sessionApprovalOperationsKey names the operation set an approval rule
+// covers, in a stable order, so two rules can be compared as the same rule.
+func sessionApprovalOperationsKey(operations []appv1.ApprovalOperation) string {
+	if len(operations) == 0 {
+		return "*"
+	}
+	values := make([]string, 0, len(operations))
+	for _, operation := range operations {
+		values = append(values, string(operation))
+	}
+	sort.Strings(values)
+	return strings.Join(values, ",")
+}
+
+func validSessionApprovalAction(action appv1.ApprovalAction) bool {
+	switch action {
+	case appv1.ApprovalActionAuto, appv1.ApprovalActionManual,
+		appv1.ApprovalActionChangeRequest, appv1.ApprovalActionDeny,
+		"Change", "Forbidden":
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateApprovalOperations(operations []appv1.ApprovalOperation) error {
+	seen := make(map[appv1.ApprovalOperation]bool, len(operations))
+	for _, operation := range operations {
+		if strings.TrimSpace(string(operation)) == "" {
+			return fmt.Errorf("an approval rule lists an empty operation")
+		}
+		if seen[operation] {
+			return fmt.Errorf("an approval rule lists the operation %q more than once", operation)
+		}
+		seen[operation] = true
+	}
+	return nil
+}

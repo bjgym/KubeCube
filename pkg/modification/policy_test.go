@@ -293,3 +293,22 @@ func TestRefOfAndRefKey(t *testing.T) {
 		t.Fatalf("RefKey = %q", got)
 	}
 }
+
+func TestInheritedOperationAndSessionOverride(t *testing.T) {
+	p := guardrail("defaults", "platform", "")
+	p.Spec.DefaultAction = "Reject"
+	p.Spec.KindRules = []appv1.KindApprovalRule{{Kind: "Deployment", Operations: []appv1.ApprovalOperation{"scale"}, Action: "Auto"}}
+	r := ResolvePolicies([]appv1.ModificationApprovalPolicy{p}, PolicyMatch{})
+	target := ApprovalTarget{Kind: "Deployment"}
+	if r.InheritedAction(target, "scale") != "Auto" || r.InheritedAction(target, "delete") != "Deny" {
+		t.Fatal("operation rules did not override administrator default")
+	}
+	c := ApprovalConstraints{Default: r.InheritedAction(target, "scale"), Session: &appv1.SessionApproval{DefaultAction: "Manual"}}
+	if DecideApproval(c, target, "scale").Action != "Manual" {
+		t.Fatal("session override lost")
+	}
+	p.Spec.KindRules[0].Kind = ""
+	if ValidatePolicy(&p) == nil {
+		t.Fatal("accepted missing kind")
+	}
+}

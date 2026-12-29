@@ -32,7 +32,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -191,87 +190,8 @@ func validateEnvironmentCapabilities(capabilities []appv1.EnvironmentCapability,
 	return nil
 }
 
-func validateApprovalOperations(operations []appv1.ApprovalOperation) error {
-	seen := make(map[appv1.ApprovalOperation]bool, len(operations))
-	for _, operation := range operations {
-		if strings.TrimSpace(string(operation)) == "" {
-			return fmt.Errorf("an approval rule lists an empty operation")
-		}
-		if seen[operation] {
-			return fmt.Errorf("an approval rule lists the operation %q more than once", operation)
-		}
-		seen[operation] = true
-	}
-	return nil
-}
-
-func approvalOperationsKey(operations []appv1.ApprovalOperation) string {
-	if len(operations) == 0 {
-		return "*"
-	}
-	values := make([]string, 0, len(operations))
-	for _, operation := range operations {
-		values = append(values, string(operation))
-	}
-	sort.Strings(values)
-	return strings.Join(values, ",")
-}
-
 func validateSessionApproval(approval *appv1.SessionApproval) error {
-	if approval == nil {
-		return nil
-	}
-	if approval.DefaultAction != "" && !validApprovalAction(approval.DefaultAction) {
-		return fmt.Errorf("the approval default action %q is not Auto, Manual, ChangeRequest or Deny", approval.DefaultAction)
-	}
-	if err := modification.ValidateDecisionTimeout(approval.DecisionTimeout); err != nil {
-		return err
-	}
-
-	kindSeen := make(map[string]appv1.ApprovalAction, len(approval.KindRules))
-	for i, rule := range approval.KindRules {
-		if rule.Kind == "" {
-			return fmt.Errorf("approval kind rule %d names no kind", i)
-		}
-		if !validApprovalAction(rule.Action) {
-			return fmt.Errorf("approval kind rule for %q has the unknown action %q", rule.Kind, rule.Action)
-		}
-		if err := validateApprovalOperations(rule.Operations); err != nil {
-			return err
-		}
-		key := rule.Kind + "|" + approvalOperationsKey(rule.Operations)
-		if previous, ok := kindSeen[key]; ok {
-			if previous != rule.Action {
-				return fmt.Errorf("approval rules for kind %q and operations %q disagree: %s and %s",
-					rule.Kind, approvalOperationsKey(rule.Operations), previous, rule.Action)
-			}
-			return fmt.Errorf("the approval rules list kind %q and operations %q more than once", rule.Kind, approvalOperationsKey(rule.Operations))
-		}
-		kindSeen[key] = rule.Action
-	}
-
-	resourceSeen := make(map[string]appv1.ApprovalAction, len(approval.ResourceRules))
-	for i, rule := range approval.ResourceRules {
-		if rule.UID == "" {
-			return fmt.Errorf("approval resource rule %d names no UID", i)
-		}
-		if !validApprovalAction(rule.Action) {
-			return fmt.Errorf("approval resource rule for %s has the unknown action %q", rule.UID, rule.Action)
-		}
-		if err := validateApprovalOperations(rule.Operations); err != nil {
-			return err
-		}
-		key := rule.UID + "|" + approvalOperationsKey(rule.Operations)
-		if previous, ok := resourceSeen[key]; ok {
-			if previous != rule.Action {
-				return fmt.Errorf("approval rules for resource %q and operations %q disagree: %s and %s",
-					rule.UID, approvalOperationsKey(rule.Operations), previous, rule.Action)
-			}
-			return fmt.Errorf("the approval rules list resource %q and operations %q more than once", rule.UID, approvalOperationsKey(rule.Operations))
-		}
-		resourceSeen[key] = rule.Action
-	}
-	return nil
+	return modification.ValidateApproval(approval)
 }
 
 // checkSessionTTL enforces the two independent lifetimes. Neither may exceed
@@ -491,7 +411,7 @@ func validateApprovalSnapshot(snapshot *appv1.ApprovalSnapshot, kind appv1.Appro
 		if !validApprovalAction(snapshot.Rules[i].Action) {
 			return fmt.Errorf("approval snapshot rule %d has the unknown action %q", i, snapshot.Rules[i].Action)
 		}
-		if err := validateApprovalOperations(snapshot.Rules[i].Operations); err != nil {
+		if err := modification.ValidateApprovalOperations(snapshot.Rules[i].Operations); err != nil {
 			return err
 		}
 	}
