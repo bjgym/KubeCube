@@ -37,6 +37,10 @@ import (
 	"io"
 	"net/http"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
@@ -83,6 +87,57 @@ type Server struct {
 	// Name and Version are what the server reports when a client initializes.
 	Name    string
 	Version string
+}
+
+// refreshSession replaces the mutable grants on the request-local session.
+// AgentAuth already verified the token against the live UID, JTI and owner.
+func (s *Server) refreshSession(ctx context.Context, session *Session, listing bool) error {
+	platform, ok := s.Handler.(environmentPlatform)
+	if !ok {
+		return fmt.Errorf("session platform unavailable")
+	}
+	var answer struct {
+		Session struct {
+			appv1.AgentSessionSpec
+			UID, Name, Namespace string
+			Owner                string `json:"owner"`
+			ExpiresAt            metav1.Time
+			Phase                appv1.SessionPhase
+			Permissions          json.RawMessage `json:"permissions"`
+		}
+	}
+	if err := platform.Do(ctx, http.MethodGet, agentapi.SessionInfo(), nil, &answer); err != nil {
+		return err
+	}
+	live := &answer.Session
+	if live.UID != session.UID || live.Name != session.SessionName || live.Namespace != session.SessionNamespace ||
+		live.Owner != session.Owner || live.Phase != appv1.SessionPhaseReady || live.ExpiresAt.IsZero() {
+		return fmt.Errorf("invalid live session")
+	}
+	spec := &live.AgentSessionSpec
+	// A missing field (old server) must fail closed. An explicit null is valid.
+	if err := json.Unmarshal(live.Permissions, &spec.Permissions); err != nil {
+		return err
+	}
+	facts, err := scope.FactsOf(&appv1.AgentSession{Spec: *spec})
+	if err != nil || !facts.Scoped || !session.Scope.Equal(facts.Scope) {
+		return fmt.Errorf("live scope differs from token")
+	}
+	session.ExpiresAt = earlierTime(session.ExpiresAt, live.ExpiresAt.Time)
+	session.Capabilities = facts.Capabilities
+	session.Permissions = facts.Permissions
+	session.EnvironmentCapabilities = spec.EnvironmentCapabilities
+	session.Tools = make([]string, len(spec.Tools))
+	for i, name := range spec.Tools {
+		session.Tools[i] = string(name)
+	}
+	spec.AgentEnvGateway = session.AgentEnvGateway
+	if listing {
+		session.business = EffectiveBusinessTools(spec)
+	} else {
+		session.business = BusinessTools(spec)
+	}
+	return nil
 }
 
 type request struct {
@@ -149,6 +204,16 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{}
 	}
 
+	if (req.Method == "tools/list" || req.Method == "tools/call") && s.SessionFrom != nil &&
+		session.Scoped && !session.HasVerificationTool() && !session.HasDeliveryTool() {
+		if err := s.refreshSession(ctx, &session, req.Method == "tools/list"); err != nil {
+			var auth *PlatformAuthError
+			return outcome{unauthorized: errors.As(err, &auth), forbidden: true, reply: marshal(response{
+				JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeSessionUnauthorized, Message: "session information unavailable"},
+			})}
+		}
+	}
+
 	switch req.Method {
 	case "initialize":
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{
@@ -161,15 +226,6 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
-		// The live selection determines whether a tool accepts an environment ID.
-		if len(session.business) != 0 {
-			tools, err := s.environmentCatalogue(ctx)
-			if err != nil {
-				var auth *PlatformAuthError
-				return outcome{unauthorized: errors.As(err, &auth), forbidden: true, reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeSessionUnauthorized, Message: "environment catalogue unavailable"}})}
-			}
-			session.business = tools
-		}
 		if session.HasVerificationTool() {
 			if err := s.verificationDiscovery(ctx, session); err != nil {
 				var auth *PlatformAuthError

@@ -120,10 +120,7 @@ type Session struct {
 	// environments it selected. Empty means the group policy is the ceiling.
 	EnvironmentCapabilities []appv1.EnvironmentCapability
 
-	// Permissions is the session's own operation policy carried by the token.
-	// The platform re-reads the live session and remains the authority; this
-	// field lets the replaceable MCP surface refuse an operation the token was
-	// never issued for.
+	// Permissions is the operation policy resolved for this request.
 	Permissions *appv1.SessionPermissions
 
 	// AgentEnvGateway is independently granted to tenant and project sessions.

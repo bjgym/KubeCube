@@ -59,9 +59,10 @@ func Resolve(recorded *appv1.AgentSession, established Session) (Session, error)
 }
 
 // ResolveWith resolves a token against the session and the three-level facts a
-// handler reads from the API. A scoped session's scope and capabilities are
-// compared with the token: tightening uses the live value, while an expansion
-// the token was not issued for is refused so the credential has to be rotated.
+// handler reads from the API. A scoped session's scope is compared with the
+// token. Ordinary scoped sessions take their tools and permissions from the
+// live session; dedicated verification, delivery observation and AgentEnv
+// gateway sessions still refuse an expansion the token was not issued for.
 func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.Facts) (Session, error) {
 	if recorded == nil {
 		return Session{}, fmt.Errorf("the token names a session that does not exist")
@@ -100,14 +101,16 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 			return Session{}, fmt.Errorf("the session is scoped to %s %s, and the token carries %s %s",
 				facts.Scope.Kind, facts.Scope.Ref.UID, established.Scope.Kind, established.Scope.Ref.UID)
 		}
-		for _, capability := range facts.Capabilities {
-			if !scope.HasCapability(established.Capabilities, capability) {
-				return Session{}, fmt.Errorf("the session now has the %s capability, which the token was not issued for", capability)
+		if sessionKeepsTokenPolicy(recorded) || established.VerificationSession() || established.DeliveryObserver() || established.AgentEnvGateway != nil {
+			for _, capability := range facts.Capabilities {
+				if !scope.HasCapability(established.Capabilities, capability) {
+					return Session{}, fmt.Errorf("the session now has the %s capability, which the token was not issued for", capability)
+				}
 			}
-		}
-		for _, capability := range recorded.Spec.EnvironmentCapabilities {
-			if !environmentCapabilityContains(established.EnvironmentCapabilities, capability) {
-				return Session{}, fmt.Errorf("the session now has the %s environment capability, which the token was not issued for", capability)
+			for _, capability := range recorded.Spec.EnvironmentCapabilities {
+				if !environmentCapabilityContains(established.EnvironmentCapabilities, capability) {
+					return Session{}, fmt.Errorf("the session now has the %s environment capability, which the token was not issued for", capability)
+				}
 			}
 		}
 	} else {

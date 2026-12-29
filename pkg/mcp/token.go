@@ -69,18 +69,19 @@ type SessionClaims struct {
 	// ResourceGroup meaning rather than upgrading it to a wider scope.
 	Scope *scope.Session `json:"scope,omitempty"`
 
-	// Capabilities are the capability families the token was issued with. A
-	// scoped token carries the list; an old token carries none and keeps its
-	// old, unrestricted-by-capability meaning.
+	// Capabilities are the capability families a dedicated token was issued
+	// with. New ordinary scoped tokens carry none and take the live
+	// session's capabilities at resolution.
 	Capabilities []scope.Capability `json:"capabilities,omitempty"`
 
-	// EnvironmentCapabilities narrows what the token may do inside its selected
-	// environments. An empty list leaves the group policy in charge.
+	// EnvironmentCapabilities narrows what a dedicated token may do inside its
+	// selected environments. New ordinary scoped tokens carry none and take
+	// the live session's list at resolution.
 	EnvironmentCapabilities []string `json:"environmentCapabilities,omitempty"`
 
-	// Permissions is the session's own operation policy at issue time. The
-	// platform re-reads the live session, so this is an upper bound for the
-	// replaceable MCP surface rather than the final authority.
+	// Permissions is a dedicated token's operation policy at issue time.
+	// New ordinary scoped tokens carry none; the platform re-reads the live
+	// session, so the token does not become a stale ceiling for them.
 	Permissions *appv1.SessionPermissions `json:"permissions,omitempty"`
 
 	AgentEnvGateway *appv1.AgentEnvGateway `json:"agentEnvGateway,omitempty"`
@@ -90,10 +91,9 @@ type SessionClaims struct {
 	// fresh sandbox.
 	SandboxNamespaceUID string `json:"sandboxNamespaceUID"`
 
-	// Mode and Tools are the session's scope, copied from the AgentSession the
-	// platform recorded.
+	// Ordinary scoped sessions resolve their tool list on every request.
 	Mode  Mode     `json:"mode"`
-	Tools []string `json:"tools"`
+	Tools []string `json:"tools,omitempty"`
 
 	// SandboxExpiresAt binds a sandbox token to the sandbox lifetime it was
 	// issued for. A session may outlive its sandbox; only sandbox writes end.
@@ -208,21 +208,6 @@ func (v Verifier) Verify(token string) (Session, error) {
 		Permissions:             claims.Permissions,
 		AgentEnvGateway:         claims.AgentEnvGateway,
 	}
-	// Discovery uses the signed tool list. The platform resolves the live
-	// selection and checks the pinned environment again before execution.
-	if session.namespaceScope() && session.AgentEnvGateway == nil {
-		for _, capability := range session.Capabilities {
-			if capability != scope.CapabilityEnvironment {
-				continue
-			}
-			for _, name := range session.Tools {
-				if tool, ok := gatewayCatalogues["user"][name]; ok {
-					session.business = append(session.business, tool)
-				}
-			}
-			break
-		}
-	}
 	return session, nil
 }
 
@@ -261,6 +246,17 @@ func scopeValue(value *scope.Session) scope.Session {
 		return scope.Session{}
 	}
 	return *value
+}
+
+// sessionKeepsTokenPolicy reports whether a session's token still carries the
+// issue-time tool and permission policy. Dedicated verification, delivery
+// observation and AgentEnv gateway sessions keep that immutable snapshot;
+// ordinary scoped sessions resolve the policy from the live session each time.
+func sessionKeepsTokenPolicy(session *appv1.AgentSession) bool {
+	if session == nil {
+		return false
+	}
+	return session.IsVerificationSession() || session.IsDeliveryObserver() || session.Spec.AgentEnvGateway != nil
 }
 
 // BearerToken reads the bearer token a request presents. It is the transport's

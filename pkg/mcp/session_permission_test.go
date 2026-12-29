@@ -147,7 +147,7 @@ func TestEnvironmentAdditionSelectsAnObjectOutsideTheSelection(t *testing.T) {
 	}
 }
 
-func TestTokenCarriesPermissionsAndLiveSessionTightens(t *testing.T) {
+func TestOrdinaryScopedTokenUsesLivePermissions(t *testing.T) {
 	session := environmentTestSession()
 	session.Status.ExpiresAt = &metav1.Time{Time: time.Now().Add(time.Hour)}
 	session.Status.TokenJTI = "jti-1"
@@ -156,8 +156,8 @@ func TestTokenCarriesPermissionsAndLiveSessionTightens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SessionClaimsOf: %v", err)
 	}
-	if claims.Permissions == nil {
-		t.Fatal("the token carries no session permissions")
+	if claims.Permissions != nil || len(claims.Tools) != 0 || len(claims.Capabilities) != 0 || len(claims.EnvironmentCapabilities) != 0 {
+		t.Fatalf("ordinary scoped claims = %+v, want no tool or permission snapshot", claims)
 	}
 	token, err := SignSession(testSecret, claims)
 	if err != nil {
@@ -172,12 +172,14 @@ func TestTokenCarriesPermissionsAndLiveSessionTightens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	decision, err := DecideEnvironmentCall(session, environmentTestGroup(), EnvToolFileRead, "", environmentTestTargets(), time.Now())
-	if err != nil || decision.Allowed {
-		t.Fatalf("live file_read = %+v, %v; want the session's tightened table enforced", decision, err)
-	}
 	if resolved.Permissions == nil || len(*resolved.Permissions.Operations) != 1 || (*resolved.Permissions.Operations)[0].Operations[0] != "file_write" {
 		t.Fatalf("resolved permissions = %+v, want the live table", resolved.Permissions)
+	}
+	if err := resolved.authorizeCall(mustTool(t, "file_write"), nil); err != nil {
+		t.Fatalf("file_write = %v, want the live permission to apply", err)
+	}
+	if err := resolved.authorizeCall(mustTool(t, "file_read"), nil); err == nil {
+		t.Fatal("file_read = nil, want the removed permission to refuse")
 	}
 }
 

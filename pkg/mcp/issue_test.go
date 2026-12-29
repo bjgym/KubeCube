@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 func readyAgentSession() *appv1.AgentSession {
@@ -56,6 +57,89 @@ func readyAgentSession() *appv1.AgentSession {
 			SandboxNamespaceUID: "3d91-77aa",
 			TokenJTI:            "jti-1",
 		},
+	}
+}
+
+func TestScopedTokenUsesLivePolicyAndLegacySnapshotStillVerifies(t *testing.T) {
+	session := environmentTestSession()
+	session.Status.TokenJTI = "jti-1"
+	session.Status.ExpiresAt = &metav1.Time{Time: time.Now().Add(time.Hour)}
+	claims, err := SessionClaimsOf(session, "jti-1", time.Now())
+	if err != nil {
+		t.Fatalf("SessionClaimsOf: %v", err)
+	}
+	if claims.Scope == nil || claims.Permissions != nil || len(claims.Tools) != 0 || len(claims.Capabilities) != 0 || len(claims.EnvironmentCapabilities) != 0 {
+		t.Fatalf("claims = %+v, want scope without a tool or permission snapshot", claims)
+	}
+	token, err := SignSession(testSecret, claims)
+	if err != nil {
+		t.Fatalf("SignSession: %v", err)
+	}
+	established, err := (Verifier{Secret: testSecret}).Verify(token)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+
+	legacy := claims
+	legacy.Tools = []string{string(appv1.ToolAgentEnvironment)}
+	legacy.Capabilities = []scope.Capability{scope.CapabilityEnvironment}
+	legacy.EnvironmentCapabilities = []string{string(appv1.EnvironmentCapabilityFileRead)}
+	legacy.Permissions = environmentOperationTable("file_read")
+	legacyToken, err := SignSession(testSecret, legacy)
+	if err != nil {
+		t.Fatalf("SignSession legacy: %v", err)
+	}
+	legacyEstablished, err := (Verifier{Secret: testSecret}).Verify(legacyToken)
+	if err != nil {
+		t.Fatalf("Verify legacy: %v", err)
+	}
+
+	session.Spec.Capabilities = append(session.Spec.Capabilities, appv1.SessionCapabilityKubernetes)
+	session.Spec.EnvironmentCapabilities = append(session.Spec.EnvironmentCapabilities, appv1.EnvironmentCapabilityFileWrite)
+	session.Spec.Tools = append(session.Spec.Tools, appv1.ToolFileWrite)
+	session.Spec.Permissions = environmentOperationTable("file_read", "file_write")
+	for name, tokenSession := range map[string]Session{"new": established, "legacy": legacyEstablished} {
+		resolved, err := Resolve(session, tokenSession)
+		if err != nil {
+			t.Fatalf("%s token Resolve: %v", name, err)
+		}
+		if !scope.HasCapability(resolved.Capabilities, scope.CapabilityKubernetes) {
+			t.Errorf("%s resolved capabilities = %v, want the live capability", name, resolved.Capabilities)
+		}
+		if err := resolved.Authorize(mustTool(t, "file_write")); err != nil {
+			t.Errorf("%s token file_write = %v, want the live permission", name, err)
+		}
+	}
+}
+
+func TestVerificationTokenKeepsSnapshotAndRefusesExpansion(t *testing.T) {
+	session := environmentTestSession()
+	session.Status.TokenJTI = "jti-1"
+	session.Status.ExpiresAt = &metav1.Time{Time: time.Now().Add(time.Hour)}
+	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityEnvironment}
+	session.Spec.EnvironmentCapabilities = []appv1.EnvironmentCapability{appv1.EnvironmentCapabilityVerifyReadonlySource}
+	session.Spec.Tools = []appv1.ToolName{appv1.ToolVerificationStart, appv1.ToolVerificationStatus, appv1.ToolVerificationCancel}
+	if !session.IsVerificationSession() {
+		t.Fatal("fixture is not a verification session")
+	}
+	claims, err := SessionClaimsOf(session, "jti-1", time.Now())
+	if err != nil {
+		t.Fatalf("SessionClaimsOf: %v", err)
+	}
+	if len(claims.Tools) != 3 || len(claims.Capabilities) != 1 || len(claims.EnvironmentCapabilities) != 1 {
+		t.Fatalf("verification claims = %+v, want the snapshot", claims)
+	}
+	token, err := SignSession(testSecret, claims)
+	if err != nil {
+		t.Fatalf("SignSession: %v", err)
+	}
+	established, err := (Verifier{Secret: testSecret}).Verify(token)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	session.Spec.Capabilities = append(session.Spec.Capabilities, appv1.SessionCapabilityKubernetes)
+	if _, err := Resolve(session, established); err == nil {
+		t.Fatal("Resolve = nil, want the verification token to refuse a capability expansion")
 	}
 }
 

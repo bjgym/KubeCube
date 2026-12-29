@@ -127,12 +127,10 @@ func TestAcceptance05OneEnvironmentToken(t *testing.T) {
 	}
 }
 
-// A capability added after the token was issued is an expansion the old token
-// does not carry; it is refused until the credential is rotated. A removed
-// capability narrows immediately.
-func TestScopedTokenRefusesCapabilityExpansion(t *testing.T) {
-	session := scopedMCPSession(nil,
-		[]appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
+// A capability added after the token was issued is inherited by an ordinary
+// scoped session's existing token. A removed capability narrows immediately.
+func TestScopedTokenInheritsCapabilityExpansion(t *testing.T) {
+	session := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
 		appv1.ToolGetResource, appv1.ToolAgentEnvironment)
 	established := establishedFrom(t, session)
 
@@ -141,15 +139,22 @@ func TestScopedTokenRefusesCapabilityExpansion(t *testing.T) {
 		t.Fatalf("FactsOf: %v", err)
 	}
 	facts.Capabilities = append(facts.Capabilities, scope.CapabilityEnvironment)
-	if resolved, err := ResolveWith(session, established, facts); err == nil {
-		t.Fatalf("ResolveWith expansion = %+v, want it refused until rotation", resolved)
+	resolved, err := ResolveWith(session, established, facts)
+	if err != nil {
+		t.Fatalf("ResolveWith expansion: %v", err)
+	}
+	if !scope.HasCapability(resolved.Capabilities, scope.CapabilityEnvironment) {
+		t.Fatalf("resolved capabilities = %v, want the live capability", resolved.Capabilities)
+	}
+	if err := resolved.Authorize(mustTool(t, "agent_environment")); err != nil {
+		t.Errorf("agent_environment = %v, want it granted after the expansion", err)
 	}
 
 	// Narrowing uses the live list: the agent_environment tool is no longer
-	// reachable even though the token was issued with it.
+	// reachable after the capability was removed.
 	facts.Capabilities = []scope.Capability{scope.CapabilityKubernetes}
 	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
-	resolved, err := ResolveWith(session, established, facts)
+	resolved, err = ResolveWith(session, established, facts)
 	if err != nil {
 		t.Fatalf("ResolveWith narrowing: %v", err)
 	}

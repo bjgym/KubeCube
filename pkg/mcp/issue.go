@@ -75,7 +75,9 @@ func SessionClaimsOf(session *appv1.AgentSession, jti string, now time.Time) (Se
 // SessionClaimsOfWith builds the claims for one session with the three-level
 // facts a handler reads from the API. SessionClaimsOf is the legacy form; this
 // is the one a scoped session uses, and it is what lets a token carry an
-// immutable scope identity and the capability list it was issued with.
+// immutable scope identity. Ordinary scoped tokens leave the tool and
+// permission policy to the live session; dedicated verification, delivery
+// observation and gateway tokens keep the issue-time snapshot.
 func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time, facts scope.Facts) (SessionClaims, error) {
 	if session == nil {
 		return SessionClaims{}, fmt.Errorf("no session was given")
@@ -112,11 +114,6 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 		return SessionClaims{}, fmt.Errorf("the session may write in a sandbox but records no sandbox namespace")
 	}
 
-	tools := make([]string, 0, len(session.Spec.Tools))
-	for _, tool := range session.Spec.Tools {
-		tools = append(tools, string(tool))
-	}
-
 	claims := SessionClaims{
 		SessionUID:          string(session.UID),
 		SessionNamespace:    session.Namespace,
@@ -124,7 +121,6 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 		GroupUID:            session.Spec.GroupRef.UID,
 		SandboxNamespaceUID: session.Status.SandboxNamespaceUID,
 		Mode:                Mode(mode),
-		Tools:               tools,
 		StandardClaims: jwt.StandardClaims{
 			Audience:  Audience,
 			Id:        jti,
@@ -133,13 +129,21 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 			Subject:   session.Spec.Owner.User,
 		},
 	}
+	keepPolicy := !facts.Scoped || sessionKeepsTokenPolicy(session)
+	if keepPolicy {
+		for _, tool := range session.Spec.Tools {
+			claims.Tools = append(claims.Tools, string(tool))
+		}
+	}
 	if facts.Scoped {
 		claims.Scope = &facts.Scope
 		claims.AgentEnvGateway = session.Spec.AgentEnvGateway.DeepCopy()
-		claims.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
-		claims.Permissions = session.Spec.Permissions.DeepCopy()
-		for _, capability := range session.Spec.EnvironmentCapabilities {
-			claims.EnvironmentCapabilities = append(claims.EnvironmentCapabilities, string(capability))
+		if keepPolicy {
+			claims.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
+			claims.Permissions = session.Spec.Permissions.DeepCopy()
+			for _, capability := range session.Spec.EnvironmentCapabilities {
+				claims.EnvironmentCapabilities = append(claims.EnvironmentCapabilities, string(capability))
+			}
 		}
 		if facts.Scope.Kind == scope.KindResourceGroup {
 			claims.GroupUID = facts.Scope.Ref.UID

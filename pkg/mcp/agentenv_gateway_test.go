@@ -228,7 +228,10 @@ func TestGroupNamesRemainDistinctFromNativeGateway(t *testing.T) {
 	if len(tools) != 1 || tools[0].Name != "file_read" {
 		t.Fatalf("group selection = %v", tools)
 	}
-	session := gatewayTestToken(t, record)
+	session, err := Resolve(record, gatewayTestToken(t, record))
+	if err != nil {
+		t.Fatal(err)
+	}
 	visible := (&Server{}).advertised(session)
 	if len(visible) != 1 || visible[0]["name"] != "file_read" {
 		t.Fatalf("group discovery = %v", visible)
@@ -291,7 +294,10 @@ func TestBusinessToolsRequireExplicitGrant(t *testing.T) {
 		t.Fatalf("owner tools = %v", got)
 	}
 	record.Spec = s
-	token := gatewayTestToken(t, record)
+	token, err := Resolve(record, gatewayTestToken(t, record))
+	if err != nil {
+		t.Fatal(err)
+	}
 	seen := map[string]int{}
 	for _, tool := range (&Server{}).advertised(token) {
 		seen[tool["name"].(string)]++

@@ -55,9 +55,8 @@ import (
 // The scope identity, the legacy group reference, the owner and the session
 // metadata are immutable: changing them would be a new authorization decision
 // rather than an edit. The resource range, capabilities, tools, sandbox and
-// approval rules may be changed; a tightening takes effect on the next call,
-// and a widening the current token did not carry is refused by the token
-// verifier until the credential is rotated.
+// approval rules may be changed. Ordinary scoped sessions pick up both
+// additions and removals on the next discovery or call.
 //
 // The approval block is an authorization policy: changing it needs the session
 // owner's own identity plus the create/patch permission the session surface

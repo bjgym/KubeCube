@@ -652,7 +652,10 @@ func TestAuthorize(t *testing.T) {
 func TestValidationRequiresLiveSandbox(t *testing.T) {
 	group := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
 		appv1.ToolRenderMember, appv1.ToolValidateChange)
-	readOnly := establishedFrom(t, group)
+	readOnly, err := Resolve(group, establishedFrom(t, group))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sandbox := readOnly
 	sandbox.Mode, sandbox.SandboxNamespaceUID = ModeSandbox, "sandbox-uid"
 	expired := sandbox
@@ -714,7 +717,10 @@ func TestValidationRequiresLiveSandbox(t *testing.T) {
 func TestDeploymentRequestScope(t *testing.T) {
 	record := scopedMCPSession(nil, []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
 		appv1.ToolRequestCreateDeployment, appv1.ToolRequestDeleteWorkload)
-	group := establishedFrom(t, record)
+	group, err := Resolve(record, establishedFrom(t, record))
+	if err != nil {
+		t.Fatal(err)
+	}
 	tenant, project := group, group
 	tenant.Scope.Kind, project.Scope.Kind = "Tenant", "Project"
 	unselected, noCapability := tenant, tenant
