@@ -57,6 +57,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/multicluster"
 	"github.com/kubecube-io/kubecube/pkg/multicluster/client/fake"
+	"github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
@@ -167,7 +168,11 @@ var _ = Describe("User", func() {
 
 		// create user by api
 		router := gin.New()
-		router.POST("/api/v1/cube/user", user.CreateUser)
+		router.POST("/api/v1/cube/user", user.CreateUser, func(c *gin.Context) {
+			body := c.GetString(audit.EventRequestBody)
+			Expect(body).To(ContainSubstring(userItem.Name))
+			Expect(body).NotTo(ContainSubstring(`"password"`))
+		})
 		w := performRequest(router, http.MethodPost, "/api/v1/cube/user", userBody)
 		Expect(w.Code).To(Equal(http.StatusOK))
 

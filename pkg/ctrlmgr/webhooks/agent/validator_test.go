@@ -406,6 +406,11 @@ func TestValidateAgentSessionDecisionTimeout(t *testing.T) {
 func TestValidateChangeRequestUpdate(t *testing.T) {
 	old := validChangeRequest()
 	old.Status.Phase = appv1.ChangeRequestPhasePending
+	created := old.DeepCopy()
+	created.Status = appv1.ChangeRequestStatus{}
+	if err := ValidateChangeRequestUpdate(created, old); err != nil {
+		t.Fatalf("initializing a pending change: %v", err)
+	}
 
 	accepted := validChangeRequest()
 	accepted.Status.Phase = appv1.ChangeRequestPhaseAccepted
@@ -422,6 +427,9 @@ func TestValidateChangeRequestUpdate(t *testing.T) {
 	}
 	if err := ValidateChangeRequestUpdate(old, accepted); err != nil {
 		t.Fatalf("ValidateChangeRequestUpdate: %v", err)
+	}
+	if err := ValidateChangeRequestUpdate(created, accepted); err == nil {
+		t.Error("a new change skipped the pending phase")
 	}
 
 	applied := validChangeRequest()

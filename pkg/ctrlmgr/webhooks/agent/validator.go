@@ -789,6 +789,10 @@ func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
 	}
 
 	switch {
+	case old.Status.Phase == "" && current.Status.Phase == appv1.ChangeRequestPhasePending:
+		// The status subresource starts empty until the controller's first reconcile.
+		return nil
+
 	case old.Status.Phase == appv1.ChangeRequestPhasePending && current.Status.Phase == appv1.ChangeRequestPhaseAccepted:
 		distinct := make(map[string]bool)
 		for _, approval := range current.Status.Approvals {
