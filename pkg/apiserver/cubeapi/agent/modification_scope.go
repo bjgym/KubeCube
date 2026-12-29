@@ -293,6 +293,13 @@ func authorityForRequest(ctx context.Context, user *userv1.User, request *appv1.
 
 func requestTargetRBAC(ctx context.Context, request *appv1.ModificationRequest, caller string) (bool, error) {
 	t := request.Spec.Target
+	if modification.IsDirectTool(request.Spec.Operation.Tool) {
+		op := appv1.ApprovalOperationExec
+		if request.Spec.Operation.Tool != appv1.ToolPodExec {
+			op = appv1.ApprovalOperationUpdate
+		}
+		return authorizeModificationImpactRBAC(ctx, t.Cluster, caller, ModificationImpact{Operation: op, APIVersion: t.APIVersion, Kind: t.Kind, Namespace: t.Namespace, Name: t.Name, Exists: true}, request.Spec.Operation.Tool)
+	}
 	return namedTargetRBAC(ctx, t.Cluster, caller, request.Spec.Operation.Tool, t.Kind, t.Namespace, t.Name)
 }
 

@@ -31,6 +31,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -41,10 +42,9 @@ import (
 )
 
 // sessionUsesApprovalModel reports whether a session carries any of the
-// three-level model's fields. Such a session is evaluated by the session
-// approval rules, whose default is manual. A session written before the model
-// existed keeps the old direct-grant behavior so upgrading the platform does
-// not take working automation away.
+// three-level model's fields. A session written before the model existed carries
+// none of them; it is still subject to the administrator guardrails and the
+// platform default, and it has no permissive shortcut of its own.
 func sessionUsesApprovalModel(session *appv1.AgentSession) bool {
 	if session == nil {
 		return false
@@ -52,22 +52,20 @@ func sessionUsesApprovalModel(session *appv1.AgentSession) bool {
 	return session.Spec.Scope != nil ||
 		session.Spec.Selection != nil ||
 		len(session.Spec.Capabilities) > 0 ||
-		session.Spec.Approval != nil ||
-		session.Spec.ModificationApproval != nil
+		session.Spec.Approval != nil
 }
 
 // directWriteDecision applies the one approval predicate shared by the direct
 // writers and the modification-request submissions. It never executes; it
-// only reports whether every impact may proceed now. A session written before
-// the three-level model has no approval policy to apply and keeps its old
-// direct-grant behavior.
+// only reports whether every impact may proceed now. A nil decision is never
+// permissive.
 func directWriteDecision(ctx context.Context, session *appv1.AgentSession, impacts ...ModificationImpact) (bool, string, error) {
 	decision, err := directWriteApproval(ctx, session, impacts...)
 	if err != nil {
 		return false, "", err
 	}
 	if decision == nil {
-		return true, "", nil
+		return false, "the write's approval could not be resolved", nil
 	}
 	if decision.Allowed() {
 		return true, "", nil
@@ -89,11 +87,12 @@ func directWriteDecision(ctx context.Context, session *appv1.AgentSession, impac
 }
 
 // directWriteApproval returns the approval decision itself, for a caller that
-// must report which flow an operation belongs in. A session without the
-// three-level model has no approval policy and is allowed as before.
+// must report which flow an operation belongs in. Every session goes through
+// the shared predicate: a session without a three-level policy still has the
+// administrator guardrails and the platform default, whose answer is Manual.
 func directWriteApproval(ctx context.Context, session *appv1.AgentSession, impacts ...ModificationImpact) (*SessionModificationDecision, error) {
-	if session == nil || !sessionUsesApprovalModel(session) {
-		return &SessionModificationDecision{Action: appv1.ApprovalActionAuto, Reason: "a legacy session has no approval policy to apply"}, nil
+	if session == nil {
+		return nil, fmt.Errorf("no session was given")
 	}
 	return DecideSessionModification(ctx, session, impacts...)
 }

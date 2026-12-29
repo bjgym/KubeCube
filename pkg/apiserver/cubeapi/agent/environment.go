@@ -50,6 +50,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
@@ -203,6 +204,21 @@ func callEnvironmentTool(c *gin.Context) {
 	if err != nil {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
+	}
+	if operation, ok := scope.ApprovalOperationForEnvironmentCapability(decision.Capability); ok && (mcp.EnvironmentToolWritesState(tool) || modification.IsDirectTool(appv1.ToolName(tool))) {
+		t := decision.Target
+		impact := ModificationImpact{Operation: operation, Tool: appv1.ToolName(tool), Cluster: group.Spec.Cluster, APIVersion: appv1.GroupVersion.String(), Kind: resourcegroup.AnchorKind, Namespace: t.Namespace, Name: t.Name, UID: t.AnchorUID, Exists: true}
+		approved, ok := approveCall(c, &session, impact, t.ResourceVersion, forwarded)
+		if !ok {
+			return
+		}
+		if approved != nil {
+			defer finishCall(c, approved)
+			if reason := environmentCallStillAllowed(c.Request.Context(), &session, group, decision, tool); reason != "" {
+				refuseDirectWrite(c, reason)
+				return
+			}
+		}
 	}
 	capabilities := make([]string, 0, len(mcp.EffectiveEnvironmentCapabilities(&session, group)))
 	for _, capability := range mcp.EffectiveEnvironmentCapabilities(&session, group) {
@@ -499,7 +515,7 @@ func environmentTargetsOf(ctx context.Context, session *appv1.AgentSession, grou
 		templateName, _, _ := unstructured.NestedString(object.Object, "spec", "templateName")
 		middlewareTemplates, _, _ := unstructured.NestedStringSlice(object.Object, "spec", "middlewareTemplates")
 		targets = append(targets, mcp.EnvironmentTarget{
-			AnchorUID:           string(object.GetUID()),
+			AnchorUID: string(object.GetUID()), ResourceVersion: object.GetResourceVersion(),
 			Namespace:           object.GetNamespace(),
 			Name:                object.GetName(),
 			EnvironmentID:       environmentID,
@@ -616,7 +632,7 @@ func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSessio
 	if !current.Allowed {
 		return "the environment call is no longer allowed: " + current.Reason
 	}
-	if current.Target.EnvironmentID != decision.Target.EnvironmentID || current.Target.AnchorUID != decision.Target.AnchorUID {
+	if current.Target.EnvironmentID != decision.Target.EnvironmentID || current.Target.AnchorUID != decision.Target.AnchorUID || current.Target.ResourceVersion != decision.Target.ResourceVersion {
 		return "the selected environment was unbound or replaced while the environment call was running"
 	}
 	return ""

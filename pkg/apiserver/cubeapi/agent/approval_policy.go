@@ -75,43 +75,16 @@ var loadChangeApprovalPolicy = func(ctx context.Context) (*appv1.ChangeApprovalP
 }
 
 // effectiveSessionApproval builds the session's rule set from the API's own
-// fields. The legacy modification policy's standing member grants are
-// expressed as resource Auto rules so both configurations use one resolver.
+// fields. It is the explicit layer the shared decision applies above the
+// session default and the inherited administrator default.
 func effectiveSessionApproval(session *appv1.AgentSession) *appv1.SessionApproval {
-	if session == nil {
+	if session == nil || session.Spec.Approval == nil {
 		return nil
 	}
-	var effective *appv1.SessionApproval
-	if session.Spec.Approval != nil {
-		copied := *session.Spec.Approval
-		copied.KindRules = append([]appv1.KindApprovalRule(nil), session.Spec.Approval.KindRules...)
-		copied.ResourceRules = append([]appv1.ResourceApprovalRule(nil), session.Spec.Approval.ResourceRules...)
-		effective = &copied
-	}
-	if session.Spec.ModificationApproval == nil || len(session.Spec.ModificationApproval.DefaultApprovedMembers) == 0 {
-		return effective
-	}
-	if effective == nil {
-		effective = &appv1.SessionApproval{}
-	}
-	for _, member := range session.Spec.ModificationApproval.DefaultApprovedMembers {
-		operations := make([]appv1.ApprovalOperation, 0, len(member.Tools))
-		for _, tool := range member.Tools {
-			if operation, ok := modification.ApprovalOperationForTool(tool); ok {
-				operations = append(operations, operation)
-			}
-		}
-		effective.ResourceRules = append(effective.ResourceRules, appv1.ResourceApprovalRule{
-			UID:        member.UID,
-			Kind:       member.Kind,
-			Namespace:  member.Namespace,
-			Name:       member.Name,
-			Cluster:    member.Cluster,
-			Operations: operations,
-			Action:     appv1.ApprovalActionAuto,
-		})
-	}
-	return effective
+	copied := *session.Spec.Approval
+	copied.KindRules = append([]appv1.KindApprovalRule(nil), session.Spec.Approval.KindRules...)
+	copied.ResourceRules = append([]appv1.ResourceApprovalRule(nil), session.Spec.Approval.ResourceRules...)
+	return &copied
 }
 
 // modificationApprovalSnapshot freezes the session policy basis onto one
@@ -129,9 +102,6 @@ func modificationApprovalSnapshot(session *appv1.AgentSession, environment appv1
 		if session.Spec.Approval != nil && session.Spec.Approval.DefaultAction != "" {
 			snapshot.DefaultAction = session.Spec.Approval.DefaultAction
 		}
-		if session.Spec.ModificationApproval != nil && session.Spec.ModificationApproval.DefaultAction == appv1.ModificationPolicyDefaultActionReject {
-			snapshot.DefaultAction = appv1.ApprovalActionDeny
-		}
 		snapshot.PolicyRef = &appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)}
 		snapshot.PolicyGeneration = session.Generation
 		snapshot.Rules = sessionApprovalRuleSnapshots(session)
@@ -147,41 +117,25 @@ func sessionApprovalRuleSnapshots(session *appv1.AgentSession) []appv1.ApprovalR
 		return nil
 	}
 	snapshots := make([]appv1.ApprovalRuleSnapshot, 0)
-	if session.Spec.Approval != nil {
-		for _, rule := range session.Spec.Approval.KindRules {
-			snapshots = append(snapshots, appv1.ApprovalRuleSnapshot{
-				Source:     "session",
-				Kind:       rule.Kind,
-				Operations: rule.Operations,
-				Action:     rule.Action,
-			})
-		}
-		for _, rule := range session.Spec.Approval.ResourceRules {
-			snapshots = append(snapshots, appv1.ApprovalRuleSnapshot{
-				Source:      "session",
-				Kind:        rule.Kind,
-				ResourceUID: rule.UID,
-				Operations:  rule.Operations,
-				Action:      rule.Action,
-			})
-		}
+	if session.Spec.Approval == nil {
+		return snapshots
 	}
-	if session.Spec.ModificationApproval != nil {
-		for _, member := range session.Spec.ModificationApproval.DefaultApprovedMembers {
-			operations := make([]appv1.ApprovalOperation, 0, len(member.Tools))
-			for _, tool := range member.Tools {
-				if operation, ok := modification.ApprovalOperationForTool(tool); ok {
-					operations = append(operations, operation)
-				}
-			}
-			snapshots = append(snapshots, appv1.ApprovalRuleSnapshot{
-				Source:      "session",
-				Kind:        member.Kind,
-				ResourceUID: member.UID,
-				Operations:  operations,
-				Action:      appv1.ApprovalActionAuto,
-			})
-		}
+	for _, rule := range session.Spec.Approval.KindRules {
+		snapshots = append(snapshots, appv1.ApprovalRuleSnapshot{
+			Source:     "session",
+			Kind:       rule.Kind,
+			Operations: rule.Operations,
+			Action:     rule.Action,
+		})
+	}
+	for _, rule := range session.Spec.Approval.ResourceRules {
+		snapshots = append(snapshots, appv1.ApprovalRuleSnapshot{
+			Source:      "session",
+			Kind:        rule.Kind,
+			ResourceUID: rule.UID,
+			Operations:  rule.Operations,
+			Action:      rule.Action,
+		})
 	}
 	return snapshots
 }

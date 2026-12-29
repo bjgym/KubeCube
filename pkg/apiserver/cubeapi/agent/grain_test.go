@@ -356,7 +356,7 @@ func TestGrainSessionIsReadonlyAndRefusesWriteToolsAndTTL(t *testing.T) {
 		"request tool":              `{"metadata":{"name":"sess-request"},"spec":{"mode":"readonly","tools":["request_permission"]}}`,
 		"modification request tool": `{"metadata":{"name":"sess-modify"},"spec":{"mode":"readonly","tools":["request_scale_workload"]}}`,
 		"sandbox ttl":               `{"metadata":{"name":"sess-ttl"},"spec":{"mode":"readonly","sandbox":{"ttl":"1h"}}}`,
-		"modification approval":     `{"metadata":{"name":"sess-policy"},"spec":{"mode":"readonly","modificationApproval":{"allowedTools":["request_scale_workload"]}}}`,
+		"modification approval":     `{"metadata":{"name":"sess-policy"},"spec":{"mode":"readonly","approval":{"defaultAction":"Auto"}}}`,
 	} {
 		recorder := perform(router, http.MethodPost, groupPath, grainUser, []byte(body))
 		if recorder.Code != http.StatusBadRequest {
@@ -571,17 +571,17 @@ func TestGrainRejectsEmbeddedModificationApproval(t *testing.T) {
 
 	// A session create carrying a non-empty embedded policy is refused.
 	refused := perform(router, http.MethodPost, groupPath, grainUser,
-		[]byte(`{"metadata":{"name":"sess-policy"},"spec":{"mode":"readonly","modificationApproval":{"allowedTools":["request_scale_workload"]}}}`))
+		[]byte(`{"metadata":{"name":"sess-policy"},"spec":{"mode":"readonly","approval":{"defaultAction":"Auto"}}}`))
 	if refused.Code != http.StatusBadRequest {
 		t.Fatalf("grain session with approval policy = %d, want 400: %s", refused.Code, refused.Body.String())
 	}
-	if msg := decodeAPIError(t, refused).Message; !strings.Contains(msg, "modification approval policies") {
+	if msg := decodeAPIError(t, refused).Message; !strings.Contains(msg, "approval policies") {
 		t.Fatalf("grain session policy refusal = %q, want the grain limitation", msg)
 	}
 
-	// An explicit empty policy is no policy at all and is normalized to nil.
+	// Omitting the policy leaves the session read-only.
 	empty := perform(router, http.MethodPost, groupPath, grainUser,
-		[]byte(`{"metadata":{"name":"sess-empty-policy"},"spec":{"mode":"readonly","modificationApproval":{}}}`))
+		[]byte(`{"metadata":{"name":"sess-empty-policy"},"spec":{"mode":"readonly"}}`))
 	if empty.Code != http.StatusAccepted {
 		t.Fatalf("grain session with empty approval policy = %d, want 202: %s", empty.Code, empty.Body.String())
 	}
@@ -589,47 +589,19 @@ func TestGrainRejectsEmbeddedModificationApproval(t *testing.T) {
 		Session appv1.AgentSession `json:"session"`
 	}
 	decodeInto(t, empty, &answer)
-	if answer.Session.Spec.ModificationApproval != nil {
-		t.Fatalf("grain session answered policy %+v, want nil", answer.Session.Spec.ModificationApproval)
+	if answer.Session.Spec.Approval != nil {
+		t.Fatalf("grain session answered policy %+v, want nil", answer.Session.Spec.Approval)
 	}
 	stored := &appv1.AgentSession{}
 	if err := clients.Interface().Kubernetes(constants.LocalCluster).Direct().
 		Get(context.Background(), client.ObjectKey{Namespace: storage, Name: "sess-empty-policy"}, stored); err != nil {
 		t.Fatalf("reading the stored grain session: %v", err)
 	}
-	if stored.Spec.ModificationApproval != nil {
-		t.Fatalf("stored grain session policy = %+v, want nil", stored.Spec.ModificationApproval)
+	if stored.Spec.Approval != nil {
+		t.Fatalf("stored grain session policy = %+v, want nil", stored.Spec.Approval)
 	}
 
-	// An AI preset create with an embedded policy is refused with the same
-	// explanation.
-	aiPath := "/api/v1/cube/resourcegroups/gym/shop-web/ai-sessions?cluster=sit-98"
-	ai := perform(router, http.MethodPost, aiPath, grainUser,
-		[]byte(`{"name":"ai-policy","preset":"analyze","modificationApproval":{"allowedTools":["request_scale_workload"]}}`))
-	if ai.Code != http.StatusBadRequest {
-		t.Fatalf("grain AI session with approval policy = %d, want 400: %s", ai.Code, ai.Body.String())
-	}
-	if msg := decodeAPIError(t, ai).Message; !strings.Contains(msg, "modification approval policies") {
-		t.Fatalf("grain AI session policy refusal = %q", msg)
-	}
-
-	// Editing a session's embedded policy is unavailable in a grain workspace:
-	// the administrator gets an explicit 400 and anybody else the grain 403.
-	putPath := "/api/v1/cube/agentsessions/gym/sess-existing/modification-approval?cluster=sit-98"
-	body := []byte(`{"spec":{"allowedTools":["request_scale_workload"]}}`)
-	admin := perform(router, http.MethodPut, putPath, grainUser, body)
-	if admin.Code != http.StatusBadRequest {
-		t.Fatalf("grain session policy edit as admin = %d, want 400: %s", admin.Code, admin.Body.String())
-	}
-	if msg := decodeAPIError(t, admin).Message; !strings.Contains(msg, "namespace-grain") {
-		t.Fatalf("grain session policy edit refusal = %q", msg)
-	}
-	other := perform(router, http.MethodPut, putPath, grainOtherUser, body)
-	if other.Code != http.StatusForbidden {
-		t.Fatalf("grain session policy edit as non-admin = %d, want 403: %s", other.Code, other.Body.String())
-	}
 }
-
 func TestNormalClusterLegacyAddressStillWorks(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	withAuthorize(t, allowAll)

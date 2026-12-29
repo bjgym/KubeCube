@@ -181,18 +181,9 @@ func TestCreateDeploymentValidationAndPolicy(t *testing.T) {
 	if verb, res, sub, err := RBACAction(op.Tool, target.Kind); err != nil || verb != "create" || res != "deployments" || sub != "" {
 		t.Errorf("unexpected RBAC action: %q/%q/%q, %v", verb, res, sub, err)
 	}
-	if operation, ok := ApprovalOperationForTool(op.Tool); !ok || operation != appv1.ApprovalOperationApply ||
+	if operation, ok := ApprovalOperationForTool(op.Tool); !ok || operation != appv1.ApprovalOperationCreate ||
 		NormalizeOperation(string(op.Tool)) != string(operation) {
 		t.Errorf("unexpected approval operation: %q", operation)
-	}
-	member := appv1.ModificationDefaultApproval{Cluster: target.Cluster, Kind: target.Kind, Namespace: target.Namespace,
-		Name: target.Name, UID: target.UID, Tools: []appv1.ToolName{op.Tool}}
-	if err := validateDefaultApprovedMembers("", nil, []appv1.ModificationDefaultApproval{member}, true); err == nil {
-		t.Fatal("creation must not be eligible for standing approval")
-	}
-	resolution := PolicyResolution{DefaultApprovals: []ResolvedDefaultApproval{{Member: member}}}
-	if _, found := DefaultApprovalFor(op.Tool, target, resolution); found {
-		t.Fatal("a stale standing approval cannot approve a new Deployment")
 	}
 }
 
@@ -412,5 +403,56 @@ func TestPreviewPinsTarget(t *testing.T) {
 	target.ResourceVersion = "old"
 	if _, err := BuildPreview(op.Tool, op, target, testDeployment(), "mr-1"); err == nil {
 		t.Fatal("stale resourceVersion must be refused")
+	}
+}
+
+func TestValidateStoredDirectTools(t *testing.T) {
+	pod := appv1.ModificationTarget{Cluster: "member-a", APIVersion: "v1", Kind: "Pod", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"}
+	env := pod
+	env.APIVersion, env.Kind = "app.kubecube.io/v1", "AgentEnvironment"
+	for _, tool := range appv1.ToolNames() {
+		name := string(tool)
+		want := tool == appv1.ToolPodExec || tool == appv1.ToolShellExec || strings.HasPrefix(name, "file_") || strings.HasPrefix(name, "browser_")
+		if IsDirectTool(tool) != want {
+			t.Fatalf("direct tool classification: %q", tool)
+		}
+		if !want {
+			continue
+		}
+		target, wrong := env, pod
+		if tool == appv1.ToolPodExec {
+			target, wrong = pod, env
+		}
+		op := appv1.ModificationOperation{Tool: tool, Version: ToolVersion}
+		if err := ValidateStored(target, op, ""); err != nil {
+			t.Errorf("%s: %v", tool, err)
+		}
+		if ValidateStored(wrong, op, "") == nil {
+			t.Errorf("%s accepted %s", tool, wrong.Kind)
+		}
+	}
+	for _, bad := range []appv1.ModificationOperation{
+		{Tool: "browser_unknown", Version: ToolVersion},
+		{Tool: appv1.ToolShellExec, Version: "v2"},
+		{Tool: appv1.ToolShellExec, Version: ToolVersion, Image: "image"},
+		{Tool: appv1.ToolShellExec, Version: ToolVersion, Container: "app"},
+		{Tool: appv1.ToolShellExec, Version: ToolVersion, Replicas: replicas(1)},
+	} {
+		if ValidateStored(env, bad, "") == nil {
+			t.Errorf("accepted invalid direct operation: %+v", bad)
+		}
+	}
+	op := appv1.ModificationOperation{Tool: appv1.ToolPodExec, Version: ToolVersion}
+	for _, field := range []*string{&pod.Cluster, &pod.Name, &pod.Namespace, &pod.ResourceVersion, &pod.UID, &pod.APIVersion} {
+		original := *field
+		*field = ""
+		if ValidateStored(pod, op, "") == nil {
+			t.Errorf("accepted incomplete target: %+v", pod)
+		}
+		*field = original
+	}
+	pod.UID = CreationNamespacePrefix + "shop"
+	if ValidateStored(pod, op, "") == nil {
+		t.Error("accepted a creation placeholder")
 	}
 }

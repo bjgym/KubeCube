@@ -40,6 +40,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
 // approvalTestSession is the sandbox session every approval-chain test starts
@@ -216,6 +217,50 @@ func TestSharedSessionApprovalRequiresManualForImageChange(t *testing.T) {
 	}
 	if decision.Action != appv1.ApprovalActionManual {
 		t.Fatalf("apply image decision = %s (%s), want Manual", decision.Action, decision.Reason)
+	}
+}
+
+// An environment side effect is a write on a group resource, so the session's
+// own approval rules and the group limits answer it through the same predicate
+// the direct writers use. A manual kind rule for the environment kind is not
+// allowed to execute, and an auto rule is.
+func TestEnvironmentWriteUsesTheSharedApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action appv1.ApprovalAction
+		want   appv1.ApprovalAction
+	}{
+		{"manual", appv1.ApprovalActionManual, appv1.ApprovalActionManual},
+		{"auto", appv1.ApprovalActionAuto, appv1.ApprovalActionAuto},
+		{"deny", appv1.ApprovalActionDeny, appv1.ApprovalActionDeny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := approvalTestSession()
+			session.Spec.Approval = &appv1.SessionApproval{
+				KindRules: []appv1.KindApprovalRule{{Kind: resourcegroup.AnchorKind, Action: tc.action}},
+			}
+			_, session = modTestPlatformWithSession(t, appv1.EnvironmentDev,
+				modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, nil, nil)
+			withModificationRBAC(t, func(string, string, string, string) bool { return true })
+
+			decision, err := DecideSessionModification(context.Background(), session, ModificationImpact{
+				Operation:  appv1.ApprovalOperationFileWrite,
+				Cluster:    testCluster,
+				APIVersion: appv1.GroupVersion.Group + "/" + appv1.GroupVersion.Version,
+				Kind:       resourcegroup.AnchorKind,
+				Namespace:  modTestNamespace,
+				Name:       "env-web",
+				UID:        modTestAnchorUID,
+				Exists:     true,
+			})
+			if err != nil {
+				t.Fatalf("deciding the environment write: %v", err)
+			}
+			if decision.Action != tc.want {
+				t.Fatalf("environment file_write under a %s kind rule = %s (%s), want %s",
+					tc.action, decision.Action, decision.Reason, tc.want)
+			}
+		})
 	}
 }
 

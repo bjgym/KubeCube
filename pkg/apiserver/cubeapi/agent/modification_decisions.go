@@ -47,11 +47,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clog"
 	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/requestregistry"
 	"github.com/kubecube-io/kubecube/pkg/utils/audit"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 const (
@@ -418,6 +420,11 @@ func (h *Handler) afterModificationDecision(c *gin.Context, caller string, reque
 		fail(c, http.StatusInternalServerError, "the modification request was not read back")
 		return
 	}
+	// The waiting handler retains the original arguments and owns execution.
+	if claimed && modification.IsDirectTool(request.Spec.Operation.Tool) {
+		requestregistry.Notify(request.Name)
+		claimed = false
+	}
 	if claimed {
 		result := executeModificationRequest(request)
 		finished, err := finishModificationExecution(request, result)
@@ -636,4 +643,167 @@ func isDefiniteMemberRefusal(err error) bool {
 	default:
 		return false
 	}
+}
+
+// The original handler alone owns the arguments and executes the call. The
+// approval record binds their digest, without storing commands or file data.
+func approveCall(c *gin.Context, s *appv1.AgentSession, impact ModificationImpact, rv string, args any) (*appv1.ModificationRequest, bool) {
+	ctx := c.Request.Context()
+	d, err := directWriteApproval(ctx, s, impact)
+	if err != nil {
+		directDecisionError(c, err)
+		return nil, false
+	}
+	if d.Allowed() {
+		return nil, true
+	}
+	if d.Action != appv1.ApprovalActionManual || !modification.IsDirectTool(impact.Tool) {
+		refuseDirectWrite(c, d.Reason)
+		return nil, false
+	}
+	req, err := waitForCall(c, s, impact, rv, args, d)
+	if err != nil {
+		writeModificationError(c, err)
+		return nil, false
+	}
+	if !revalidateAgentSession(c, *s) {
+		finishCall(c, req)
+		return nil, false
+	}
+	live := &appv1.AgentSession{}
+	cli, err := pivot()
+	if err != nil || cli.Direct().Get(ctx, clientKey(s.Namespace, s.Name), live) != nil || live.Generation != s.Generation || live.UID != s.UID || live.DeletionTimestamp != nil {
+		refuseDirectWrite(c, "session configuration changed during approval")
+		finishCall(c, req)
+		return nil, false
+	}
+	allowed, err := requestTargetRBAC(ctx, req, s.Spec.Owner.User)
+	current, checkErr := directWriteApproval(ctx, live, impact)
+	if err != nil || !allowed || checkErr != nil || current == nil || (current.Action != appv1.ApprovalActionManual && !current.Allowed()) || ctx.Err() != nil {
+		refuseDirectWrite(c, "the operation is no longer authorized")
+		finishCall(c, req)
+		return nil, false
+	}
+	return req, true
+}
+
+func waitForCall(c *gin.Context, s *appv1.AgentSession, i ModificationImpact, rv string, args any, d *SessionModificationDecision) (*appv1.ModificationRequest, error) {
+	ctx := c.Request.Context()
+	cli, err := pivot()
+	if err != nil {
+		return nil, err
+	}
+	owner := s.Spec.Owner.User
+	target := appv1.ModificationTarget{Cluster: i.Cluster, APIVersion: i.APIVersion, Kind: i.Kind, Namespace: i.Namespace, Name: i.Name, UID: i.UID, ResourceVersion: rv}
+	ns, err := readMemberNamespace(ctx, i.Cluster, i.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	boundary, err := scopeOfMemberNamespace(ns)
+	if err != nil {
+		return nil, err
+	}
+	environment := modificationEnvironment(ctx, i.Cluster, i.Namespace, ns.Labels, boundary)
+	hash, err := agentapi.ArgsDigest(args)
+	if err != nil {
+		return nil, err
+	}
+	key := uuid.NewString()
+	name, err := agentapi.RequestName(constants.RequestIDPrefixModification, string(s.UID), key)
+	if err != nil {
+		return nil, err
+	}
+	op := appv1.ModificationOperation{Tool: i.Tool, Version: modification.ToolVersion}
+	preview := appv1.ModificationPreview{Summary: fmt.Sprintf("%s %s %s/%s", i.Tool, i.Kind, i.Namespace, i.Name), Impact: hash}
+	digest, err := modification.RequestDigest(name, target, op, preview, nil)
+	if err != nil {
+		return nil, err
+	}
+	req := &appv1.ModificationRequest{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.Namespace}, Spec: appv1.ModificationRequestSpec{
+		SessionRef: appv1.ObjectRef{Namespace: s.Namespace, Name: s.Name, UID: string(s.UID)}, GroupRef: s.Spec.GroupRef, Target: target, Operation: op, Preview: preview, Reason: preview.Summary, ArgsDigest: hash, IdempotencyKey: key, RequestDigest: digest}}
+	if err = cli.Direct().Create(ctx, req); err != nil {
+		return nil, err
+	}
+	req.Status = initialModificationStatus(time.Now(), s, owner, environment, d.Resolution)
+	if err = cli.Direct().Status().Update(ctx, req); err != nil {
+		return nil, err
+	}
+	sendModificationCreate(c, req, s)
+	requestregistry.Notify(name)
+	deadline := req.Status.DecisionDeadline.Time
+	if s.Status.ExpiresAt != nil && s.Status.ExpiresAt.Time.Before(deadline) {
+		deadline = s.Status.ExpiresAt.Time
+	}
+	// Subscribe before reading so an immediate approval cannot be lost.
+	wake, stop := requestregistry.DefaultBus().Subscribe(name)
+	defer stop()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	wait, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for {
+		current := &appv1.ModificationRequest{}
+		if err = cli.Direct().Get(wait, clientKey(s.Namespace, name), current); err != nil {
+			break
+		}
+		if current.UID != req.UID || current.Spec.RequestDigest != digest {
+			return nil, modFail(409, "the approval request was replaced")
+		}
+		switch current.Status.Phase {
+		case appv1.ModificationRequestPhaseExecuting:
+			if current.Status.Execution == nil {
+				return nil, modFail(409, "the execution claim is missing")
+			}
+			return current, nil
+		case appv1.ModificationRequestPhasePendingUser, appv1.ModificationRequestPhasePendingAuthority:
+		default:
+			return nil, modFail(403, "the request was not approved: %s", current.Status.Phase)
+		}
+		select {
+		case <-wake:
+		case <-ticker.C:
+		case <-wait.Done():
+		}
+	}
+	// A disconnected caller cannot resume. Close the pending record, including
+	// the race where the last approval was recorded while the caller left.
+	cleanup, end := context.WithTimeout(context.Background(), 5*time.Second)
+	defer end()
+	_, _, closeErr := mutateModificationRequest(cleanup, owner, s.Namespace, name, func(r *appv1.ModificationRequest) (bool, error) {
+		if r.UID != req.UID || isTerminalModificationPhase(r.Status.Phase) {
+			return false, fmt.Errorf("request already closed")
+		}
+		if expireModificationIfDue(r) {
+			return false, nil
+		}
+		if r.Status.Phase == appv1.ModificationRequestPhaseExecuting {
+			now := metav1.Now()
+			r.Status.Execution.Message = "the original call stopped before execution"
+			r.Status.Execution.FinishedAt = &now
+			r.Status.Execution.Outcome = appv1.ModificationExecutionOutcomeFailed
+			r.Status.Phase = appv1.ModificationRequestPhaseFailed
+		} else {
+			r.Status.Phase = appv1.ModificationRequestPhaseCancelled
+		}
+		r.Status.Message = "the original call stopped before execution"
+		return false, nil
+	})
+	if closeErr != nil {
+		clog.Warn("closing %s: %v", name, closeErr)
+	}
+	requestregistry.Notify(name)
+	return nil, modFail(408, "approval wait stopped: %v", err)
+}
+
+func finishCall(c *gin.Context, r *appv1.ModificationRequest) {
+	result := modificationExecutionResult{AttemptUID: r.Status.Execution.AttemptUID, Phase: appv1.ModificationRequestPhaseFailed, Outcome: appv1.ModificationExecutionOutcomeFailed, Message: "the approved call did not complete"}
+	if c.Writer.Written() && c.Writer.Status() == http.StatusOK {
+		result.Phase = appv1.ModificationRequestPhaseApplied
+		result.Outcome = appv1.ModificationExecutionOutcomeApplied
+		result.Message = "the approved call completed"
+	}
+	if _, err := finishModificationExecution(r, result); err != nil {
+		clog.Warn("recording %s execution: %v", r.Name, err)
+	}
+	requestregistry.Notify(r.Name)
 }

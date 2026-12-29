@@ -103,19 +103,6 @@ func claim(request *appv1.ModificationRequest, executor string) {
 	}
 }
 
-// validSessionApproval is the embedded policy a session carries. Only this
-// policy may list default-approved members; administrator guardrails cannot.
-func validSessionApproval() *appv1.SessionModificationApproval {
-	return &appv1.SessionModificationApproval{
-		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{
-			{
-				Cluster: "member-a", Namespace: "shop", Kind: "Deployment", Name: "web", UID: "target-uid",
-				Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
-			},
-		},
-	}
-}
-
 // autoApproveRequest turns a pending request into the initial status a
 // session's embedded policy writes: Executing with the single execution claim
 // owned by the session owner and no human decisions. The recorded policy
@@ -896,5 +883,21 @@ func TestValidateModificationApprovalPolicy(t *testing.T) {
 	projectMissingKey := &appv1.ModificationApprovalPolicy{Spec: appv1.ModificationApprovalPolicySpec{Scope: appv1.ModificationPolicyScopeProject}}
 	if err := ValidateModificationApprovalPolicy(projectMissingKey); err == nil {
 		t.Fatal("a project guardrail with no project must be refused")
+	}
+}
+
+func TestDirectPreviewBindsArguments(t *testing.T) {
+	r := validModificationRequest(appv1.EnvironmentDev, 1)
+	s := &r.Spec
+	s.Target.APIVersion, s.Target.Kind = "v1", "Pod"
+	s.Operation = appv1.ModificationOperation{Tool: appv1.ToolPodExec, Version: modification.ToolVersion}
+	s.Preview = appv1.ModificationPreview{Summary: "pod_exec Pod shop/web", Impact: s.ArgsDigest}
+	s.RequestDigest, _ = modification.RequestDigest(r.Name, s.Target, s.Operation, s.Preview, nil)
+	if err := ValidateModificationRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	s.ArgsDigest = "other"
+	if ValidateModificationRequest(r) == nil {
+		t.Fatal("changed arguments accepted")
 	}
 }

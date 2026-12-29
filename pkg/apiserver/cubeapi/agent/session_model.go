@@ -36,6 +36,7 @@ import (
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
@@ -217,6 +218,9 @@ func validateSessionApprovalShape(approval *appv1.SessionApproval) error {
 	}
 	if approval.DefaultAction != "" && !validSessionApprovalAction(approval.DefaultAction) {
 		return fmt.Errorf("the approval default action %q is not Auto, Manual, ChangeRequest or Deny", approval.DefaultAction)
+	}
+	if err := modification.ValidateDecisionTimeout(approval.DecisionTimeout); err != nil {
+		return err
 	}
 	kindSeen := make(map[string]appv1.ApprovalAction, len(approval.KindRules))
 	for i, rule := range approval.KindRules {

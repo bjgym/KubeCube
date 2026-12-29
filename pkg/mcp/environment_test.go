@@ -318,6 +318,14 @@ func TestEnvironmentWriteToolsAreNotFiledAsReads(t *testing.T) {
 		if tiers[name] != TierRead {
 			t.Errorf("%s is tier %q, want %q: it only observes the environment", name, tiers[name], TierRead)
 		}
+		if EnvironmentToolWritesState(name) {
+			t.Errorf("%s is reported as a state write by the exported gate", name)
+		}
+	}
+	for name := range writes {
+		if !EnvironmentToolWritesState(name) {
+			t.Errorf("%s is not reported as a state write by the exported gate", name)
+		}
 	}
 
 	// The complete catalogue has to carry the same classification, because

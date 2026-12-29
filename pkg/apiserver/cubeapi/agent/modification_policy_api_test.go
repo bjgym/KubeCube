@@ -264,13 +264,7 @@ func TestModificationPolicyCRUD(t *testing.T) {
 // collection and the session-embedded policy are separate surfaces: creating
 // and deleting a guardrail leaves an existing session's embedded policy intact.
 func TestModificationPolicyCRUDLeavesTheSessionUntouched(t *testing.T) {
-	approval := &appv1.SessionModificationApproval{
-		AllowedTools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
-		DefaultApprovedMembers: []appv1.ModificationDefaultApproval{{
-			Cluster: testCluster, Namespace: modTestNamespace, Kind: "Deployment", Name: "web",
-			UID: modTestTargetUID, Tools: []appv1.ToolName{appv1.ToolRequestScaleWorkload},
-		}},
-	}
+	approval := modTestResourceApproval(appv1.ApprovalActionAuto, "web", modTestTargetUID, appv1.ApprovalOperationScale)
 	_, session := modTestPlatformWithApproval(t, appv1.EnvironmentDev,
 		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), approval, nil, nil)
 	human := newManualRouter()
@@ -286,17 +280,17 @@ func TestModificationPolicyCRUDLeavesTheSessionUntouched(t *testing.T) {
 		t.Fatalf("decoding guardrail: %v", err)
 	}
 	stored := modTestStoredSession(t, session.Name)
-	if stored.Spec.ModificationApproval == nil || len(stored.Spec.ModificationApproval.DefaultApprovedMembers) != 1 ||
-		stored.Spec.ModificationApproval.DefaultApprovedMembers[0].UID != modTestTargetUID {
-		t.Fatalf("creating a guardrail changed the session policy: %+v", stored.Spec.ModificationApproval)
+	if stored.Spec.Approval == nil || len(stored.Spec.Approval.ResourceRules) != 1 ||
+		stored.Spec.Approval.ResourceRules[0].UID != modTestTargetUID {
+		t.Fatalf("creating a guardrail changed the session policy: %+v", stored.Spec.Approval)
 	}
 	if got := perform(human, http.MethodDelete, policyPath+"/"+guardrail.Name, "bob", nil); got.Code != http.StatusOK {
 		t.Fatalf("bob delete tenant guardrail = %d: %s", got.Code, got.Body.String())
 	}
 	stored = modTestStoredSession(t, session.Name)
-	if stored.Spec.ModificationApproval == nil || len(stored.Spec.ModificationApproval.DefaultApprovedMembers) != 1 ||
-		stored.Spec.ModificationApproval.DefaultApprovedMembers[0].UID != modTestTargetUID {
-		t.Fatalf("deleting a guardrail changed the session policy: %+v", stored.Spec.ModificationApproval)
+	if stored.Spec.Approval == nil || len(stored.Spec.Approval.ResourceRules) != 1 ||
+		stored.Spec.Approval.ResourceRules[0].UID != modTestTargetUID {
+		t.Fatalf("deleting a guardrail changed the session policy: %+v", stored.Spec.Approval)
 	}
 	// The guardrail namespace never held a session policy object.
 	var policies appv1.ModificationApprovalPolicyList

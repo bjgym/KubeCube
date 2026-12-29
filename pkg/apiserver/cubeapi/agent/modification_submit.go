@@ -297,8 +297,8 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	tenantRequest := tenantDeploymentTool(&session, tool)
-	if !tenantRequest && (!session.WantsSandbox() || tool == appv1.ToolRequestCreateDeployment) {
-		fail(c, http.StatusForbidden, "this modification requires a sandbox session or a tenant Deployment request")
+	if !tenantRequest && (!session.WantsSandbox() && !explicitGroupRequestSession(&session) || tool == appv1.ToolRequestCreateDeployment) {
+		fail(c, http.StatusForbidden, "this modification requires a sandbox session, an explicit resource-group session with the Kubernetes capability, or a tenant Deployment request")
 		return
 	}
 	if !sessionHasTool(session, tool) {
@@ -402,7 +402,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	owner := session.Spec.Owner.User
-	resolution := modification.ResolvePolicies(policies, modification.SessionPolicyOf(&session), modification.PolicyMatch{
+	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
 		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(tool, resolution) {
@@ -447,6 +447,8 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "the target object has no UID or resourceVersion, so it cannot be pinned")
 		return
 	}
+	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
+	status := initialModificationStatus(time.Now(), &session, owner, environment, resolution)
 	approvalDecision, err := DecideSessionModification(ctx, &session, requestImpact(tool, target, object))
 	if err != nil {
 		// The decision itself could not be reached (a scope, RBAC or policy read
@@ -459,25 +461,34 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 	var autoMatch *defaultApprovalMatch
 	switch approvalDecision.Action {
 	case appv1.ApprovalActionDeny:
-		if !resolution.Reject {
-			stage := "session-approval"
-			if approvalDecision.Source == "default-approval" {
-				stage = "default-approval"
-			}
-			// A scope, selection or group guard short-circuits before any rule
-			// resolves: it created no request and has no creation record, so the
-			// chain must not claim one. Only a rule or standing grant that
-			// actually resolved against this submission attaches refusal details.
-			if !modificationPreDecisionRefusal(approvalDecision.Source) {
-				c = audit.SetChain(c, audit.Chain{Details: modificationRefusalDetails(c, &session, owner, tool, stage, approvalDecision.Reason)})
-			}
-			status := approvalDecision.Status
-			if status == 0 {
-				status = http.StatusForbidden
-			}
-			fail(c, status, "%s", approvalDecision.Reason)
-			return
+		if resolution.Reject && resolution.RejectedBy != nil && approvalDecision.Source == "default" {
+			// The inherited administrator default is Reject and no session rule
+			// above it decided otherwise, so the refusal is the original
+			// rejected-by-policy record: it is persisted, not leaked as pending.
+			status.Phase = appv1.ModificationRequestPhaseRejected
+			status.RejectedByPolicy = resolution.RejectedBy
+			status.Message = fmt.Sprintf("rejected by modification approval policy %s/%s", resolution.RejectedBy.Namespace, resolution.RejectedBy.Name)
+			autoMatch = nil
+			break
 		}
+		// The shared decision is the only authority on a refusal: it resolves
+		// the session's own rules above the inherited administrator default. A
+		// refusal from a scope, selection or group guard short-circuits before
+		// any rule resolves; only a rule or standing grant that actually
+		// resolved against this submission attaches refusal details.
+		stage := "session-approval"
+		if approvalDecision.Source == "default-approval" {
+			stage = "default-approval"
+		}
+		if !modificationPreDecisionRefusal(approvalDecision.Source) {
+			c = audit.SetChain(c, audit.Chain{Details: modificationRefusalDetails(c, &session, owner, tool, stage, approvalDecision.Reason)})
+		}
+		refusalStatus := approvalDecision.Status
+		if refusalStatus == 0 {
+			refusalStatus = http.StatusForbidden
+		}
+		fail(c, refusalStatus, "%s", approvalDecision.Reason)
+		return
 	case appv1.ApprovalActionChangeRequest:
 		fail(c, http.StatusConflict, "%s; submit a change request instead", approvalDecision.Reason)
 		return
@@ -486,14 +497,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		if autoMatch == nil {
 			autoMatch = &defaultApprovalMatch{
 				Policy: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
-				Member: appv1.ModificationDefaultApproval{
-					Cluster:   target.Cluster,
-					Namespace: target.Namespace,
-					Kind:      target.Kind,
-					Name:      target.Name,
-					UID:       target.UID,
-					Tools:     []appv1.ToolName{tool},
-				},
+				Member: target,
 			}
 		}
 	}
@@ -507,8 +511,6 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return
 	}
-	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
-	status := initialModificationStatus(time.Now(), &session, owner, environment, resolution, sub.RequestedTimeout)
 
 	// The snapshot ConfigMap is created before the request because its UID is
 	// part of the immutable preview and therefore of the request digest. An
@@ -638,13 +640,20 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 // initialModificationStatus builds the one status the API writes immediately
 // after creating the record. The base time lets a retry that completes an
 // empty-status record keep a deadline derived from when the record was filed.
-func initialModificationStatus(base time.Time, session *appv1.AgentSession, owner string, environment appv1.Environment, resolution modification.PolicyResolution, requested *metav1.Duration) appv1.ModificationRequestStatus {
+// The deadline comes from the session's explicit approval decision timeout, then
+// the guardrail window, then the platform default; the submission's own
+// requestedTimeout no longer influences it.
+//
+// A rejection is not stamped here: an administrator default action is inherited
+// below the session's own rules, so only the shared decision knows whether this
+// submission is refused. The status starts pending and the decision rewrites it.
+func initialModificationStatus(base time.Time, session *appv1.AgentSession, owner string, environment appv1.Environment, resolution modification.PolicyResolution) appv1.ModificationRequestStatus {
 	required := resourcegroup.ModificationApprovalFor(environment).Approvers
 	if base.IsZero() {
 		base = time.Now()
 	}
-	deadline := metav1.NewTime(modification.EffectiveDeadline(base, requested, resolution))
-	status := appv1.ModificationRequestStatus{
+	deadline := metav1.NewTime(modification.EffectiveDeadline(base, modification.SessionDecisionTimeout(session), resolution))
+	return appv1.ModificationRequestStatus{
 		Phase:                      appv1.ModificationRequestPhasePendingUser,
 		Owner:                      owner,
 		Environment:                environment,
@@ -653,12 +662,6 @@ func initialModificationStatus(base time.Time, session *appv1.AgentSession, owne
 		Policies:                   resolution.Policies,
 		ApprovalSnapshot:           modificationApprovalSnapshot(session, environment, required, resolution, base),
 	}
-	if resolution.Reject && resolution.RejectedBy != nil {
-		status.Phase = appv1.ModificationRequestPhaseRejected
-		status.RejectedByPolicy = resolution.RejectedBy
-		status.Message = fmt.Sprintf("rejected by modification approval policy %s/%s", resolution.RejectedBy.Namespace, resolution.RejectedBy.Name)
-	}
-	return status
 }
 
 // reconcileExistingModification answers a retry from the deterministic record.
@@ -695,57 +698,57 @@ func initializeUninitializedModification(ctx context.Context, cli mgrclient.Clie
 		return nil, &modificationFailure{code: http.StatusInternalServerError, message: err.Error()}
 	}
 	owner := session.Spec.Owner.User
-	resolution := modification.ResolvePolicies(policies, modification.SessionPolicyOf(session), modification.PolicyMatch{
+	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{
 		Owner: owner, SessionUID: string(session.UID), Tenant: targetScope.Tenant, Project: targetScope.Project,
 	})
 	if !modification.AllowedTool(typeName, resolution) {
 		return nil, modFail(http.StatusForbidden, "the tool %s is not allowed by the applicable modification approval policy", typeName)
 	}
 	environment := modificationEnvironment(ctx, target.Cluster, target.Namespace, targetNS.Labels, targetScope)
-	status := initialModificationStatus(existing.CreationTimestamp.Time, session, owner, environment, resolution, existing.Spec.RequestedTimeout)
+	status := initialModificationStatus(existing.CreationTimestamp.Time, session, owner, environment, resolution)
 	if status.ApprovalSnapshot != nil {
 		status.ApprovalSnapshot.Digest = existing.Spec.RequestDigest
 	}
-	if !resolution.Reject {
-		if tenantDeploymentTool(session, typeName) {
-			if err := checkTenantDeploymentScope(ctx, session, target); err != nil {
-				return nil, err
-			}
-		}
-		targetObject, err := resolveRequestObject(ctx, operation, &target, targetNS.UID)
-		if err != nil {
-			return nil, modFail(http.StatusConflict, "reading the target before initializing the request: %s", err.Error())
-		}
-		approvalDecision, err := DecideSessionModification(ctx, session, requestImpact(typeName, target, targetObject))
-		if err != nil {
+	if tenantDeploymentTool(session, typeName) {
+		if err := checkTenantDeploymentScope(ctx, session, target); err != nil {
 			return nil, err
 		}
-		switch approvalDecision.Action {
-		case appv1.ApprovalActionDeny:
-			status := approvalDecision.Status
-			if status == 0 {
-				status = http.StatusForbidden
-			}
-			return nil, modFail(status, "%s", approvalDecision.Reason)
-		case appv1.ApprovalActionChangeRequest:
-			return nil, modFail(http.StatusConflict, "%s; submit a change request instead", approvalDecision.Reason)
-		case appv1.ApprovalActionAuto:
-			autoMatch := approvalDecision.DefaultApproval
-			if autoMatch == nil {
-				autoMatch = &defaultApprovalMatch{
-					Policy: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
-					Member: appv1.ModificationDefaultApproval{
-						Cluster:   target.Cluster,
-						Namespace: target.Namespace,
-						Kind:      target.Kind,
-						Name:      target.Name,
-						UID:       target.UID,
-						Tools:     []appv1.ToolName{typeName},
-					},
-				}
-			}
-			applyDefaultApprovalStatus(&status, autoMatch, typeName, owner, existing.Spec.RequestDigest, metav1.NewTime(time.Now()))
+	}
+	targetObject, err := resolveRequestObject(ctx, operation, &target, targetNS.UID)
+	if err != nil {
+		return nil, modFail(http.StatusConflict, "reading the target before initializing the request: %s", err.Error())
+	}
+	approvalDecision, err := DecideSessionModification(ctx, session, requestImpact(typeName, target, targetObject))
+	if err != nil {
+		return nil, err
+	}
+	switch approvalDecision.Action {
+	case appv1.ApprovalActionDeny:
+		if resolution.Reject && resolution.RejectedBy != nil && approvalDecision.Source == "default" {
+			// The inherited administrator default refuses this recorded
+			// submission: complete the record as rejected rather than leaving
+			// it pending or refusing to initialize it.
+			status.Phase = appv1.ModificationRequestPhaseRejected
+			status.RejectedByPolicy = resolution.RejectedBy
+			status.Message = fmt.Sprintf("rejected by modification approval policy %s/%s", resolution.RejectedBy.Namespace, resolution.RejectedBy.Name)
+			break
 		}
+		status := approvalDecision.Status
+		if status == 0 {
+			status = http.StatusForbidden
+		}
+		return nil, modFail(status, "%s", approvalDecision.Reason)
+	case appv1.ApprovalActionChangeRequest:
+		return nil, modFail(http.StatusConflict, "%s; submit a change request instead", approvalDecision.Reason)
+	case appv1.ApprovalActionAuto:
+		autoMatch := approvalDecision.DefaultApproval
+		if autoMatch == nil {
+			autoMatch = &defaultApprovalMatch{
+				Policy: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: string(session.UID)},
+				Member: target,
+			}
+		}
+		applyDefaultApprovalStatus(&status, autoMatch, typeName, owner, existing.Spec.RequestDigest, metav1.NewTime(time.Now()))
 	}
 
 	var initialized *appv1.ModificationRequest

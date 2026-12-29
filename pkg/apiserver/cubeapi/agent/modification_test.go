@@ -187,6 +187,43 @@ func modTestDeploymentIn(namespace, name string, replicas int32) *appsv1.Deploym
 	}
 }
 
+func modTestApprovalSessionRef() appv1.ObjectRef {
+	return appv1.ObjectRef{Namespace: modTestNamespace, Name: "sess-1", UID: modTestSessionUID}
+}
+
+func modTestResourceRule(action appv1.ApprovalAction, name, uid string, operations ...appv1.ApprovalOperation) appv1.ResourceApprovalRule {
+	return appv1.ResourceApprovalRule{
+		Cluster: testCluster, APIVersion: "apps/v1", Kind: "Deployment", Namespace: modTestNamespace,
+		Name: name, UID: uid, Operations: operations, Action: action,
+	}
+}
+
+func modTestResourceApproval(action appv1.ApprovalAction, name, uid string, operations ...appv1.ApprovalOperation) *appv1.SessionApproval {
+	return &appv1.SessionApproval{ResourceRules: []appv1.ResourceApprovalRule{
+		modTestResourceRule(action, name, uid, operations...),
+	}}
+}
+
+// modTestSetSessionApproval updates the stored session and the in-memory
+// object the agent middleware carries, mirroring an owner's edit of a live
+// session's spec.approval.
+func modTestSetSessionApproval(t *testing.T, session *appv1.AgentSession, approval *appv1.SessionApproval) {
+	t.Helper()
+	session.Spec.Approval = approval
+	cli, err := pivot()
+	if err != nil {
+		t.Fatalf("pivot: %v", err)
+	}
+	stored := &appv1.AgentSession{}
+	if err := cli.Direct().Get(context.Background(), clientKey(session.Namespace, session.Name), stored); err != nil {
+		t.Fatalf("reading seeded session: %v", err)
+	}
+	stored.Spec.Approval = approval
+	if err := cli.Direct().Update(context.Background(), stored); err != nil {
+		t.Fatalf("updating seeded session approval: %v", err)
+	}
+}
+
 func modTestPlatform(t *testing.T, environment appv1.Environment, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
 	return modTestPlatformWithTarget(t, environment, modTestDeploymentIn(modTestNamespace, "web", 2), extraPivot, extraMember)
@@ -201,12 +238,12 @@ func modTestPlatformWithTarget(t *testing.T, environment appv1.Environment, targ
 }
 
 // modTestPlatformWithApproval seeds a ready sandbox session carrying the given
-// embedded modification-approval policy. There is no standalone session policy
-// object: the policy travels with the session.
-func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, approval *appv1.SessionModificationApproval, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
+// spec.approval rules. There is no standalone session policy object: the rules
+// travel with the session.
+func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, approval *appv1.SessionApproval, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
 	session := modTestSession()
-	session.Spec.ModificationApproval = approval
+	session.Spec.Approval = approval
 	return modTestPlatformWithSession(t, environment, target, session, extraPivot, extraMember)
 }
 
@@ -824,6 +861,88 @@ func TestModificationSubmissionRefusesKindTheGroupDenies(t *testing.T) {
 	}
 }
 
+// A session that turned the sandbox off but states its own resource-group scope
+// and holds the Kubernetes capability may still submit a typed modification. The
+// scope alone does not authorize the object: the target must really be a declared
+// member of that group, which is what refuses an outside object.
+func TestExplicitGroupSessionWithoutSandboxSubmitsOnlyGroupMembers(t *testing.T) {
+	session := modTestSession()
+	session.Spec.Mode = appv1.SessionModeReadOnly
+	session.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
+	session.Spec.Scope = &appv1.SessionScope{
+		Kind: appv1.SessionScopeKindResourceGroup,
+		Ref:  appv1.ScopeRef{Name: testGroupName, UID: testGroupUID, Cluster: testCluster, Namespace: modTestNamespace},
+	}
+	_, session = modTestPlatformWithSession(t, appv1.EnvironmentDev,
+		modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, nil,
+		[]client.Object{modTestDeploymentIn(modTestNamespace, "stranger", 1)})
+	withModificationRBAC(t, func(string, string, string, string) bool { return true })
+
+	submitted := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale, scaleBody("explicit-group-ok", 3))
+	if submitted.Code != http.StatusAccepted {
+		t.Fatalf("explicit group submission = %d, want 202: %s", submitted.Code, submitted.Body.String())
+	}
+
+	// The same session scope pointed at an object the group does not declare is
+	// refused before any rule resolves.
+	outside := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale,
+		fmt.Sprintf(`{"namespace":%q,"apiVersion":"apps/v1","kind":"Deployment","name":"stranger","replicas":2,"reason":"outside the group","idempotencyKey":"explicit-group-outside"}`, modTestNamespace))
+	if outside.Code != http.StatusForbidden {
+		t.Fatalf("outside-group submission = %d, want 403: %s", outside.Code, outside.Body.String())
+	}
+}
+
+// The decision window belongs to the session's approval configuration. An
+// explicit session decisionTimeout governs the deadline, an administrator
+// guardrail window is inherited as written (not clipped to the platform
+// default), and the submission's own requestedTimeout no longer moves it.
+func TestModificationDeadlineFollowsSessionDecisionTimeout(t *testing.T) {
+	platform := &appv1.ModificationApprovalPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "map-platform-window", Namespace: "kubecube-system"},
+		Spec: appv1.ModificationApprovalPolicySpec{
+			Scope:           appv1.ModificationPolicyScopePlatform,
+			DecisionTimeout: &metav1.Duration{Duration: 30 * time.Minute},
+		},
+	}
+	cases := []struct {
+		name     string
+		approval *appv1.SessionApproval
+		policy   []client.Object
+		want     time.Duration
+	}{
+		{"inherits the administrator window", nil, []client.Object{platform}, 30 * time.Minute},
+		{"explicit session window", &appv1.SessionApproval{DecisionTimeout: &metav1.Duration{Duration: 20 * time.Minute}}, nil, 20 * time.Minute},
+		{"platform default", nil, nil, 15 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := modTestSession()
+			session.Spec.Approval = tc.approval
+			_, session = modTestPlatformWithSession(t, appv1.EnvironmentDev,
+				modTestDeploymentIn(modTestNamespace, "web", 2), session, tc.policy, nil)
+			withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+				return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
+			})
+			started := time.Now()
+			body := fmt.Sprintf(`{"namespace":%q,"apiVersion":"apps/v1","kind":"Deployment","name":"web","replicas":3,
+				"reason":"capacity for a release","requestedTimeout":"2m","idempotencyKey":"deadline-window"}`,
+				modTestNamespace)
+			submitted := submitModification(t, newModificationAgentRouter(session), agentapi.ModificationActionScale, body)
+			if submitted.Code != http.StatusAccepted {
+				t.Fatalf("submit = %d, want 202: %s", submitted.Code, submitted.Body.String())
+			}
+			request := getModification(t, session.Namespace, decodeReceipt(t, submitted).RequestID)
+			if request.Status.DecisionDeadline == nil {
+				t.Fatal("the request carries no decision deadline")
+			}
+			window := request.Status.DecisionDeadline.Time.Sub(started)
+			if window < tc.want-time.Minute || window > tc.want+time.Minute {
+				t.Fatalf("decision window = %s, want %s", window, tc.want)
+			}
+		})
+	}
+}
+
 func TestClassifyModificationExecution(t *testing.T) {
 	base := modificationExecutionResult{AttemptUID: "a1"}
 	applied := classifyModificationExecution(base, "alice", nil)
@@ -833,5 +952,59 @@ func TestClassifyModificationExecution(t *testing.T) {
 	refused := classifyModificationExecution(base, "alice", fmt.Errorf("forbidden"))
 	if refused.Outcome != appv1.ModificationExecutionOutcomeUnknown {
 		t.Fatalf("plain error should be unknown, got %+v", refused)
+	}
+}
+
+// The approval handler can claim the call but only its original goroutine can
+// run it. A duplicate consent must never reach the workload executor.
+func TestDirectCallUsesExistingConsent(t *testing.T) {
+	rec, s := modTestPlatform(t, appv1.EnvironmentDev, nil, nil)
+	withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
+		return user == "alice" && verb == "create" && resource == "pods"
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/", nil).WithContext(ctx)
+	impact := ModificationImpact{Cluster: testCluster, APIVersion: "v1", Kind: "Pod", Name: "web", Namespace: s.Namespace, UID: "pod-uid", Tool: appv1.ToolPodExec, Operation: appv1.ApprovalOperationExec, Exists: true}
+	done := make(chan error, 1)
+	go func() {
+		r, err := waitForCall(c, s, impact, "42", []string{"private-argument"}, &SessionModificationDecision{})
+		if err == nil {
+			c.String(200, "ok")
+			finishCall(c, r)
+		}
+		done <- err
+	}()
+	var req *appv1.ModificationRequest
+	for req == nil {
+		select {
+		case err := <-done:
+			t.Fatalf("returned before approval: %v", err)
+		case <-ctx.Done():
+			t.Fatal("missing approval")
+		case <-time.After(10 * time.Millisecond):
+		}
+		for _, v := range listModifications(t, "alice") {
+			if v.Request.Status.Phase == appv1.ModificationRequestPhasePendingUser {
+				req = v.Request
+			}
+		}
+	}
+	raw, _ := json.Marshal(req)
+	if strings.Contains(string(raw), "private-argument") {
+		t.Fatal("raw argument persisted")
+	}
+	for _, want := range []int{200, 409} {
+		r := perform(newManualRouter(), http.MethodPost, modificationPath(req.Name, "consent"), "alice", []byte(`{"decision":"approve"}`))
+		if r.Code != want {
+			t.Fatalf("consent: %d %s", r.Code, r.Body)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.calls) != 0 || getModification(t, s.Namespace, req.Name).Status.Phase != appv1.ModificationRequestPhaseApplied {
+		t.Fatal("the original handler did not exclusively finish the call")
 	}
 }

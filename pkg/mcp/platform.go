@@ -41,6 +41,8 @@ import (
 	"time"
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
+	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 )
 
@@ -260,6 +262,11 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 	timeout, limit := defaultPlatformTimeout, maxPlatformAnswerBytes
 	if strings.HasPrefix(path, agentapi.Prefix+environmentToolPathPrefix) {
 		timeout, limit = environmentPlatformTimeout, maxEnvironmentAnswerBytes
+	}
+	// Direct calls wait for the decision before starting their execution timeout.
+	endpoint, _, _ := strings.Cut(path, "?")
+	if method == http.MethodPost && (strings.HasSuffix(endpoint, "/exec") || modification.IsDirectTool(appv1.ToolName(strings.TrimPrefix(endpoint, agentapi.Prefix+environmentToolPathPrefix)))) {
+		timeout = modification.MaxDecisionTimeout + 11*time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
