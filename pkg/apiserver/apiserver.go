@@ -218,6 +218,7 @@ func (s *APIServer) Initialize() error {
 }
 
 func (s *APIServer) Run(stop <-chan struct{}) {
+	go platformmcp.CleanExpiredHandoffs(stop)
 	go func() {
 		var err error
 

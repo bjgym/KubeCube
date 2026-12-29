@@ -63,10 +63,6 @@ var (
 	changeRequestsAccess       = rbacTarget{group: "app.kubecube.io", version: "v1", resource: "changerequests"}
 	agentPermissionsAccess     = rbacTarget{group: "app.kubecube.io", version: "v1", resource: "agentpermissions"}
 	resourceGroupMembersAccess = rbacTarget{group: "app.kubecube.io", version: "v1", resource: "resourcegroups", subresource: "members"}
-	permissionRequestStatus    = rbacTarget{group: "app.kubecube.io", version: "v1", resource: "permissionrequests", subresource: "status"}
-	changeRequestStatus        = rbacTarget{group: "app.kubecube.io", version: "v1", resource: "changerequests", subresource: "status"}
-	resourceQuotasAccess       = rbacTarget{group: "", version: "v1", resource: "resourcequotas"}
-	cubeResourceQuotasAccess   = rbacTarget{group: "quota.kubecube.io", version: "v1", resource: "cuberesourcequotas"}
 )
 
 func defaultTools(h *Handler) []Tool {
@@ -148,6 +144,7 @@ func defaultTools(h *Handler) []Tool {
 			InputSchema: objectSchema(map[string]interface{}{
 				"namespace": stringProp("Namespace of the resource group."),
 				"name":      stringProp("Resource group name."),
+				"cluster":   stringProp("Optional cluster name."),
 			}, "namespace", "name"),
 			ReadOnly:   true,
 			Handler:    h.toolGetResourceGroup,
@@ -160,6 +157,7 @@ func defaultTools(h *Handler) []Tool {
 			InputSchema: objectSchema(map[string]interface{}{
 				"namespace": stringProp("Optional namespace."),
 				"group":     stringProp("Optional resource group name."),
+				"cluster":   stringProp("Optional cluster name."),
 			}),
 			ReadOnly:   true,
 			Handler:    h.toolListAgentSessions,
@@ -172,6 +170,7 @@ func defaultTools(h *Handler) []Tool {
 			InputSchema: objectSchema(map[string]interface{}{
 				"namespace": stringProp("Namespace of the session."),
 				"name":      stringProp("Session name."),
+				"cluster":   stringProp("Optional cluster name."),
 			}, "namespace", "name"),
 			ReadOnly:   true,
 			Handler:    h.toolGetAgentSession,
@@ -276,22 +275,9 @@ func defaultTools(h *Handler) []Tool {
 			Navigation: navAudit,
 		},
 		{
-			Name:        "prefill_console_form",
-			Title:       "预填控制台表单",
-			Description: "Prepare a console form deep link with prefill. It never submits or mutates anything; the human completes the existing RBAC-protected form. Assistant calls receive navigation, external calls receive the structured confirmation only.",
-			InputSchema: objectSchema(map[string]interface{}{
-				"path":    stringProp("Internal console path beginning with /control/, /platform/ or /settings/."),
-				"label":   stringProp("Optional destination label."),
-				"prefill": objectProp("Optional form prefill values."),
-			}, "path"),
-			ReadOnly:   true,
-			Handler:    h.toolPrefillConsoleForm,
-			Navigation: navConfirmation,
-		},
-		{
 			Name:        "prepare_resource_group",
 			Title:       "准备资源组操作",
-			Description: "Prepare a resource group create/update form deep link. It validates RBAC and returns a human confirmation object; it never creates or updates the group. The human submits the existing console form.",
+			Description: "Prepare a resource group create/update form draft. It validates RBAC and returns a draft for human review; it never creates or updates the group. The human submits the existing console form.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"action":      stringProp("create or update."),
 				"cluster":     stringProp("Cluster the group belongs to."),
@@ -307,7 +293,7 @@ func defaultTools(h *Handler) []Tool {
 		{
 			Name:        "prepare_resource_group_member",
 			Title:       "准备资源组成员操作",
-			Description: "Prepare a declare/release member form deep link. It validates resourcegroups/members RBAC and returns a human confirmation object; it never labels or unlabels an object.",
+			Description: "Prepare a declare/release member form draft. It validates resourcegroups/members RBAC and returns a draft for human review; it never labels or unlabels an object.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"action":     stringProp("declare or release."),
 				"cluster":    stringProp("Cluster the group belongs to."),
@@ -316,7 +302,7 @@ func defaultTools(h *Handler) []Tool {
 				"apiVersion": stringProp("Member apiVersion."),
 				"kind":       stringProp("Member kind."),
 				"name":       stringProp("Member name."),
-			}, "action", "namespace", "group"),
+			}, "action", "namespace", "group", "kind", "name", "apiVersion"),
 			ReadOnly:   true,
 			Handler:    h.toolPrepareResourceGroupMember,
 			Navigation: navConfirmation,
@@ -324,13 +310,13 @@ func defaultTools(h *Handler) []Tool {
 		{
 			Name:        "prepare_agent_session",
 			Title:       "准备资源会话操作",
-			Description: "Prepare a create/revoke session form deep link. It validates agentsessions RBAC and returns a human confirmation object; it never creates, revokes or issues a session token.",
+			Description: "Prepare a create/revoke session form draft. It validates agentsessions RBAC against the resource group or the named session and returns a draft for human review; it never creates, revokes or issues a session token.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"action":    stringProp("create or revoke."),
 				"cluster":   stringProp("Cluster of the resource group."),
 				"namespace": stringProp("Namespace of the resource group."),
 				"group":     stringProp("Resource group name."),
-				"session":   stringProp("Optional session name."),
+				"session":   stringProp("Session name; required for revoke."),
 				"ttl":       stringProp("Optional lifetime, for example 2h."),
 			}, "action", "namespace", "group"),
 			ReadOnly:   true,
@@ -353,40 +339,13 @@ func defaultTools(h *Handler) []Tool {
 		{
 			Name:        "prepare_platform_user",
 			Title:       "准备平台用户操作",
-			Description: "Prepare a platform user or member management form deep link. It validates users update RBAC and returns a human confirmation object; it never changes a user, binding or password.",
+			Description: "Prepare the platform user creation form draft. It validates users create RBAC and returns a draft for human review; it never changes a user, binding or password.",
 			InputSchema: objectSchema(map[string]interface{}{
 				"username": stringProp("Optional user name to select."),
-				"area":     stringProp("user or member."),
+				"area":     stringProp("Must be user."),
 			}),
 			ReadOnly:   true,
 			Handler:    h.toolPreparePlatformUser,
-			Navigation: navConfirmation,
-		},
-		{
-			Name:        "prepare_platform_quota",
-			Title:       "准备配额操作",
-			Description: "Prepare a tenant/project/namespace quota form deep link. It validates the matching quota RBAC and returns a human confirmation object; it never changes a quota.",
-			InputSchema: objectSchema(map[string]interface{}{
-				"scope":     stringProp("tenant, project or namespace."),
-				"cluster":   stringProp("Cluster for a namespace quota."),
-				"namespace": stringProp("Namespace for a namespace quota."),
-				"tenant":    stringProp("Tenant for a tenant quota."),
-				"project":   stringProp("Project for a project quota."),
-			}, "scope"),
-			ReadOnly:   true,
-			Handler:    h.toolPreparePlatformQuota,
-			Navigation: navConfirmation,
-		},
-		{
-			Name:        "prepare_platform_config",
-			Title:       "准备平台配置操作",
-			Description: "Prepare a platform configuration form deep link. It validates platform configuration RBAC and returns a human confirmation object; it never changes a role, feature or platform setting.",
-			InputSchema: objectSchema(map[string]interface{}{
-				"area":    stringProp("role, bootstrap, tenant, project, user, member, quota, nsquota or audit."),
-				"prefill": objectProp("Optional form prefill values."),
-			}, "area"),
-			ReadOnly:   true,
-			Handler:    h.toolPreparePlatformConfig,
 			Navigation: navConfirmation,
 		},
 		{
@@ -400,7 +359,6 @@ func defaultTools(h *Handler) []Tool {
 				"namespace": stringProp("Optional object namespace."),
 				"name":      stringProp("Optional object name."),
 				"cluster":   stringProp("Optional cluster name."),
-				"prefill":   objectProp("Optional form prefill values."),
 			}, "path"),
 			ReadOnly:      true,
 			AssistantOnly: true,
@@ -1041,22 +999,6 @@ func (h *Handler) toolListAuditRecords(ctx context.Context, call *Call) (interfa
 	return map[string]interface{}{"records": records}, nil
 }
 
-func (h *Handler) toolPrefillConsoleForm(_ context.Context, call *Call) (interface{}, error) {
-	var args struct {
-		Path    string                 `json:"path"`
-		Label   string                 `json:"label"`
-		Prefill map[string]interface{} `json:"prefill"`
-	}
-	if err := call.Decode(&args); err != nil {
-		return nil, err
-	}
-	if err := validateNavigationPath(args.Path); err != nil {
-		return nil, err
-	}
-	return confirmation("open_form", args.Label, args.Path, args.Prefill,
-		"Open the console form and complete it there; this tool does not submit or mutate anything."), nil
-}
-
 func (h *Handler) toolPrepareResourceGroup(ctx context.Context, call *Call) (interface{}, error) {
 	var args struct {
 		Action      string `json:"action"`
@@ -1074,29 +1016,43 @@ func (h *Handler) toolPrepareResourceGroup(ctx context.Context, call *Call) (int
 	if namespace == "" {
 		return nil, &Refusal{Status: http.StatusBadRequest, Message: "namespace is required"}
 	}
-	if action != "create" && action != "update" {
+	actionName := actionResourceGroupCreate
+	if action == "update" {
+		actionName = actionResourceGroupUpdate
+		if name == "" {
+			return nil, &Refusal{Status: http.StatusBadRequest, Message: "name is required for update"}
+		}
+	} else if action != "create" {
 		return nil, &Refusal{Status: http.StatusBadRequest, Message: "action must be create or update"}
 	}
-	if action == "update" && name == "" {
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "name is required for update"}
-	}
 	target := resourceGroupsAccess
-	target.cluster = cluster
 	verb := "create"
-	path := withClusterQuery("/control/agent/resource-groups", cluster)
+	path := "/control/agent/resource-groups?" + url.Values{"cluster": {cluster}, "namespace": {namespace}}.Encode()
+	targetUID := ""
 	if action == "update" {
+		group, err := h.resolveResourceGroupTarget(ctx, call.Identity, cluster, namespace, name)
+		if err != nil {
+			return nil, err
+		}
+		namespace, name, targetUID = group.Namespace, group.Name, group.UID
+		if group.Cluster != "" {
+			cluster = group.Cluster
+		}
 		verb = "patch"
 		path = groupDetailPath(namespace, name, cluster)
 	}
-	if err := h.authorizeConsoleAction(ctx, call.Identity, target, verb, namespace, name); err != nil {
+	target.cluster = cluster
+	if err := h.authorizeConsoleAction(ctx, call.Identity, target, verb, namespace, ""); err != nil {
 		return nil, err
 	}
 	prefill := map[string]interface{}{
 		"action": action, "cluster": cluster, "namespace": namespace, "name": name,
 		"displayName": strings.TrimSpace(args.DisplayName), "description": strings.TrimSpace(args.Description),
 	}
-	return confirmation("resource_group_"+action, "资源组表单", path, prefill,
-		"The resource group form is completed by a human; this tool did not create or change it."), nil
+	result := confirmation(actionName, "资源组表单", path, prefill,
+		"The resource group form is completed by a human; this tool did not create or change it.")
+	result.TargetUID = targetUID
+	return result, nil
 }
 
 func (h *Handler) toolPrepareResourceGroupMember(ctx context.Context, call *Call) (interface{}, error) {
@@ -1118,28 +1074,39 @@ func (h *Handler) toolPrepareResourceGroupMember(ctx context.Context, call *Call
 	if namespace == "" || group == "" {
 		return nil, &Refusal{Status: http.StatusBadRequest, Message: "namespace and group are required"}
 	}
-	if action != "declare" && action != "release" {
+	actionName := actionResourceGroupMemberDeclare
+	verb := "create"
+	if action == "release" {
+		actionName = actionResourceGroupMemberRelease
+		verb = "delete"
+	} else if action != "declare" {
 		return nil, &Refusal{Status: http.StatusBadRequest, Message: "action must be declare or release"}
 	}
-	if kind == "" || name == "" {
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "kind and name identify the member"}
+	if kind == "" || name == "" || strings.TrimSpace(args.APIVersion) == "" {
+		return nil, badDraft("apiVersion, kind and name identify the member")
+	}
+	groupTarget, err := h.resolveResourceGroupTarget(ctx, call.Identity, cluster, namespace, group)
+	if err != nil {
+		return nil, err
+	}
+	namespace, group = groupTarget.Namespace, groupTarget.Name
+	if groupTarget.Cluster != "" {
+		cluster = groupTarget.Cluster
 	}
 	target := resourceGroupMembersAccess
 	target.cluster = cluster
-	verb := "create"
-	if action == "release" {
-		verb = "delete"
-	}
-	if err := h.authorizeConsoleAction(ctx, call.Identity, target, verb, namespace, group); err != nil {
+	if err := h.authorizeConsoleAction(ctx, call.Identity, target, verb, namespace, ""); err != nil {
 		return nil, err
 	}
 	prefill := map[string]interface{}{
 		"action": action, "cluster": cluster, "namespace": namespace, "group": group,
 		"apiVersion": strings.TrimSpace(args.APIVersion), "kind": kind, "name": name,
 	}
-	return confirmation("resource_group_member_"+action, "资源组成员表单",
+	result := confirmation(actionName, "资源组成员表单",
 		groupDetailPath(namespace, group, cluster), prefill,
-		"The member form is completed by a human; this tool did not label or unlabel any object."), nil
+		"The member form is completed by a human; this tool did not label or unlabel any object.")
+	result.TargetUID = groupTarget.UID
+	return result, nil
 }
 
 func (h *Handler) toolPrepareAgentSession(ctx context.Context, call *Call) (interface{}, error) {
@@ -1156,28 +1123,68 @@ func (h *Handler) toolPrepareAgentSession(ctx context.Context, call *Call) (inte
 	}
 	action := strings.ToLower(strings.TrimSpace(args.Action))
 	namespace, group, cluster := strings.TrimSpace(args.Namespace), strings.TrimSpace(args.Group), strings.TrimSpace(args.Cluster)
+	sessionName := strings.TrimSpace(args.Session)
 	if namespace == "" || group == "" {
 		return nil, &Refusal{Status: http.StatusBadRequest, Message: "namespace and group are required"}
 	}
-	if action != "create" && action != "revoke" {
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "action must be create or revoke"}
-	}
-	target := agentSessionsAccess
-	target.cluster = cluster
+	actionName := actionAgentSessionCreate
 	verb := "create"
 	if action == "revoke" {
+		actionName = actionAgentSessionRevoke
 		verb = "delete"
+		if sessionName == "" {
+			return nil, &Refusal{Status: http.StatusBadRequest, Message: "session is required for revoke"}
+		}
+	} else if action != "create" {
+		return nil, &Refusal{Status: http.StatusBadRequest, Message: "action must be create or revoke"}
 	}
-	if err := h.authorizeConsoleAction(ctx, call.Identity, target, verb, namespace, group); err != nil {
+	groupTarget, err := h.resolveResourceGroupTarget(ctx, call.Identity, cluster, namespace, group)
+	if err != nil {
+		return nil, err
+	}
+	namespace, group = groupTarget.Namespace, groupTarget.Name
+	if groupTarget.Cluster != "" {
+		cluster = groupTarget.Cluster
+	}
+	target := agentSessionsAccess
+	authNamespace, authName, targetUID := namespace, sessionName, groupTarget.UID
+	if action == "revoke" {
+		session, err := h.resolveAgentSessionTarget(ctx, call.Identity, cluster, namespace, sessionName)
+		if err != nil {
+			return nil, err
+		}
+		if session.Owner != call.Identity.User || session.Revoked || session.GroupName != group ||
+			(session.GroupUID != "" && session.GroupUID != groupTarget.UID) ||
+			(session.Cluster != "" && cluster != "" && session.Cluster != cluster) {
+			return nil, &Refusal{Status: http.StatusNotFound, Message: "the session does not belong to the named resource group"}
+		}
+		if session.Cluster != "" {
+			cluster = session.Cluster
+		}
+		if session.Namespace != "" {
+			authNamespace = session.Namespace
+		}
+		authName = session.Name
+		sessionName = session.Name
+		targetUID = session.UID
+	}
+	target.cluster = cluster
+	if err := h.authorizeConsoleAction(ctx, call.Identity, target, verb, authNamespace, authName); err != nil {
 		return nil, err
 	}
 	note := "The session form is completed by a human; this tool did not create, revoke or issue a session token."
 	prefill := map[string]interface{}{
 		"action": action, "cluster": cluster, "namespace": namespace, "group": group,
-		"session": strings.TrimSpace(args.Session), "ttl": strings.TrimSpace(args.TTL),
+		"session": sessionName, "ttl": strings.TrimSpace(args.TTL),
 	}
-	return confirmation("agent_session_"+action, "资源会话表单",
-		groupDetailPath(namespace, group, cluster), prefill, note), nil
+	query := url.Values{"cluster": {cluster}, "namespace": {namespace}, "group": {group}, "view": {"group"}}
+	if action == "revoke" {
+		query.Set("session", sessionName)
+		query.Set("sessionUID", targetUID)
+	}
+	result := confirmation(actionName, "资源会话表单", "/control/agent/sessions?"+query.Encode(), prefill, note)
+	result.TargetUID = targetUID
+	return result, nil
 }
 
 func (h *Handler) toolPreparePermissionDecision(ctx context.Context, call *Call) (interface{}, error) {
@@ -1191,34 +1198,19 @@ func (h *Handler) toolPreparePermissionDecision(ctx context.Context, call *Call)
 	}
 	kind := strings.ToLower(strings.TrimSpace(args.Kind))
 	namespace, name := strings.TrimSpace(args.Namespace), strings.TrimSpace(args.Name)
-	if namespace == "" || name == "" {
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "namespace and name are required"}
+	uid, err := h.checkDecision(ctx, call.Identity, kind, namespace, name)
+	if err != nil {
+		return nil, err
 	}
 	query := url.Values{}
 	query.Set("request", namespace+"/"+name)
-	switch kind {
-	case "permission":
-		query.Set("approval", "permission")
-		if err := h.authorize(ctx, call.Identity, permissionRequestStatus, "update", namespace, name); err != nil {
-			return nil, err
-		}
-	case "change":
-		query.Set("approval", "change")
-		if err := h.authorize(ctx, call.Identity, changeRequestStatus, "update", namespace, name); err != nil {
-			return nil, err
-		}
-	case "modification":
-		query.Set("approval", "modification")
-		// Modification request visibility and authority are computed by the
-		// console's own visibility rules, not by a request RBAC item; opening
-		// the page is safe and the human's decision is checked there.
-	default:
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "kind must be permission, change or modification"}
-	}
+	query.Set("approval", kind)
 	prefill := map[string]interface{}{"kind": kind, "namespace": namespace, "name": name}
-	return confirmation("permission_decision", "审批页面",
+	result := confirmation(actionPermissionDecision, "审批页面",
 		"/control/agent/approvals?"+query.Encode(), prefill,
-		"No decision is recorded here; a human reviews and decides in the console."), nil
+		"No decision is recorded here; a human reviews and decides in the console.")
+	result.TargetUID = uid
+	return result, nil
 }
 
 func (h *Handler) toolPreparePlatformUser(ctx context.Context, call *Call) (interface{}, error) {
@@ -1233,91 +1225,15 @@ func (h *Handler) toolPreparePlatformUser(ctx context.Context, call *Call) (inte
 	if area == "" {
 		area = "user"
 	}
-	path := "/platform/user/list"
-	switch area {
-	case "user":
-	case "member":
-		path = "/platform/member"
-	default:
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "area must be user or member"}
+	if area != "user" {
+		return nil, &Refusal{Status: http.StatusBadRequest, Message: "area must be user"}
 	}
-	if err := h.authorizeConsoleAction(ctx, call.Identity, usersAccess, "update", "", ""); err != nil {
+	if err := h.authorizeConsoleAction(ctx, call.Identity, usersAccess, "create", "", ""); err != nil {
 		return nil, err
 	}
 	prefill := map[string]interface{}{"username": strings.TrimSpace(args.Username), "area": area}
-	return confirmation("platform_user", "用户管理", path, prefill,
-		"User and membership forms are completed by a human; this tool did not change a user, binding or password."), nil
-}
-
-func (h *Handler) toolPreparePlatformQuota(ctx context.Context, call *Call) (interface{}, error) {
-	var args struct {
-		Scope     string `json:"scope"`
-		Cluster   string `json:"cluster"`
-		Namespace string `json:"namespace"`
-		Tenant    string `json:"tenant"`
-		Project   string `json:"project"`
-	}
-	if err := call.Decode(&args); err != nil {
-		return nil, err
-	}
-	scope := strings.ToLower(strings.TrimSpace(args.Scope))
-	cluster, namespace := strings.TrimSpace(args.Cluster), strings.TrimSpace(args.Namespace)
-	path := "/platform/quota"
-	switch scope {
-	case "namespace":
-		if cluster == "" || namespace == "" {
-			return nil, &Refusal{Status: http.StatusBadRequest, Message: "a namespace quota needs cluster and namespace"}
-		}
-		target := resourceQuotasAccess
-		target.cluster = cluster
-		if err := h.authorizeConsoleAction(ctx, call.Identity, target, "update", namespace, ""); err != nil {
-			return nil, err
-		}
-		path = "/platform/nsquota"
-	case "tenant", "project":
-		if err := h.authorizeConsoleAction(ctx, call.Identity, cubeResourceQuotasAccess, "update", "", ""); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "scope must be tenant, project or namespace"}
-	}
-	prefill := map[string]interface{}{
-		"scope": scope, "cluster": cluster, "namespace": namespace,
-		"tenant": strings.TrimSpace(args.Tenant), "project": strings.TrimSpace(args.Project),
-	}
-	return confirmation("platform_quota", "配额表单", path, prefill,
-		"The quota form is completed by a human; this tool did not change a quota."), nil
-}
-
-func (h *Handler) toolPreparePlatformConfig(ctx context.Context, call *Call) (interface{}, error) {
-	var args struct {
-		Area    string                 `json:"area"`
-		Prefill map[string]interface{} `json:"prefill"`
-	}
-	if err := call.Decode(&args); err != nil {
-		return nil, err
-	}
-	area := strings.ToLower(strings.TrimSpace(args.Area))
-	paths := map[string]string{
-		"role":      "/platform/role/platform",
-		"bootstrap": "/platform/bootstrap",
-		"tenant":    "/platform/tenant/tenant",
-		"project":   "/platform/tenant/project",
-		"user":      "/platform/user/list",
-		"member":    "/platform/member",
-		"quota":     "/platform/quota",
-		"nsquota":   "/platform/nsquota",
-		"audit":     "/platform/audit",
-	}
-	path, ok := paths[area]
-	if !ok {
-		return nil, &Refusal{Status: http.StatusBadRequest, Message: "area must be role, bootstrap, tenant, project, user, member, quota, nsquota or audit"}
-	}
-	if err := h.authorizeConsoleAction(ctx, call.Identity, usersAccess, "update", "", ""); err != nil {
-		return nil, err
-	}
-	return confirmation("platform_config", "平台配置", path, args.Prefill,
-		"The platform form is completed by a human; this tool did not change a role, feature or setting."), nil
+	return confirmation(actionPlatformUser, "用户管理", "/platform/user/list", prefill,
+		"User creation forms are completed by a human; this tool did not create or change a user, binding or password."), nil
 }
 
 func (h *Handler) authorizeConsoleAction(ctx context.Context, identity Identity, target rbacTarget, verb, namespace, name string) error {
@@ -1356,11 +1272,7 @@ func groupDetailPath(namespace, name, cluster string) string {
 
 func (h *Handler) toolListCapabilities(_ context.Context, call *Call) (interface{}, error) {
 	items := make([]map[string]interface{}, 0)
-	for _, tool := range h.toolCatalogue() {
-		allowed := call.Identity.AllowsTool(tool.Name)
-		if call.Identity.External() && tool.AssistantOnly {
-			allowed = false
-		}
+	for _, tool := range h.toolsFor(call.Identity) {
 		items = append(items, map[string]interface{}{
 			"name":          tool.Name,
 			"title":         tool.Title,
@@ -1369,7 +1281,7 @@ func (h *Handler) toolListCapabilities(_ context.Context, call *Call) (interface
 			"readOnly":      tool.ReadOnly,
 			"assistantOnly": tool.AssistantOnly,
 			"grantable":     !tool.AssistantOnly,
-			"allowed":       allowed,
+			"allowed":       true,
 		})
 	}
 	return map[string]interface{}{"items": items, "total": len(items)}, nil
@@ -1383,20 +1295,16 @@ func (h *Handler) toolNavigate(_ context.Context, call *Call) (interface{}, erro
 	if err := validateNavigationPath(args.Path); err != nil {
 		return nil, err
 	}
-	if call.Identity.External() {
-		return nil, &Refusal{Status: http.StatusForbidden, Message: "external platform MCP clients cannot open console pages"}
-	}
 	return map[string]interface{}{"path": args.Path, "label": args.Label}, nil
 }
 
 type navigateArgs struct {
-	Path      string                 `json:"path"`
-	Label     string                 `json:"label"`
-	Kind      string                 `json:"kind"`
-	Namespace string                 `json:"namespace"`
-	Name      string                 `json:"name"`
-	Cluster   string                 `json:"cluster"`
-	Prefill   map[string]interface{} `json:"prefill"`
+	Path      string `json:"path"`
+	Label     string `json:"label"`
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Cluster   string `json:"cluster"`
 }
 
 func validateNavigationPath(path string) error {
@@ -1426,7 +1334,7 @@ func navFromArguments(call *Call, _ interface{}) *Navigation {
 	if err := validateNavigationPath(args.Path); err != nil {
 		return nil
 	}
-	nav := &Navigation{Path: args.Path, Label: args.Label, Prefill: args.Prefill}
+	nav := &Navigation{Path: args.Path, Label: args.Label}
 	if args.Kind != "" || args.Name != "" || args.Namespace != "" || args.Cluster != "" {
 		nav.Resource = &NavigationResource{
 			Kind:      args.Kind,
@@ -1624,9 +1532,8 @@ func navConfirmation(_ *Call, result interface{}) *Navigation {
 		return nil
 	}
 	return &Navigation{
-		Path:    confirmation.ConsolePath,
-		Label:   confirmation.Summary,
-		Prefill: confirmation.Prefill,
+		Path:  confirmation.ConsolePath,
+		Label: confirmation.Summary,
 	}
 }
 
@@ -1675,14 +1582,6 @@ func objectSchema(properties map[string]interface{}, required ...string) map[str
 
 func stringProp(description string) map[string]interface{} {
 	return map[string]interface{}{"type": "string", "description": description}
-}
-
-func objectProp(description string) map[string]interface{} {
-	return map[string]interface{}{
-		"type":                 "object",
-		"description":          description,
-		"additionalProperties": true,
-	}
 }
 
 func integerProp(description string) map[string]interface{} {

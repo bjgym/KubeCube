@@ -134,15 +134,9 @@ func (h *Handler) handle(ctx context.Context, c *gin.Context, identity Identity,
 }
 
 func (h *Handler) advertisedTools(identity Identity) []map[string]interface{} {
-	tools := h.toolCatalogue()
+	tools := h.toolsFor(identity)
 	out := make([]map[string]interface{}, 0, len(tools))
 	for _, tool := range tools {
-		if identity.External() && tool.AssistantOnly {
-			continue
-		}
-		if !identity.AllowsTool(tool.Name) {
-			continue
-		}
 		item := map[string]interface{}{
 			"name":        tool.Name,
 			"description": tool.Description,
@@ -197,17 +191,10 @@ func (h *Handler) callTool(ctx context.Context, c *gin.Context, identity Identit
 	}
 
 	call := &Call{Identity: identity, Tool: tool, Arguments: params.Arguments}
-	result, err := safeCall(ctx, tool, call)
+	structured, err := h.runPlatformTool(ctx, c, call)
 	if err != nil {
 		setDecision(c, err)
 		return marshalRPC(rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: errorToolResult(err)})
-	}
-
-	structured := map[string]interface{}{"result": result}
-	if identity.Assistant() && tool.Navigation != nil {
-		if navigation := tool.Navigation(call, result); navigation != nil {
-			structured["navigation"] = navigation
-		}
 	}
 	text, err := json.Marshal(structured)
 	if err != nil {
