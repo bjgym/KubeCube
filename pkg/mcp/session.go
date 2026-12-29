@@ -176,10 +176,6 @@ func (s Session) Authorize(tool Tool) error {
 			return err
 		}
 	}
-	// Validation still needs a sandbox. Scoped requests use the approval evaluator.
-	name := appv1.ToolName(tool.Name)
-	needsSandbox := tool.Tier == TierSandboxWrite || name == appv1.ToolValidateChange ||
-		(name == appv1.ToolRequestDeleteWorkload && !s.Scoped)
 	switch {
 	case s.UID == "":
 		return &Refusal{Tool: tool.Name, Reason: "no session was established"}
@@ -189,6 +185,44 @@ func (s Session) Authorize(tool Tool) error {
 		return &Refusal{Tool: tool.Name, Reason: "the session has no expiry, and a session without one is not trusted"}
 	case time.Now().After(s.ExpiresAt):
 		return &Refusal{Tool: tool.Name, Reason: "the session expired"}
+	}
+	return s.authorizeGrant(tool)
+}
+
+// PreviewTools applies the same tool checks as discovery before a token exists.
+func PreviewTools(record *appv1.AgentSession, group *appv1.ResourceGroup, configured []string) []string {
+	facts, err := scope.FactsOf(record)
+	if err != nil {
+		return []string{}
+	}
+	if !facts.Scoped || record.Spec.AgentEnvGateway != nil {
+		return configured
+	}
+	s := Session{Scoped: true, Scope: facts.Scope, Capabilities: facts.Capabilities, Permissions: record.Spec.Permissions, EnvironmentCapabilities: record.Spec.EnvironmentCapabilities, Tools: configured, business: EffectiveBusinessTools(&record.Spec), Mode: effectiveMode(record, facts), SandboxNamespaceUID: record.Status.SandboxNamespaceUID, SandboxExpiresAt: sandboxExpiryOf(record)}
+	out := make([]string, 0, len(configured))
+	tools := s.business
+	if group != nil {
+		tools = EnvironmentToolsForSession(record, group)
+	}
+	for _, t := range tools {
+		out = append(out, t.Name)
+	}
+	for _, t := range Catalogue() {
+		if scope.IsEnvironmentTool(t.Name) {
+			continue
+		}
+		if s.authorizeToolPermission(t) == nil && s.authorizeGrant(t) == nil {
+			out = append(out, t.Name)
+		}
+	}
+	return out
+}
+
+func (s Session) authorizeGrant(tool Tool) error {
+	name := appv1.ToolName(tool.Name)
+	needsSandbox := tool.Tier == TierSandboxWrite || name == appv1.ToolValidateChange ||
+		(name == appv1.ToolRequestDeleteWorkload && !s.Scoped)
+	switch {
 	case (s.HasVerificationTool() || appv1.IsVerificationTool(appv1.ToolName(tool.Name))) && (!s.VerificationSession() || !appv1.IsVerificationTool(appv1.ToolName(tool.Name))):
 		return &Refusal{Tool: tool.Name, Reason: "source verification requires a dedicated QA session"}
 	case s.HasDeliveryTool() && (!s.DeliveryObserver() || !appv1.IsDeliveryTool(appv1.ToolName(tool.Name))):

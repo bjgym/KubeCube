@@ -357,3 +357,20 @@ func TestEffectiveBusinessToolsNarrowing(t *testing.T) {
 		t.Fatal("empty table must disable, not erase, selected tools")
 	}
 }
+
+func TestPreviewToolsUsesLiveMatrix(t *testing.T) {
+	r := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+		Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Cluster: "pivot", Name: "proj", UID: "p1"}},
+		Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityKubernetes, appv1.SessionCapabilityEnvironment},
+		Tools:        []appv1.ToolName{"get_events", "pod_exec", "shell_exec"},
+		Permissions:  &appv1.SessionPermissions{Operations: &[]appv1.SessionKindPermission{{Kind: "Pod", Operations: []string{"events"}}}},
+	}}
+	names := []string{"get_events", "pod_exec", "shell_exec"}
+	if got := PreviewTools(r, nil, names); !reflect.DeepEqual(got, []string{"get_events"}) {
+		t.Fatal(got)
+	}
+	*r.Spec.Permissions.Operations = []appv1.SessionKindPermission{{Group: "app.kubecube.io", Kind: "AgentEnvironment", Operations: []string{"shell_exec"}}}
+	if got := PreviewTools(r, nil, names); !reflect.DeepEqual(got, []string{"shell_exec"}) {
+		t.Fatal(got)
+	}
+}

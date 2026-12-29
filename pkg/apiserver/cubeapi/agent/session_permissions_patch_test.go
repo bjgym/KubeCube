@@ -106,3 +106,25 @@ func TestSessionPermissionsPatchWriteAndClear(t *testing.T) {
 		t.Fatalf("unrelated patch changed permissions: %+v", untouched.Spec.Permissions)
 	}
 }
+
+func TestSavedPreviewIncludesDisabledOperations(t *testing.T) {
+	s := &appv1.AgentSession{}
+	s.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityEnvironment}
+	s.Spec.Tools = []appv1.ToolName{"shell_exec", "project_list"}
+	ops := []appv1.SessionKindPermission{{Group: "agentenv.kubecube.io", Kind: "ProjectRepo", Operations: []string{"list"}}}
+	s.Spec.Permissions = &appv1.SessionPermissions{Operations: &ops}
+	var view effectivePermissionsView
+	for _, request := range [][]appv1.SessionKindPermission{nil, ops} {
+		seen := map[string]int{}
+		for _, row := range view.permissionRows(s, nil, request) {
+			for _, op := range row.Operations {
+				seen[row.Kind+"/"+op]++
+			}
+		}
+		for _, key := range []string{"ProjectRepo/list", "ProjectRepo/update", "AgentEnvironment/shell_exec", "AgentEnvironment/file_read"} {
+			if seen[key] != 1 {
+				t.Fatalf("%s: got %d rows", key, seen[key])
+			}
+		}
+	}
+}

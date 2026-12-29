@@ -219,7 +219,7 @@ func sessionRuleMatches(session *appv1.SessionApproval, target ApprovalTarget, o
 		if !resourceRuleMatches(rule, target) {
 			continue
 		}
-		if !operationListMatches(rule.Operations, operation) {
+		if !OperationListMatches(rule.Operations, operation) {
 			continue
 		}
 		specificity := 3
@@ -241,7 +241,7 @@ func sessionRuleMatches(session *appv1.SessionApproval, target ApprovalTarget, o
 		if !kindRuleMatches(rule, target) {
 			continue
 		}
-		if !operationListMatches(rule.Operations, operation) {
+		if !OperationListMatches(rule.Operations, operation) {
 			continue
 		}
 		specificity := 1
@@ -297,7 +297,8 @@ func kindMatches(ruleKind string, target ApprovalTarget) bool {
 	return ruleKind == target.APIVersion+"/"+target.Kind
 }
 
-func operationListMatches(operations []appv1.ApprovalOperation, operation appv1.ApprovalOperation) bool {
+// OperationListMatches checks an approval rule, including the apply shorthand.
+func OperationListMatches(operations []appv1.ApprovalOperation, operation appv1.ApprovalOperation) bool {
 	if len(operations) == 0 {
 		return true
 	}
