@@ -53,7 +53,8 @@ const businessAPI = "agentenv.kubecube.io/v1"
 // Business objects live in AgentEnv. Use its existing owner-scoped GET for
 // authorization and identity checks. No object content goes into the request.
 func businessVersion(ctx context.Context, s *appv1.AgentSession, claims mcp.EnvironmentGrantClaims, lookup string, key any) (string, error) {
-	if claims.GatewayScope != "user" || s.Status.ExpiresAt == nil || s.Status.TokenJTI == "" {
+	fixed := claims.GatewayScope == "env" && lookup == "app_env_get" && claims.EnvironmentID != ""
+	if (!fixed && claims.GatewayScope != "user") || s.Status.ExpiresAt == nil || s.Status.TokenJTI == "" {
 		return "", fmt.Errorf("an active owner session is required")
 	}
 	now := time.Now()
@@ -167,11 +168,26 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 		return i, modification.CreationResourceVersion, nil
 	}
 	if lookup == "app_env_get" {
-		if a.EnvID == "" || strings.TrimSpace(a.EnvID) != a.EnvID {
-			return i, "", fmt.Errorf("an environment ID is required")
+		if claims.GatewayScope == "env" {
+			if claims.EnvironmentID == "" || strings.TrimSpace(claims.EnvironmentID) != claims.EnvironmentID {
+				return i, "", fmt.Errorf("a verified environment ID is required")
+			}
+			t, err := gatewayTarget(ctx, claims, args)
+			if err != nil {
+				return i, "", err
+			}
+			if err := fixedEnvironmentSelectionMatches(s, t); err != nil {
+				return i, "", err
+			}
+			i.Name = claims.EnvironmentID
+			key = map[string]string{}
+		} else {
+			if a.EnvID == "" || strings.TrimSpace(a.EnvID) != a.EnvID {
+				return i, "", fmt.Errorf("an environment ID is required")
+			}
+			i.Name = a.EnvID
+			key = map[string]string{"env_id": a.EnvID}
 		}
-		i.Name = a.EnvID
-		key = map[string]string{"env_id": a.EnvID}
 	} else if tool == "pipeline_run_cancel" {
 		i.Name = a.RunID
 		key = map[string]string{"run_id": a.RunID}
@@ -190,6 +206,21 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 	return i, version, err
 }
 
+// A fixed environment's approval names the business object, but an explicit
+// session selection names its Kubernetes anchor. Require the selected anchor
+// to pin that exact live anchor by UID, namespace and environment ID.
+func fixedEnvironmentSelectionMatches(s *appv1.AgentSession, t mcp.EnvironmentTarget) error {
+	if s == nil || s.Spec.Selection == nil || s.Spec.Selection.Mode != appv1.SessionSelectionModeExplicit {
+		return nil
+	}
+	anchor, ok := mcp.FixedEnvironment(s.Spec.Selection)
+	if !ok || anchor.APIVersion != appv1.GroupVersion.String() || anchor.UID == "" || anchor.Namespace == "" ||
+		anchor.UID != t.AnchorUID || anchor.Namespace != t.Namespace || anchor.Name != t.EnvironmentID {
+		return fmt.Errorf("the selected environment is no longer available")
+	}
+	return nil
+}
+
 func approveBusinessCall(c *gin.Context, s *appv1.AgentSession, claims mcp.EnvironmentGrantClaims, args json.RawMessage) (*appv1.ModificationRequest, bool) {
 	if !modification.IsDirectTool(appv1.ToolName(claims.Tool)) {
 		return nil, true
@@ -204,7 +235,7 @@ func approveBusinessCall(c *gin.Context, s *appv1.AgentSession, claims mcp.Envir
 		return req, ok
 	}
 	current, rv, err := businessImpact(c.Request.Context(), s, claims, args)
-	if err != nil || current.UID != i.UID || current.Namespace != i.Namespace || rv != version {
+	if err != nil || current.UID != i.UID || current.Namespace != i.Namespace || current.Name != i.Name || rv != version {
 		refuseDirectWrite(c, "the AgentEnv target changed during approval")
 		finishCall(c, req)
 		return nil, false

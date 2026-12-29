@@ -80,3 +80,26 @@ func ValidateGatewaySpec(spec *appv1.AgentSessionSpec) error {
 	// Auto is an explicit delegation, never something this validation forces.
 	return ValidateAgentEnvGateway(scope.Kind(spec.Scope.Kind), []scope.Capability{scope.CapabilityEnvironment}, spec.AgentEnvGateway)
 }
+
+// FixedEnvironment returns the unique AgentEnvironment anchor of an explicit
+// selection. A selection without one is not fixed, and an ambiguous selection
+// with more than one is not a fixed identity. Callers compare the anchor to
+// detect a change or removal that requires a rebuild rather than a patch.
+func FixedEnvironment(selection *appv1.SessionSelection) (appv1.TargetObject, bool) {
+	if selection == nil || selection.Mode != appv1.SessionSelectionModeExplicit {
+		return appv1.TargetObject{}, false
+	}
+	var anchor appv1.TargetObject
+	found := false
+	for _, resource := range selection.Resources {
+		if resource.Kind != "AgentEnvironment" {
+			continue
+		}
+		if found {
+			return appv1.TargetObject{}, false
+		}
+		anchor = resource
+		found = true
+	}
+	return anchor, found
+}

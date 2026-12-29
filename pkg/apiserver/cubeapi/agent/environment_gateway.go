@@ -176,8 +176,11 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 			anchor = obj
 		}
 		if anchor == nil {
-			fail(c, 403, "missing selected environment")
-			return claims, false
+			// An explicit selection with only Kubernetes objects and no
+			// AgentEnvironment keeps the owner's user tools. It must not
+			// reach here for a malformed or ambiguous environment pin: the
+			// loop above already refused those instead of degrading them.
+			return claims, true
 		}
 		claims.GatewayScope, claims.EnvironmentID = "env", anchor.Name
 		t, err := gatewayTarget(ctx, claims, raw)

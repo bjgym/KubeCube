@@ -208,6 +208,54 @@ func TestEnvironmentCreationRetainsCapabilityNarrowing(t *testing.T) {
 	}
 }
 
+func TestFixedEnvironmentSelectionRequiresRebuild(t *testing.T) {
+	session := &appv1.AgentSession{Spec: appv1.AgentSessionSpec{
+		Owner: appv1.SessionOwner{User: testUser},
+		Scope: &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{
+			Name: "demo", UID: "demo-id", Cluster: testCluster, Namespace: testNamespace,
+		}},
+		Selection: &appv1.SessionSelection{Mode: appv1.SessionSelectionModeExplicit, Resources: []appv1.TargetObject{{
+			APIVersion: appv1.GroupVersion.String(), Kind: "AgentEnvironment", Namespace: testNamespace, Name: "env-1", UID: "env-uid",
+		}}},
+	}}
+	if err := checkSessionPatchImmutability(session, session.DeepCopy()); err != nil {
+		t.Fatalf("unchanged fixed environment refused: %v", err)
+	}
+	mixed := session.DeepCopy()
+	mixed.Spec.Selection.Resources = append(mixed.Spec.Selection.Resources, appv1.TargetObject{
+		APIVersion: "v1", Kind: "ConfigMap", Namespace: testNamespace, Name: "cfg", UID: "cfg-uid",
+	})
+	if err := checkSessionPatchImmutability(session, mixed); err != nil {
+		t.Fatalf("fixed environment with an added Kubernetes object was refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*appv1.AgentSession)
+	}{
+		{"removed", func(s *appv1.AgentSession) { s.Spec.Selection.Resources = s.Spec.Selection.Resources[1:] }},
+		{"changed UID", func(s *appv1.AgentSession) { s.Spec.Selection.Resources[0].UID = "other-uid" }},
+		{"mode All", func(s *appv1.AgentSession) { s.Spec.Selection.Mode = appv1.SessionSelectionModeAll }},
+		{"second environment", func(s *appv1.AgentSession) {
+			s.Spec.Selection.Resources = append(s.Spec.Selection.Resources, appv1.TargetObject{
+				APIVersion: appv1.GroupVersion.String(), Kind: "AgentEnvironment", Namespace: testNamespace, Name: "env-2", UID: "env-2-uid",
+			})
+		}},
+	} {
+		patched := mixed.DeepCopy()
+		tc.mutate(patched)
+		if checkSessionPatchImmutability(session, patched) == nil {
+			t.Fatalf("fixed environment %s without a rebuild was accepted", tc.name)
+		}
+	}
+	group := session.DeepCopy()
+	group.Spec.Scope.Kind = appv1.SessionScopeKindResourceGroup
+	groupPatched := group.DeepCopy()
+	groupPatched.Spec.Selection.Resources[0].UID = "other-uid"
+	if err := checkSessionPatchImmutability(group, groupPatched); err != nil {
+		t.Fatalf("resource-group selection was constrained: %v", err)
+	}
+}
+
 func callGatewayGrant(t *testing.T, session *appv1.AgentSession, resolver permission.Set, tool, raw string) (*httptest.ResponseRecorder, mcp.EnvironmentGrantClaims, bool) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -256,6 +304,35 @@ func TestOrdinaryCreationUsesLiveNamespaceScope(t *testing.T) {
 			if !claims.PlacementVerified || claims.Tenant != "tenant-a" || claims.Project != "demo" || claims.GatewayScope != "user" || len(claims.Namespaces) != 1 || claims.Namespaces[0] != testNamespace {
 				t.Fatalf("%s signed wrong boundary: %+v", tool, claims)
 			}
+		}
+	})
+	t.Run("tenant keeps user tools for explicit Kubernetes only", func(t *testing.T) {
+		tenant := &tenantv1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", UID: "tenant-a-uid"}, Spec: tenantv1.TenantSpec{Namespace: "tenant-a-ns"}}
+		startPlatform(t, []client.Object{tenant}, []client.Object{modTestNamespaceObject(testNamespace, "tenant-a", "demo", appv1.EnvironmentDev)})
+		withAuthorize(t, allowAll)
+		session := &appv1.AgentSession{
+			ObjectMeta: metav1.ObjectMeta{Name: "ordinary", Namespace: "tenant-a-ns", UID: "ordinary-uid"},
+			Spec: appv1.AgentSessionSpec{
+				Owner:        appv1.SessionOwner{User: testUser},
+				Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindTenant, Ref: appv1.ScopeRef{Name: "tenant-a", UID: "tenant-a-uid", Cluster: testCluster}},
+				Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityEnvironment},
+				Selection: &appv1.SessionSelection{Mode: appv1.SessionSelectionModeExplicit, Resources: []appv1.TargetObject{
+					{APIVersion: "apps/v1", Kind: "Deployment", Namespace: testNamespace, Name: "web", UID: "web-uid"},
+				}},
+				Tools: []appv1.ToolName{appv1.ToolName("app_list")},
+			},
+		}
+		facts, err := scope.FactsOf(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := permission.Set{Scoped: true, Scope: facts.Scope, Namespaces: []string{testNamespace}}
+		recorder, claims, ok := callGatewayGrant(t, session, resolver, "app_list", "{}")
+		if !ok || recorder.Code != http.StatusOK && recorder.Code != 0 {
+			t.Fatalf("explicit Kubernetes session refused: %d %s", recorder.Code, recorder.Body.String())
+		}
+		if claims.GatewayScope != "user" || len(claims.Namespaces) != 1 || claims.Namespaces[0] != testNamespace {
+			t.Fatalf("explicit Kubernetes signed wrong boundary: %+v", claims)
 		}
 	})
 	t.Run("tenant refuses another tenant", func(t *testing.T) {

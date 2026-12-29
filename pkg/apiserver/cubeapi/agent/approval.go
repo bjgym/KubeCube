@@ -440,6 +440,12 @@ func sessionSelectionRefusal(session *appv1.AgentSession, impact ModificationImp
 			if targetObjectMatches(object, impact) {
 				return ""
 			}
+			if selectedEnvironmentAnchorMatches(session, object, impact) {
+				return ""
+			}
+		}
+		if explicitBusinessTargetSelected(session, selection, impact) {
+			return ""
 		}
 		return fmt.Sprintf("the object %s %s/%s is outside the session's explicit selection", impact.Kind, impact.Namespace, impact.Name)
 	case appv1.SessionSelectionModeDynamic:
@@ -470,6 +476,39 @@ func sessionSelectionRefusal(session *appv1.AgentSession, impact ModificationImp
 	default:
 		return fmt.Sprintf("the session selection mode %q is not known", selection.Mode)
 	}
+}
+
+func selectedEnvironmentAnchorMatches(session *appv1.AgentSession, object appv1.TargetObject, impact ModificationImpact) bool {
+	if impact.APIVersion != businessAPI || impact.Kind != "ApplicationEnvironment" || impact.UID == "" {
+		return false
+	}
+	if object.Kind != "AgentEnvironment" || object.APIVersion != appv1.GroupVersion.String() || object.UID == "" {
+		return false
+	}
+	return object.Namespace != "" && impact.Namespace == session.Namespace && object.Name == impact.Name && impact.UID == "ApplicationEnvironment/"+object.Name
+}
+
+func explicitBusinessTargetSelected(session *appv1.AgentSession, selection *appv1.SessionSelection, impact ModificationImpact) bool {
+	if session == nil || session.Spec.AgentEnvGateway != nil || impact.APIVersion != businessAPI ||
+		impact.Tool == "" || !mcp.IsBusinessTool(impact.Tool) {
+		return false
+	}
+	onlyKubernetes := false
+	for _, object := range selection.Resources {
+		if object.Kind == "AgentEnvironment" || object.APIVersion == businessAPI {
+			return false
+		}
+		onlyKubernetes = true
+	}
+	if !onlyKubernetes {
+		return false
+	}
+	for _, tool := range mcp.BusinessTools(&session.Spec) {
+		if tool.Name == string(impact.Tool) {
+			return true
+		}
+	}
+	return false
 }
 
 func targetObjectMatches(object appv1.TargetObject, impact ModificationImpact) bool {

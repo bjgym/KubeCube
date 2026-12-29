@@ -307,4 +307,22 @@ func TestBusinessToolsRequireExplicitGrant(t *testing.T) {
 	if len(BusinessTools(&s)) != 0 {
 		t.Fatal("missing environment UID")
 	}
+	s.Selection = &appv1.SessionSelection{Mode: appv1.SessionSelectionModeExplicit, Resources: []appv1.TargetObject{
+		{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "ns", Name: "web", UID: "dep-uid"},
+		{APIVersion: "v1", Kind: "ConfigMap", Namespace: "ns", Name: "cfg", UID: "cfg-uid"},
+	}}
+	if got := BusinessTools(&s); len(got) != 2 || got[0].Name != "project_list" || got[1].Name != "shell_exec" {
+		t.Fatalf("explicit Kubernetes tools = %v", got)
+	}
+	if err := ValidateGatewaySpec(&s); err != nil {
+		t.Fatalf("explicit Kubernetes business tools were refused: %v", err)
+	}
+	s.Selection.Resources = append(s.Selection.Resources, appv1.TargetObject{APIVersion: appv1.GroupVersion.String(), Kind: "AgentEnvironment", Namespace: "ns", Name: "env-1", UID: "uid"})
+	if got := BusinessTools(&s); len(got) != 1 || got[0].Name != "shell_exec" {
+		t.Fatalf("mixed explicit selection degraded fixed environment: %v", got)
+	}
+	s.Selection.Resources = append(s.Selection.Resources, appv1.TargetObject{APIVersion: appv1.GroupVersion.String(), Kind: "AgentEnvironment", Namespace: "ns", Name: "env-2", UID: "uid-2"})
+	if len(BusinessTools(&s)) != 0 {
+		t.Fatal("ambiguous environment selection fell back to user tools")
+	}
 }

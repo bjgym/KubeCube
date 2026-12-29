@@ -43,6 +43,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	webhookagent "github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/agent"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
@@ -278,14 +279,21 @@ func checkSessionPatchImmutability(current, patched *appv1.AgentSession) error {
 	if !reflect.DeepEqual(current.Spec.AgentEnvGateway, patched.Spec.AgentEnvGateway) {
 		return errString("rebuild the session to change AgentEnv gateway access")
 	}
+	oldScope, oldExplicit := current.EffectiveScope()
+	newScope, newExplicit := patched.EffectiveScope()
+	if oldScope.Kind == appv1.SessionScopeKindTenant || oldScope.Kind == appv1.SessionScopeKindProject {
+		currentFixed, currentHasFixed := mcp.FixedEnvironment(current.Spec.Selection)
+		patchedFixed, patchedHasFixed := mcp.FixedEnvironment(patched.Spec.Selection)
+		if currentHasFixed && (!patchedHasFixed || currentFixed != patchedFixed) {
+			return errString("rebuild the session to change or remove its fixed environment")
+		}
+	}
 	if patched.Spec.Owner.User != current.Spec.Owner.User {
 		return errString("a session's owner cannot change; open a new session for another owner")
 	}
 	if patched.Spec.GroupRef != current.Spec.GroupRef {
 		return errString("a session's group reference cannot change")
 	}
-	oldScope, oldExplicit := current.EffectiveScope()
-	newScope, newExplicit := patched.EffectiveScope()
 	if oldExplicit != newExplicit {
 		return errString("a session cannot gain or lose an explicit scope")
 	}

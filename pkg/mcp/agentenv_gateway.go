@@ -162,6 +162,10 @@ func resolveGateway(live, issued *appv1.AgentEnvGateway) error {
 }
 
 // BusinessTools selects only explicit grants. Never infer a grant from a family.
+// An explicit selection without an AgentEnvironment keeps the owner's user
+// tools; an explicit unique environment stays fixed to its UID, and a malformed
+// or ambiguous environment selection grants nothing rather than falling back to
+// user tools.
 func BusinessTools(spec *appv1.AgentSessionSpec) []Tool {
 	if spec == nil || spec.AgentEnvGateway != nil || spec.Scope == nil || spec.Scope.Ref.Cluster == "" || (spec.Scope.Kind != appv1.SessionScopeKindTenant && spec.Scope.Kind != appv1.SessionScopeKindProject) {
 		return nil
@@ -188,9 +192,6 @@ func BusinessTools(spec *appv1.AgentSessionSpec) []Tool {
 				return nil
 			}
 			access = "env"
-		}
-		if access != "env" {
-			return nil
 		}
 	}
 	var out []Tool
