@@ -49,7 +49,8 @@ func sessionUsesApprovalModel(session *appv1.AgentSession) bool {
 	if session == nil {
 		return false
 	}
-	return session.Spec.Scope != nil ||
+	return session.Spec.Permissions != nil ||
+		session.Spec.Scope != nil ||
 		session.Spec.Selection != nil ||
 		len(session.Spec.Capabilities) > 0 ||
 		session.Spec.Approval != nil

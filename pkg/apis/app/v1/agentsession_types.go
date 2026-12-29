@@ -283,6 +283,13 @@ type AgentSessionSpec struct {
 	// +optional
 	Selection *SessionSelection `json:"selection,omitempty"`
 
+	// Permissions is the session's own operation policy. An omitted block keeps
+	// the legacy authorization behavior; an explicit empty operations table
+	// denies every operation. The session permission core still bounds every
+	// allowed operation by the delegable authority of the session owner.
+	// +optional
+	Permissions *SessionPermissions `json:"permissions,omitempty"`
+
 	// Capabilities are the tool families this session may use. An empty list
 	// on a legacy session keeps its old meaning; a new session names the
 	// families it needs.

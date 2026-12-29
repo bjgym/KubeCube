@@ -58,11 +58,12 @@ import (
 // new one with the same name. The new session inherits the old session's
 // `spec.approval` block unless the request states its own.
 type createSessionRequest struct {
-	APIVersion string                 `json:"apiVersion,omitempty"`
-	Kind       string                 `json:"kind,omitempty"`
-	Metadata   metav1.ObjectMeta      `json:"metadata"`
-	Spec       appv1.AgentSessionSpec `json:"spec"`
-	Recreate   bool                   `json:"recreate,omitempty"`
+	PreviewOperations []appv1.SessionKindPermission `json:"previewOperations,omitempty"`
+	APIVersion        string                        `json:"apiVersion,omitempty"`
+	Kind              string                        `json:"kind,omitempty"`
+	Metadata          metav1.ObjectMeta             `json:"metadata"`
+	Spec              appv1.AgentSessionSpec        `json:"spec"`
+	Recreate          bool                          `json:"recreate,omitempty"`
 
 	resetTTL bool
 }
@@ -288,6 +289,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), requested.Spec.EnvironmentCapabilities...),
 			Tools:                   tools,
 			Approval:                requested.Spec.Approval.DeepCopy(),
+			Permissions:             requested.Spec.Permissions.DeepCopy(),
 			TTL:                     sessionTTL,
 		},
 	}
@@ -307,6 +309,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		}
 		if requested.Spec.EnvironmentCapabilities == nil && rebuildFrom.Spec.EnvironmentCapabilities != nil {
 			session.Spec.EnvironmentCapabilities = append([]appv1.EnvironmentCapability(nil), rebuildFrom.Spec.EnvironmentCapabilities...)
+		}
+		if session.Spec.Permissions == nil {
+			session.Spec.Permissions = rebuildFrom.Spec.Permissions.DeepCopy()
 		}
 		if session.Spec.Approval == nil && rebuildFrom.Spec.Approval != nil {
 			session.Spec.Approval = rebuildFrom.Spec.Approval.DeepCopy()
@@ -342,6 +347,9 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		session.Spec.Sandbox = sandboxSpec
 	}
 
+	if !validateSessionObjects(c, session) {
+		return
+	}
 	if rebuildFrom != nil {
 		uid := rebuildFrom.UID
 		if err := cli.Direct().Delete(c.Request.Context(), rebuildFrom, client.Preconditions{UID: &uid}); err != nil {

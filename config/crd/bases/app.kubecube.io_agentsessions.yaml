@@ -281,6 +281,131 @@ spec:
                 required:
                 - user
                 type: object
+              permissions:
+                description: Permissions is the session's own operation policy. An
+                  omitted block keeps the legacy authorization behavior; an explicit
+                  empty operations table denies every operation. The session permission
+                  core still bounds every allowed operation by the delegable authority
+                  of the session owner.
+                properties:
+                  additions:
+                    description: Additions names objects and operations the session
+                      may use beyond its normal resource range. An omitted list equals
+                      an empty one.
+                    items:
+                      description: 'SessionObjectPermission is an explicit object
+                        rule, used either to add operations beyond the session''s
+                        normal resource range or to prohibit operations on one object.
+                        The UID binds the rule to one object instance: a recreated
+                        object with the same name inherits nothing.'
+                      properties:
+                        cluster:
+                          description: Cluster the object lives in.
+                          type: string
+                        operations:
+                          description: Operations are the operations the rule names.
+                            An empty set is invalid because it would say nothing about
+                            the object.
+                          items:
+                            type: string
+                          type: array
+                        target:
+                          description: Target identifies the concrete object, including
+                            its UID.
+                          properties:
+                            apiVersion:
+                              description: APIVersion is the fully qualified version,
+                                for example apps/v1.
+                              type: string
+                            kind:
+                              description: Kind of the object.
+                              type: string
+                            name:
+                              description: Name of the object.
+                              type: string
+                            namespace:
+                              type: string
+                            uid:
+                              description: UID pins the object across delete-and-recreate.
+                                When set, the decision must match the current object's
+                                UID as well as its name.
+                              type: string
+                          type: object
+                      type: object
+                    type: array
+                  operations:
+                    description: Operations is the per-type operation switch table.
+                      A nil pointer keeps the legacy behavior; a non-nil pointer to
+                      an empty slice denies every operation.
+                    items:
+                      description: SessionKindPermission is one resource type's operation
+                        table in a session. The group and kind identify the type;
+                        the operation strings reuse the ApprovalOperation spelling,
+                        and a finer runtime subdivision may name a native MCP tool
+                        instead.
+                      properties:
+                        group:
+                          description: Group is the API group. The core group is the
+                            empty string.
+                          type: string
+                        kind:
+                          description: Kind is the resource kind.
+                          type: string
+                        operations:
+                          description: Operations are the operations this type allows.
+                            An omitted list allows none; the type switch itself is
+                            controlled by the presence of the parent operations table.
+                          items:
+                            type: string
+                          type: array
+                      type: object
+                    type: array
+                  restrictions:
+                    description: Restrictions names objects and operations the session
+                      may not use. A restriction wins over an addition for the same
+                      object and operation.
+                    items:
+                      description: 'SessionObjectPermission is an explicit object
+                        rule, used either to add operations beyond the session''s
+                        normal resource range or to prohibit operations on one object.
+                        The UID binds the rule to one object instance: a recreated
+                        object with the same name inherits nothing.'
+                      properties:
+                        cluster:
+                          description: Cluster the object lives in.
+                          type: string
+                        operations:
+                          description: Operations are the operations the rule names.
+                            An empty set is invalid because it would say nothing about
+                            the object.
+                          items:
+                            type: string
+                          type: array
+                        target:
+                          description: Target identifies the concrete object, including
+                            its UID.
+                          properties:
+                            apiVersion:
+                              description: APIVersion is the fully qualified version,
+                                for example apps/v1.
+                              type: string
+                            kind:
+                              description: Kind of the object.
+                              type: string
+                            name:
+                              description: Name of the object.
+                              type: string
+                            namespace:
+                              type: string
+                            uid:
+                              description: UID pins the object across delete-and-recreate.
+                                When set, the decision must match the current object's
+                                UID as well as its name.
+                              type: string
+                          type: object
+                      type: object
+                    type: array
+                type: object
               sandbox:
                 description: "SandboxSpec is the disposable environment a session
                   writes in. \n The sandbox is a capability of a ResourceGroup-scoped

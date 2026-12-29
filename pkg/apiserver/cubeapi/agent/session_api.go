@@ -356,6 +356,9 @@ func (h *Handler) createControlPlaneSession(c *gin.Context, user string, request
 		if len(session.Spec.Capabilities) == 0 && len(previous.Spec.Capabilities) > 0 {
 			session.Spec.Capabilities = append([]appv1.SessionCapability(nil), previous.Spec.Capabilities...)
 		}
+		if session.Spec.Permissions == nil {
+			session.Spec.Permissions = previous.Spec.Permissions.DeepCopy()
+		}
 		if session.Spec.Approval == nil && previous.Spec.Approval != nil {
 			session.Spec.Approval = previous.Spec.Approval.DeepCopy()
 		}
@@ -375,6 +378,9 @@ func (h *Handler) createControlPlaneSession(c *gin.Context, user string, request
 			fail(c, http.StatusConflict, "the session %s/%s is %s; only a terminal session may be rebuilt", target.namespace, session.Name, previous.Status.Phase)
 			return
 		}
+		if !validateSessionObjects(c, session) {
+			return
+		}
 		uid := previous.UID
 		if err := cli.Direct().Delete(c.Request.Context(), previous, client.Preconditions{UID: &uid}); err != nil {
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
@@ -388,6 +394,9 @@ func (h *Handler) createControlPlaneSession(c *gin.Context, user string, request
 			fail(c, http.StatusInternalServerError, "%s", err.Error())
 			return
 		}
+	}
+	if oldErr != nil && !validateSessionObjects(c, session) {
+		return
 	}
 	if err := cli.Direct().Create(c.Request.Context(), session); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -476,6 +485,7 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 			AgentEnvGateway: requested.Spec.AgentEnvGateway.DeepCopy(),
 			Tools:           tools,
 			Approval:        requested.Spec.Approval.DeepCopy(),
+			Permissions:     requested.Spec.Permissions.DeepCopy(),
 			Sandbox:         appv1.SandboxSpec{Enabled: &sandboxDisabled},
 			TTL:             sessionTTL,
 		},
@@ -528,12 +538,16 @@ func (h *Handler) previewAgentSession(c *gin.Context) {
 		}
 	}
 
+	if !validateSessionObjects(c, candidate) {
+		return
+	}
 	resolver, group, objects, err := buildSessionResolver(c.Request.Context(), candidate)
 	if err != nil {
 		fail(c, http.StatusBadGateway, "computing the session's effective permissions: %s", err.Error())
 		return
 	}
 	view := computeEffectivePermissions(c.Request.Context(), candidate, group, resolver, objects)
+	view.previewOperations(c.Request.Context(), candidate, group, resolver, requested.PreviewOperations)
 	view.Preview = true
 	succeed(c, view)
 }
@@ -615,6 +629,7 @@ func buildGroupPreviewSession(c *gin.Context, user string, group *appv1.Resource
 			EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), requested.Spec.EnvironmentCapabilities...),
 			Tools:                   tools,
 			Approval:                requested.Spec.Approval.DeepCopy(),
+			Permissions:             requested.Spec.Permissions.DeepCopy(),
 			TTL:                     sessionTTL,
 		},
 	}
@@ -655,6 +670,7 @@ func (h *Handler) effectiveSessionPermissions(c *gin.Context) {
 	presented := session.DeepCopy()
 	presentSession(addr, presented)
 	view := computeEffectivePermissions(c.Request.Context(), presented, group, resolver, objects)
+	view.previewOperations(c.Request.Context(), presented, group, resolver, nil)
 	succeed(c, view)
 }
 

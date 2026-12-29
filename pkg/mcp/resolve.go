@@ -159,6 +159,7 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 		resolved.Scoped = true
 		resolved.business = BusinessTools(&recorded.Spec)
 		resolved.Scope = facts.Scope
+		resolved.Permissions = facts.Permissions.DeepCopy()
 		resolved.AgentEnvGateway = recorded.Spec.AgentEnvGateway.DeepCopy()
 		resolved.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
 		resolved.EnvironmentCapabilities = append([]appv1.EnvironmentCapability(nil), recorded.Spec.EnvironmentCapabilities...)

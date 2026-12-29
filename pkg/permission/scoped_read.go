@@ -180,10 +180,19 @@ func (s Set) ListAccess(target Target) Decision {
 	if d := s.PolicyAllowsTool(appv1.ToolListResources); !d.Allowed {
 		return d
 	}
-	if !s.selectionIncludesKind(target.Namespace, target.GVK) {
+	if s.Permissions != nil {
+		allowed, _ := scope.SessionOperationAllowed(s.Permissions, target.Cluster, target.GVK.Group, target.GVK.Kind,
+			target.Namespace, "", "", string(appv1.OperationList))
+		if !allowed {
+			return Decision{Outcome: OutcomeDenied, Reason: "the session's permissions do not allow listing this type"}
+		}
+	}
+	if !s.selectionIncludesKind(target.Namespace, target.GVK) &&
+		!sessionAdditionAllowsList(s.Permissions, target) {
 		return Decision{Outcome: OutcomeDenied, Reason: "the kind is outside the session's selected resources"}
 	}
-	possible := target.BasicView && s.basicReadAllows(appv1.OperationList, target)
+	possible := target.BasicView && s.basicReadAllows(appv1.OperationList, target) ||
+		sessionAdditionAllowsList(s.Permissions, target)
 	now := time.Now()
 	for _, g := range s.Grants {
 		if g.Baseline || g.expired(now) || !g.grantsOperation(appv1.OperationList) || (g.Cluster != "" && g.Cluster != target.Cluster) {
@@ -208,4 +217,28 @@ func (s Set) ListAccess(target Target) Decision {
 		return Decision{Outcome: OutcomePermissionRequired, Hint: true, Reason: "no session authorization allows listing this kind in this namespace"}
 	}
 	return Decision{Allowed: true, Outcome: OutcomeAllowed}
+}
+
+// sessionAdditionAllowsList reports whether an explicit addition names an
+// object of this type in the namespace with list access. The items are still
+// filtered one by one by DecideOperation, so naming the type here cannot show
+// an object the session may not list.
+func sessionAdditionAllowsList(p *appv1.SessionPermissions, target Target) bool {
+	if p == nil {
+		return false
+	}
+	for _, addition := range p.Additions {
+		if addition.Cluster == "" || addition.Cluster != target.Cluster ||
+			addition.Target.UID == "" || addition.Target.Namespace != target.Namespace {
+			continue
+		}
+		gvk, err := ParseKind(addition.Target.APIVersion + "/" + addition.Target.Kind)
+		if err != nil || gvk.Group != target.GVK.Group || gvk.Kind != target.GVK.Kind {
+			continue
+		}
+		if contains(addition.Operations, string(appv1.OperationList)) {
+			return true
+		}
+	}
+	return false
 }

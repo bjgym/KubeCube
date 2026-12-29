@@ -622,12 +622,22 @@ func DecideEnvironmentCall(session *appv1.AgentSession, group *appv1.ResourceGro
 		return decision, nil
 	}
 
+	permissions := permissionsOf(session, facts)
+	cluster := permissionCluster(session, facts, group)
+	operation := EnvironmentSessionOperation(permissions, tool)
+	permissionRefused := false
 	allowed := make([]EnvironmentTarget, 0, len(targets))
 	for _, target := range targets {
 		if !target.GroupMember {
 			continue
 		}
-		if !selectionAllowsEnvironment(facts.Selection.Normalized(), target) {
+		permitted, added := scope.SessionOperationAllowed(permissions, cluster, appv1.GroupVersion.Group,
+			resourcegroup.AnchorKind, target.Namespace, target.Name, target.AnchorUID, operation)
+		if !permitted {
+			permissionRefused = true
+			continue
+		}
+		if !selectionAllowsEnvironment(facts.Selection.Normalized(), target) && !added {
 			continue
 		}
 		allowed = append(allowed, target)
@@ -635,6 +645,10 @@ func DecideEnvironmentCall(session *appv1.AgentSession, group *appv1.ResourceGro
 	if envID == "" {
 		switch len(allowed) {
 		case 0:
+			if permissionRefused {
+				refuse(fmt.Sprintf("the session permissions do not allow %s on the selected environments", tool))
+				return decision, nil
+			}
 			refuse("the session selects no environment that is currently bound to its resource group")
 			return decision, nil
 		case 1:
@@ -658,6 +672,8 @@ func DecideEnvironmentCall(session *appv1.AgentSession, group *appv1.ResourceGro
 	if !found {
 		if envID == "" {
 			refuse("the session selects no environment that is currently bound to its resource group")
+		} else if permissionRefused {
+			refuse(fmt.Sprintf("environment %q is not selected by this session, is no longer bound to its resource group, or is not allowed by the session permissions", envID))
 		} else {
 			refuse(fmt.Sprintf("environment %q is not selected by this session or is no longer bound to its resource group", envID))
 		}
@@ -795,6 +811,9 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 			if outcome, _ := environmentOperationLimitOutcome(group, tool.Name); !outcome.Executable() {
 				continue
 			}
+		}
+		if !environmentToolPermissionAllows(permissionsOf(session, facts), permissionCluster(session, facts, group), tool.Name) {
+			continue
 		}
 		out = append(out, tool)
 	}

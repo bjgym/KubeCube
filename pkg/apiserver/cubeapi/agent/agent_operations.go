@@ -361,6 +361,7 @@ func applyResource(c *gin.Context) {
 	manifest.SetName(name)
 
 	target := permission.Target{
+		Cluster:     access.cluster,
 		Namespace:   namespace,
 		GVK:         gvk,
 		Name:        name,
@@ -480,6 +481,7 @@ func deleteResource(c *gin.Context) {
 		return
 	}
 	target := permission.Target{
+		Cluster:         access.cluster,
 		Namespace:       namespace,
 		UID:             string(object.GetUID()),
 		GVK:             gvk,
@@ -565,6 +567,7 @@ func execResource(c *gin.Context) {
 		return
 	}
 	target := permission.Target{
+		Cluster:         access.cluster,
 		Namespace:       namespace,
 		UID:             string(podObject.GetUID()),
 		GVK:             gvk,

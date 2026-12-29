@@ -39,7 +39,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
 // ModificationImpact is one concrete effect a direct writer (apply, delete,
@@ -158,6 +161,24 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	if tool == "" {
 		tool = toolForModificationOperation(impact.Operation)
 	}
+	operation := impact.Operation
+	if operation == "" {
+		operation, _ = modification.ApprovalOperationForTool(tool)
+	}
+	// A generic apply is classified by whether the target exists: creating and
+	// modifying are distinct approval operations. An unresolved apply keeps the
+	// generic spelling, which only the legacy apply rule covers.
+	operation = modification.ResolveApplyOperation(operation, impact.Exists)
+
+	permissionOp := string(operation)
+	if impact.Kind == "AgentEnvironment" && scope.IsEnvironmentTool(string(tool)) {
+		permissionOp = mcp.EnvironmentSessionOperation(session.Spec.Permissions, string(tool))
+	}
+	gv, parseErr := schema.ParseGroupVersion(impact.APIVersion)
+	sessionAllowed, added := scope.SessionOperationAllowed(session.Spec.Permissions, cluster, gv.Group, impact.Kind, impact.Namespace, impact.Name, impact.UID, permissionOp)
+	if parseErr != nil || !sessionAllowed || (added && !permission.CanDelegateSessionObject(ctx, session.Spec.Owner.User, cluster, impact.Namespace, gv.WithKind(impact.Kind), impact.Name, permissionOp)) {
+		return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: "the session does not permit this operation on the target", Source: "permissions"}, nil
+	}
 	if modification.IsRequestTool(tool) {
 		if err := modification.ValidateTargetRef(tool, target); err != nil {
 			return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: err.Error(), Source: "target"}, nil
@@ -213,7 +234,7 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 			return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: reason, Source: "group"}, nil
 		}
 	}
-	if reason := sessionSelectionRefusal(session, impact); reason != "" {
+	if reason := sessionSelectionRefusal(session, impact); !added && reason != "" {
 		return &SessionModificationDecision{Action: appv1.ApprovalActionDeny, Reason: reason, Source: "selection"}, nil
 	}
 
@@ -240,15 +261,6 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	if group != nil {
 		groupLimits = group.Spec.OperationLimits
 	}
-	operation := impact.Operation
-	if operation == "" {
-		operation, _ = modification.ApprovalOperationForTool(tool)
-	}
-	// A generic apply is classified by whether the target exists: creating and
-	// modifying are distinct approval operations. An unresolved apply keeps the
-	// generic spelling, which only the legacy apply rule covers.
-	operation = modification.ResolveApplyOperation(operation, impact.Exists)
-
 	approvalTarget := modification.ApprovalTarget{
 		Cluster:    cluster,
 		Namespace:  impact.Namespace,

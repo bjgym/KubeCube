@@ -571,6 +571,22 @@ func executeModificationRequest(request *appv1.ModificationRequest) modification
 		result.Message = "TARGET_CHANGED: the group's kind policy no longer allows " + kind
 		return result
 	}
+	if ref := request.Spec.SessionRef; ref.UID != "" {
+		live := &appv1.AgentSession{}
+		cli, err := pivot()
+		if err != nil || cli.Direct().Get(ctx, clientKey(ref.Namespace, ref.Name), live) != nil ||
+			string(live.UID) != ref.UID || live.DeletionTimestamp != nil {
+			result.Message = "the requesting session is no longer available"
+			return result
+		}
+		if live.Spec.Permissions != nil {
+			allowed, _ := modification.SessionPermissionForRequest(live.Spec.Permissions, request)
+			if !allowed || live.Status.Phase != appv1.SessionPhaseReady || (live.Status.ExpiresAt != nil && time.Now().After(live.Status.ExpiresAt.Time)) {
+				result.Message = "the session no longer permits this operation"
+				return result
+			}
+		}
+	}
 	allowed, err := requestTargetRBAC(ctx, request, executor)
 	if err != nil {
 		result.Message = "live executor RBAC could not be checked: " + err.Error()

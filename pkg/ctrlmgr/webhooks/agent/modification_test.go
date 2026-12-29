@@ -930,8 +930,8 @@ func TestDirectLogicalTargetsAndCreationPins(t *testing.T) {
 		create bool
 	}{
 		{appv1.ToolName("env_create"), create(envAPI, "AgentEnvironment"), true},
-		{appv1.ToolName("app_env_create"), create(envAPI, "AgentEnvironment"), true},
-		{appv1.ToolName("app_env_rebuild"), live(envAPI, "AgentEnvironment"), false},
+		{appv1.ToolName("app_env_create"), create(appAPI, "ApplicationEnvironment"), true},
+		{appv1.ToolName("app_env_rebuild"), live(appAPI, "ApplicationEnvironment"), false},
 		{appv1.ToolName("middleware_create"), live(envAPI, "AgentEnvironment"), false},
 		{appv1.ToolName("project_create"), create(appAPI, "ProjectRepo"), true},
 		{appv1.ToolName("project_delete"), live(appAPI, "ProjectRepo"), false},

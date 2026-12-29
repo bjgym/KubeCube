@@ -230,6 +230,12 @@ type Facts struct {
 	Selection    Selection
 	Capabilities []Capability
 	Scoped       bool
+
+	// Permissions is the session's own operation switch and object rules. It
+	// is nil for a session written before the field existed, which keeps the
+	// legacy behavior; a non-nil value narrows or extends the session as its
+	// table says.
+	Permissions *appv1.SessionPermissions
 }
 
 // LegacyFacts reads the facts of an old AgentSession. Its GroupRef is a
@@ -274,7 +280,7 @@ func FactsOf(session *appv1.AgentSession) (Facts, error) {
 	}
 
 	groupRef := session.Spec.GroupRef
-	explicit := session.Spec.Scope != nil || session.Spec.Selection != nil || len(session.Spec.Capabilities) > 0
+	explicit := session.Spec.Scope != nil || session.Spec.Selection != nil || len(session.Spec.Capabilities) > 0 || session.Spec.Permissions != nil
 	if !explicit {
 		return LegacyFacts(groupRef), nil
 	}
@@ -343,6 +349,7 @@ func FactsOf(session *appv1.AgentSession) (Facts, error) {
 	for _, capability := range session.Spec.Capabilities {
 		facts.Capabilities = append(facts.Capabilities, Capability(capability))
 	}
+	facts.Permissions = cloneSessionPermissions(session.Spec.Permissions)
 
 	return facts, nil
 }

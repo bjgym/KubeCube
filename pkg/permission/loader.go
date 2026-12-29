@@ -32,6 +32,7 @@ package permission
 import (
 	"context"
 	"fmt"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	"strings"
 	"time"
 
@@ -106,6 +107,12 @@ type Loader struct {
 	// deny and environment protection. A nil one leaves the target unprotected,
 	// which is the old behavior for callers that have not wired it.
 	TargetProtection TargetProtectionFunc
+
+	// Live is the owner's real permission check. A session's explicit addition
+	// is refused unless a live authority can confirm the delegable ceiling, so
+	// a caller that wants additions to work wires this field to an owner RBAC
+	// check. A nil field leaves ordinary grants unchanged but refuses additions.
+	Live LiveAuthorizer
 }
 
 // Resolve builds the resolver for one session.
@@ -215,6 +222,7 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 	var readPolicy appv1.ReadPolicy
 	var operationLimits []appv1.OperationLimit
 	var environmentPolicy appv1.EnvironmentPolicy
+	var sessionGroup *appv1.ResourceGroup
 	if l.Group != nil && facts.Scope.Kind == scope.KindResourceGroup {
 		group, err := l.Group(ctx, effective)
 		if err != nil {
@@ -224,6 +232,7 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 			if uid := string(group.UID); uid != "" && effective.Spec.GroupRef.UID != "" && uid != effective.Spec.GroupRef.UID {
 				return nil, fmt.Errorf("the group named by the session has been replaced")
 			}
+			sessionGroup = group
 			kinds = KindPolicyOf(group.Spec.Scope)
 			readPolicy = *group.Spec.ReadPolicy.DeepCopy()
 			operationLimits = append([]appv1.OperationLimit(nil), group.Spec.OperationLimits...)
@@ -253,8 +262,35 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 			}
 			resolution.GroupUID = facts.Scope.Ref.UID
 		}
+		if facts.Scope.Kind == scope.KindResourceGroup && len(resolution.Namespaces) == 0 &&
+			facts.Permissions != nil && len(facts.Permissions.Additions) > 0 && sessionGroup != nil {
+			// An addition outside the group must stay within the namespaces of
+			// the project that owns the group. An unreadable boundary leaves
+			// the list empty, and the decision then refuses the outside
+			// addition rather than guessing that the whole cluster is
+			// delegable. A failure here does not break the rest of the session.
+			if namespaces, err := groupProjectNamespaces(ctx, sessionGroup); err == nil {
+				resolution.Namespaces = namespaces
+			}
+		}
 	}
 
+	if l.Live == nil && facts.Permissions != nil && len(facts.Permissions.Additions) > 0 {
+		l.Live = LiveAuthorizerFunc(func(ctx context.Context, op appv1.PermissionOperation, t Target) (bool, string) {
+			operation := string(op)
+			if op == appv1.OperationApply && t.UID != "" {
+				operation = "update"
+			}
+			_, added := scope.SessionOperationAllowed(facts.Permissions, t.Cluster, t.GVK.Group, t.GVK.Kind, t.Namespace, t.Name, t.UID, operation)
+			if !added {
+				return true, ""
+			}
+			if CanDelegateSessionObject(ctx, session.Spec.Owner.User, t.Cluster, t.Namespace, t.GVK, t.Name, string(op)) {
+				return true, ""
+			}
+			return false, "the owner cannot delegate this operation"
+		})
+	}
 	return Set{
 		Grants:                  grants,
 		Members:                 members,
@@ -263,9 +299,11 @@ func (l Loader) Resolve(ctx context.Context, session *appv1.AgentSession) (Resol
 		Scoped:                  facts.Scoped,
 		Selection:               facts.Selection,
 		Capabilities:            facts.Capabilities,
+		Permissions:             facts.Permissions,
 		Namespaces:              resolution.Namespaces,
 		basicReads:              basicReadOperations(session, facts),
 		Protection:              protection,
+		Live:                    l.Live,
 		ReadPolicy:              readPolicy,
 		OperationLimits:         operationLimits,
 		EnvironmentPolicy:       environmentPolicy,
@@ -506,4 +544,52 @@ func gvkOf(obj *unstructured.Unstructured) schema.GroupVersionKind {
 		version = version[index+1:]
 	}
 	return schema.GroupVersionKind{Group: group, Version: version, Kind: obj.GetKind()}
+}
+
+// CanDelegateSessionObject requires the authority to grant agent permissions
+// in this namespace as well as access to the concrete member operation.
+func CanDelegateSessionObject(ctx context.Context, owner, cluster, namespace string, gvk schema.GroupVersionKind, name, op string) bool {
+	if owner == "" || cluster == "" || namespace == "" || name == "" || !clients.Ready() {
+		return false
+	}
+	client := clients.Interface().Kubernetes(cluster)
+	if client == nil || client.ClientSet() == nil || client.RESTMapper() == nil {
+		return false
+	}
+	mapping, err := client.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err != nil {
+		return false
+	}
+	check := func(attrs authorizationv1.ResourceAttributes) bool {
+		attrs.Namespace = namespace
+		result, err := client.ClientSet().AuthorizationV1().SubjectAccessReviews().Create(ctx, &authorizationv1.SubjectAccessReview{
+			Spec: authorizationv1.SubjectAccessReviewSpec{User: owner, ResourceAttributes: &attrs},
+		}, metav1.CreateOptions{})
+		return err == nil && result != nil && result.Status.Allowed && !result.Status.Denied && result.Status.EvaluationError == ""
+	}
+	if !check(authorizationv1.ResourceAttributes{Group: appv1.GroupVersion.Group, Version: "v1", Resource: "agentpermissions", Verb: "create"}) {
+		return false
+	}
+	a := authorizationv1.ResourceAttributes{Group: gvk.Group, Version: gvk.Version, Resource: mapping.Resource.Resource, Name: name, Verb: op}
+	switch op {
+	case "get", "delete", "update":
+	case "yaml":
+		a.Verb = "get"
+	case "logs", "exec":
+		if gvk.Kind != "Pod" || gvk.Group != "" {
+			return false
+		}
+		a.Verb, a.Subresource = "get", "log"
+		if op == "exec" {
+			a.Verb, a.Subresource = "create", "exec"
+		}
+	case "apply", "restart", "set_image", "scale":
+		a.Verb = "patch"
+		if op == "scale" {
+			a.Subresource = "scale"
+		}
+	default:
+		return false
+	}
+	return check(a)
 }

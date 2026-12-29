@@ -42,7 +42,9 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	webhookagent "github.com/kubecube-io/kubecube/pkg/ctrlmgr/webhooks/agent"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	permscope "github.com/kubecube-io/kubecube/pkg/permission/scope"
 	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
@@ -112,6 +114,10 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 	// on a surface that already requires the create/patch permission, and a
 	// namespace-grain workspace has no modification requests to approve. Clearing
 	// it is an explicit `approval: null`, which restores the platform default.
+	if !reflect.DeepEqual(session.Spec.Permissions, patched.Spec.Permissions) && session.Spec.Owner.User != user {
+		fail(c, http.StatusForbidden, "only the session owner may change its permissions")
+		return
+	}
 	approvalChanged := !reflect.DeepEqual(session.Spec.Approval, patched.Spec.Approval)
 	if approvalChanged {
 		if addr.Grain {
@@ -132,6 +138,15 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 			}
 			auditSessionApprovalMutation(c, event, user, action, outcome, reason, session, patched.Spec.Approval)
 		}()
+	}
+
+	// A merge patch preserves every omitted permission field. An explicit
+	// empty additions or restrictions list clears that list, while an explicit
+	// empty operations table must stay present: nil means the legacy behavior
+	// and [] means deny every operation.
+	normalizeSessionPermissions(patched.Spec.Permissions)
+	if !validateSessionObjects(c, patched) {
+		return
 	}
 
 	if err := validateScopedSessionFields(&patched.Spec); err != nil {
@@ -200,6 +215,26 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 	succeed(c, gin.H{"session": patched})
 }
 
+// normalizeSessionPermissions keeps the two empty-list meanings apart. A nil
+// operations pointer keeps the legacy behavior; an explicit empty operations
+// table denies every operation and must survive serialization as an empty
+// array. Explicit empty additions and restrictions clear those lists.
+func normalizeSessionPermissions(permissions *appv1.SessionPermissions) {
+	if permissions == nil {
+		return
+	}
+	if permissions.Operations != nil && len(*permissions.Operations) == 0 {
+		empty := make([]appv1.SessionKindPermission, 0)
+		permissions.Operations = &empty
+	}
+	if len(permissions.Additions) == 0 {
+		permissions.Additions = nil
+	}
+	if len(permissions.Restrictions) == 0 {
+		permissions.Restrictions = nil
+	}
+}
+
 // approvalMutation names the event and action a PATCH performs on the unified
 // approval block, using the create/update/delete vocabulary the create path
 // already emits.
@@ -258,4 +293,62 @@ func checkSessionPatchImmutability(current, patched *appv1.AgentSession) error {
 		return errString("a session's scope cannot change; open a new session for another scope")
 	}
 	return nil
+}
+
+// Check the live target before persisting or previewing an object rule.
+// A restriction needs no grant. An addition also requires delegable access.
+func validateSessionObjects(c *gin.Context, s *appv1.AgentSession) bool {
+	p := s.Spec.Permissions
+	if p == nil {
+		return true
+	}
+	if err := webhookagent.ValidateSessionPermissions(s, p); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return false
+	}
+	ctx := c.Request.Context()
+	scope, _ := s.EffectiveScope()
+	for _, rules := range [][]appv1.SessionObjectPermission{p.Additions, p.Restrictions} {
+		for _, r := range rules {
+			t := r.Target
+			boundary, err := memberScope(ctx, r.Cluster, t.Namespace)
+			inside := false
+			switch scope.Kind {
+			case appv1.SessionScopeKindProject:
+				inside = boundary.Project == scope.Ref.Name
+			case appv1.SessionScopeKindTenant:
+				inside = boundary.Tenant == scope.Ref.Name
+			case appv1.SessionScopeKindResourceGroup:
+				base, e := memberScope(ctx, r.Cluster, scope.Ref.Namespace)
+				inside = e == nil && sameModificationBoundary(base, boundary) == nil
+			}
+			if err != nil || !inside || boundary.PlatformOwned || r.Cluster != scope.Ref.Cluster {
+				fail(c, http.StatusForbidden, "object permission outside session scope")
+				return false
+			}
+			access, err := memberAccessForRead(r.Cluster, s.Spec.Owner.User, string(s.UID))
+			if err != nil {
+				fail(c, http.StatusForbidden, "cannot verify the object permission")
+				return false
+			}
+			gvk, gvr, err := access.resolve(t.APIVersion, t.Kind)
+			if err != nil || gvk.Kind != t.Kind {
+				fail(c, http.StatusBadRequest, "unknown object permission type")
+				return false
+			}
+			o, err := access.dynamic.Resource(gvr).Namespace(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
+			if err != nil || string(o.GetUID()) != t.UID {
+				fail(c, http.StatusConflict, "the selected object is no longer available or its UID changed")
+				return false
+			}
+			for _, op := range r.Operations {
+				_, added := permscope.SessionOperationAllowed(p, r.Cluster, gvk.Group, t.Kind, t.Namespace, t.Name, t.UID, op)
+				if added && !permission.CanDelegateSessionObject(ctx, s.Spec.Owner.User, r.Cluster, t.Namespace, gvk, t.Name, op) {
+					fail(c, http.StatusForbidden, "the owner may not delegate this operation")
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

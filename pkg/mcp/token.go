@@ -78,6 +78,11 @@ type SessionClaims struct {
 	// environments. An empty list leaves the group policy in charge.
 	EnvironmentCapabilities []string `json:"environmentCapabilities,omitempty"`
 
+	// Permissions is the session's own operation policy at issue time. The
+	// platform re-reads the live session, so this is an upper bound for the
+	// replaceable MCP surface rather than the final authority.
+	Permissions *appv1.SessionPermissions `json:"permissions,omitempty"`
+
 	AgentEnvGateway *appv1.AgentEnvGateway `json:"agentEnvGateway,omitempty"`
 
 	// SandboxNamespaceUID binds the token to one namespace object, so deleting
@@ -200,6 +205,7 @@ func (v Verifier) Verify(token string) (Session, error) {
 		Scope:                   scopeValue(claims.Scope),
 		Capabilities:            append([]scope.Capability(nil), claims.Capabilities...),
 		EnvironmentCapabilities: environmentCapabilitiesOf(claims.EnvironmentCapabilities),
+		Permissions:             claims.Permissions,
 		AgentEnvGateway:         claims.AgentEnvGateway,
 	}
 	// Discovery uses the signed tool list. The platform resolves the live

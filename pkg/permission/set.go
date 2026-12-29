@@ -171,6 +171,11 @@ type Set struct {
 	// session is not narrowed by this field.
 	Capabilities []scope.Capability
 
+	// Permissions is the session's own operation switch and object rules. A nil
+	// value keeps the legacy behavior. An individual addition still needs the
+	// owner's delegable authority, which is checked through Live below.
+	Permissions *appv1.SessionPermissions
+
 	// Namespaces is the live boundary resolved for a tenant or project scope.
 	// Empty means no namespace boundary (a resource group is bounded by its
 	// membership instead).
@@ -249,6 +254,7 @@ func (s Set) Decide(ctx context.Context, tool appv1.ToolName, target Target) Dec
 // session has. A mutating allow must name the direct execution mode; the
 // sandbox and change-request paths keep their own tools.
 func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOperation, target Target) Decision {
+
 	if target.Secret {
 		return Decision{Outcome: OutcomeDenied, Reason: "a Secret's content is never readable by an agent, in a sandbox or out of one"}
 	}
@@ -264,7 +270,43 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 			return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("reading the target's group protection: %s", err)}
 		}
 	}
-	if decision, ok := s.gate(ctx, operation, &target, protection); !ok {
+
+	sessionOperation := string(operation)
+	if operation == appv1.OperationApply {
+		// A generic apply is the union of create and update. The session
+		// permission table carries the precise operation, so use the object's
+		// UID to say which one this apply is. Knative-like create-with-UID
+		// callers still name the existing instance and therefore update.
+		if target.UID == "" {
+			sessionOperation = string(appv1.ApprovalOperationCreate)
+		} else {
+			sessionOperation = string(appv1.ApprovalOperationUpdate)
+		}
+	}
+
+	sessionAllowed, added := scope.SessionOperationAllowed(s.Permissions, target.Cluster, target.GVK.Group,
+		target.GVK.Kind, target.Namespace, target.Name, target.UID, sessionOperation)
+	if !sessionAllowed {
+		return Decision{
+			Outcome: OutcomeDenied,
+			Reason:  fmt.Sprintf("the session's permissions do not allow the operation %s on this target", sessionOperation),
+		}
+	}
+	if operation == appv1.OperationList && target.UID != "" && s.Permissions != nil {
+		// A list must not disclose an object whose get the session prohibits.
+		// The per-object decision lives here so every list path that filters
+		// through DecideOperation gets the same answer.
+		getAllowed, _ := scope.SessionOperationAllowed(s.Permissions, target.Cluster, target.GVK.Group,
+			target.GVK.Kind, target.Namespace, target.Name, target.UID, string(appv1.OperationGet))
+		if !getAllowed {
+			return Decision{
+				Outcome: OutcomeDenied,
+				Reason:  "the session's permissions do not allow viewing this object, so it is excluded from the list",
+			}
+		}
+	}
+
+	if decision, ok := s.gate(ctx, operation, &target, protection, added); !ok {
 		return decision
 	}
 
@@ -362,6 +404,23 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 		}
 		found = true
 	}
+	if !found && added {
+		// An addition is only an exact object rule. It does not prove that the
+		// session owner may delegate the operation, so a live authority must
+		// be available to confirm that ceiling. The live check itself runs
+		// after the approval flow, like every other allowed decision.
+		if s.Live == nil {
+			return Decision{
+				Outcome: OutcomeDenied,
+				Reason:  "the session addition has no verifiable delegable authority",
+			}
+		}
+		best = Decision{
+			Grant:  "session-permissions",
+			Reason: "the session's explicit addition allows this operation on the object",
+		}
+		found = true
+	}
 	if !found {
 		return Decision{
 			Outcome: OutcomePermissionRequired,
@@ -426,15 +485,45 @@ func (s Set) PolicyAllowsTool(tool appv1.ToolName) Decision {
 	if decision, ok := s.toolGate(tool); !ok {
 		return decision
 	}
-	if operation, ok := OperationForTool(tool); ok && isContentRead(operation) {
-		if len(s.ReadPolicy.Contents) > 0 && !s.readPolicyAllows(operation) && !s.hasAllowGrantForOperation(operation) {
-			return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the resource group's read policy does not include %s", operation)}
+	if operation, ok := OperationForTool(tool); ok {
+		if s.Permissions != nil && s.Permissions.Operations != nil && !sessionOperationInTable(s.Permissions, string(operation)) {
+			return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the session's permissions table does not enable %s for any type", operation)}
+		}
+		if isContentRead(operation) {
+			if len(s.ReadPolicy.Contents) > 0 && !s.readPolicyAllows(operation) && !s.hasAllowGrantForOperation(operation) {
+				return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the resource group's read policy does not include %s", operation)}
+			}
 		}
 	}
 	if outcome, reason := toolOperationLimitOutcome(tool, s.OperationLimits); outcome != OutcomeAllowed {
 		return Decision{Outcome: outcome, Reason: reason}
 	}
 	return Decision{Outcome: OutcomeAllowed, Allowed: true, Reason: fmt.Sprintf("the session may use %s", tool)}
+}
+
+// sessionOperationInTable reports whether any type in the explicit operation
+// table lists an operation. A nil table keeps the legacy behavior and is not a
+// discovery narrowing.
+func sessionOperationInTable(p *appv1.SessionPermissions, operation string) bool {
+	if p == nil || p.Operations == nil {
+		return true
+	}
+	wanted := []string{operation}
+	if operation == string(appv1.OperationApply) {
+		// The tool is the generic apply; the table stores the precise create
+		// and update operations.
+		wanted = []string{string(appv1.ApprovalOperationCreate), string(appv1.ApprovalOperationUpdate)}
+	}
+	for _, entry := range *p.Operations {
+		for _, allowed := range entry.Operations {
+			for _, want := range wanted {
+				if allowed == want {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // DecideTool is the unified entry for every tool class. Resource and operation
@@ -460,7 +549,7 @@ func (s Set) DecideTool(ctx context.Context, tool appv1.ToolName, target Target)
 }
 
 // gate applies the facts that bound every operation before any grant is read.
-func (s Set) gate(ctx context.Context, operation appv1.PermissionOperation, target *Target, protection TargetProtection) (Decision, bool) {
+func (s Set) gate(ctx context.Context, operation appv1.PermissionOperation, target *Target, protection TargetProtection, added bool) (Decision, bool) {
 	if protection.Denied {
 		reason := protection.Reason
 		if reason == "" {
@@ -497,12 +586,27 @@ func (s Set) gate(ctx context.Context, operation appv1.PermissionOperation, targ
 	if s.Scope.Ref.Cluster != "" && target.Cluster != "" && target.Cluster != s.Scope.Ref.Cluster {
 		return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the target cluster %q is outside the %s scope", target.Cluster, s.Scope.Kind)}, false
 	}
+	if added {
+		// An addition is only delegable inside the session's own cluster and
+		// its verifiable project boundary. A group member is already inside the
+		// group's own delegated range; an object outside the group needs the
+		// project namespace boundary, and a missing boundary is refused rather
+		// than read as an unbounded cluster.
+		if target.Cluster == "" || target.Cluster != s.Scope.Ref.Cluster {
+			return Decision{Outcome: OutcomeDenied, Reason: "an added object must name the session's cluster"}, false
+		}
+		member := s.Scope.Kind == scope.KindResourceGroup && s.Members != nil &&
+			s.Members.Contains(ctx, s.Scope.Ref.UID, *target)
+		if !member && (target.Namespace == "" || !contains(s.Namespaces, target.Namespace)) {
+			return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the added object's namespace %q has no verifiable delegable boundary in the %s scope", target.Namespace, s.Scope.Kind)}, false
+		}
+	}
 	if s.Scope.Kind == scope.KindTenant || s.Scope.Kind == scope.KindProject {
 		if !contains(s.Namespaces, target.Namespace) {
 			return Decision{Outcome: OutcomeDenied, Reason: fmt.Sprintf("the target namespace %q is outside the %s scope", target.Namespace, s.Scope.Kind)}, false
 		}
 	}
-	if !s.selectionAllows(ctx, *target) {
+	if !added && !s.selectionAllows(ctx, *target) {
 		return Decision{Outcome: OutcomeDenied, Reason: "the target is outside the session's selected resources"}, false
 	}
 	capability, known := scope.OperationCapability(operation)

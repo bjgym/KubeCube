@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
@@ -192,6 +193,41 @@ func defaultScopeResolution(ctx context.Context, _ *appv1.AgentSession, sessionS
 	default:
 		return ScopeResolution{}, fmt.Errorf("the session scope kind %q is not supported", sessionScope.Kind)
 	}
+}
+
+// groupProjectNamespaces reads the namespaces of the project that owns the
+// group's member namespace. It is the verifiable delegable boundary an
+// addition outside the group may use; a group whose namespace is not owned by
+// a project yields no boundary and therefore no outside addition.
+func groupProjectNamespaces(ctx context.Context, group *appv1.ResourceGroup) ([]string, error) {
+	if group == nil {
+		return nil, fmt.Errorf("no resource group was given")
+	}
+	namespace, err := agentgrain.TargetNamespaceOfGroup(group)
+	if err != nil {
+		return nil, err
+	}
+	cluster := group.Spec.Cluster
+	if !clients.Ready() {
+		return nil, fmt.Errorf("member clients are not ready")
+	}
+	cli := clients.Interface().Kubernetes(cluster)
+	if cli == nil {
+		return nil, fmt.Errorf("the group's cluster %q is unavailable", cluster)
+	}
+	ns := &corev1.Namespace{}
+	if err := cli.Direct().Get(ctx, types.NamespacedName{Name: namespace}, ns); err != nil {
+		return nil, fmt.Errorf("reading the group's namespace %q: %w", namespace, err)
+	}
+	project, ok := ownership.ProjectOf(ns)
+	if !ok || project == "" {
+		return nil, fmt.Errorf("the group's namespace %q is not owned by a project", namespace)
+	}
+	list := &corev1.NamespaceList{}
+	if err := cli.Direct().List(ctx, list, client.MatchingLabelsSelector{Selector: ownership.Selector(ownership.KindProject, project)}); err != nil {
+		return nil, fmt.Errorf("listing the project's namespaces: %w", err)
+	}
+	return businessNamespaces(list.Items), nil
 }
 
 // A tenant or project identity lives on the pivot. The namespaces it owns

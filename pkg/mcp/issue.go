@@ -137,6 +137,7 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 		claims.Scope = &facts.Scope
 		claims.AgentEnvGateway = session.Spec.AgentEnvGateway.DeepCopy()
 		claims.Capabilities = append([]scope.Capability(nil), facts.Capabilities...)
+		claims.Permissions = session.Spec.Permissions.DeepCopy()
 		for _, capability := range session.Spec.EnvironmentCapabilities {
 			claims.EnvironmentCapabilities = append(claims.EnvironmentCapabilities, string(capability))
 		}

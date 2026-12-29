@@ -408,6 +408,9 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 	if err := validateSessionApproval(session.Spec.Approval); err != nil {
 		return err
 	}
+	if err := ValidateSessionPermissions(session, session.Spec.Permissions); err != nil {
+		return err
+	}
 	if err := checkSessionTTL(ctx, client, session); err != nil {
 		return err
 	}

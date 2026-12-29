@@ -225,6 +225,9 @@ func (s *Server) call(ctx context.Context, session Session, req request) outcome
 		}
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
 	}
+	if err := session.authorizeCall(tool, params.Arguments); err != nil {
+		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: errorResult(err)})}
+	}
 
 	if params.Name == describeSessionTool && len(params.Arguments) > 0 {
 		var args map[string]json.RawMessage

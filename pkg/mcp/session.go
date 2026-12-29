@@ -120,6 +120,12 @@ type Session struct {
 	// environments it selected. Empty means the group policy is the ceiling.
 	EnvironmentCapabilities []appv1.EnvironmentCapability
 
+	// Permissions is the session's own operation policy carried by the token.
+	// The platform re-reads the live session and remains the authority; this
+	// field lets the replaceable MCP surface refuse an operation the token was
+	// never issued for.
+	Permissions *appv1.SessionPermissions
+
 	// AgentEnvGateway is independently granted to tenant and project sessions.
 	AgentEnvGateway *appv1.AgentEnvGateway
 	business        []Tool
@@ -168,6 +174,11 @@ func (r *Refusal) Error() string {
 // checks the same facts again on the request it receives, because this surface
 // is replaceable and the boundary is not.
 func (s Session) Authorize(tool Tool) error {
+	if s.UID != "" {
+		if err := s.authorizeToolPermission(tool); err != nil {
+			return err
+		}
+	}
 	// Validation still needs a sandbox. Scoped requests use the approval evaluator.
 	name := appv1.ToolName(tool.Name)
 	needsSandbox := tool.Tier == TierSandboxWrite || name == appv1.ToolValidateChange ||

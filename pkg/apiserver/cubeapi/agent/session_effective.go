@@ -31,6 +31,9 @@ package agent
 
 import (
 	"context"
+	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sort"
 	"time"
 
@@ -86,6 +89,22 @@ type effectiveResourceView struct {
 	Operations []effectiveOperationDecision `json:"operations"`
 }
 
+// effectivePermissionPreview is the structured per-operation verdict a preview
+// answers with. It is the same decision the resource rows are built from, so a
+// reader never has to infer an outcome from a label or a tool name. The target
+// identity is optional because an operation may be reported for a type without
+// a concrete object.
+type effectivePermissionPreview struct {
+	Group     string               `json:"group"`
+	Kind      string               `json:"kind"`
+	Operation string               `json:"operation"`
+	Outcome   string               `json:"outcome"`
+	Reason    string               `json:"reason,omitempty"`
+	UID       string               `json:"uid,omitempty"`
+	Name      string               `json:"name,omitempty"`
+	Action    appv1.ApprovalAction `json:"action,omitempty"`
+}
+
 // effectiveGroupPolicy is the group ceiling the session is read against. It is
 // a statement of the policy, not of the objects, so it can be shown without
 // reading the member cluster.
@@ -116,6 +135,7 @@ type effectivePermissionsView struct {
 	Baseline                *permission.ScopeBaseline     `json:"baseline,omitempty"`
 	Namespaces              []string                      `json:"namespaces,omitempty"`
 	Resources               []effectiveResourceView       `json:"resources"`
+	Permissions             []effectivePermissionPreview  `json:"permissions"`
 	Truncated               bool                          `json:"truncated"`
 	GeneratedAt             string                        `json:"generatedAt"`
 }
@@ -204,6 +224,7 @@ func computeEffectivePermissions(
 		AgentEnvGateway:         session.Spec.AgentEnvGateway.DeepCopy(),
 		EnvironmentCapabilities: append([]appv1.EnvironmentCapability(nil), session.Spec.EnvironmentCapabilities...),
 		Resources:               make([]effectiveResourceView, 0),
+		Permissions:             make([]effectivePermissionPreview, 0),
 		GeneratedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, operation := range candidateOperations(session) {
@@ -248,6 +269,7 @@ func computeEffectivePermissions(
 			continue
 		}
 		target := permission.Target{
+			Cluster:         sessionScopeCluster(session),
 			Namespace:       object.GetNamespace(),
 			UID:             string(object.GetUID()),
 			GVK:             object.GroupVersionKind(),
@@ -277,6 +299,7 @@ func computeEffectivePermissions(
 				reachable = true
 			}
 			decisions = append(decisions, item)
+
 		}
 		if !reachable {
 			continue
@@ -322,4 +345,114 @@ func decisionOutcome(decision permission.Decision) permission.Outcome {
 		return permission.OutcomePermissionRequired
 	}
 	return permission.OutcomeDenied
+}
+
+func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *appv1.AgentSession, group *appv1.ResourceGroup, resolver permission.Resolver, rows []appv1.SessionKindPermission) {
+	p := s.Spec.Permissions
+	if len(rows) == 0 && p != nil && p.Operations != nil {
+		rows = *p.Operations
+	}
+	if len(rows) == 0 && p == nil {
+		return
+	}
+	policies, err := loadModificationPolicies(ctx)
+	if err != nil {
+		view.Truncated = true
+		return
+	}
+	sc, _ := s.EffectiveScope()
+	match := modification.PolicyMatch{Owner: s.Spec.Owner.User, SessionUID: string(s.UID)}
+	switch sc.Kind {
+	case appv1.SessionScopeKindTenant:
+		match.Tenant = sc.Ref.Name
+	case appv1.SessionScopeKindProject:
+		match.Project = sc.Ref.Name
+	}
+	if b, err := memberScope(ctx, sc.Ref.Cluster, sc.Ref.Namespace); err == nil {
+		if b.Tenant != "" {
+			match.Tenant = b.Tenant
+		}
+		if b.Project != "" {
+			match.Project = b.Project
+		}
+	}
+	resolution := modification.ResolvePolicies(policies, match)
+	constraints := modification.ApprovalConstraints{Session: effectiveSessionApproval(s)}
+	if group != nil {
+		constraints.GroupLimits = group.Spec.OperationLimits
+	}
+	add := func(g, kind, raw string, t modification.ApprovalTarget) {
+		if len(view.Permissions) >= 500 {
+			view.Truncated = true
+			return
+		}
+		row := effectivePermissionPreview{Group: g, Kind: kind, Operation: raw, UID: t.UID, Name: t.Name, Outcome: "PermissionRequired"}
+		ok, _ := scope.SessionOperationAllowed(p, t.Cluster, g, kind, t.Namespace, t.Name, t.UID, raw)
+		op := appv1.ApprovalOperation(raw)
+		if cap, known := scope.EnvironmentCapabilityForTool(raw); known && kind == "AgentEnvironment" {
+			if mapped, found := scope.ApprovalOperationForEnvironmentCapability(cap); found {
+				op = mapped
+			}
+		}
+		read := permission.IsReadOperation(appv1.PermissionOperation(raw))
+		hasTool := false
+		for _, tool := range s.Spec.Tools {
+			if mapped, found := modification.ApprovalOperationForTool(tool); found && (mapped == op ||
+				(mapped == appv1.ApprovalOperationApply && (op == appv1.ApprovalOperationCreate || op == appv1.ApprovalOperationUpdate))) {
+				hasTool = true
+			}
+			if mapped, found := permission.OperationForTool(tool); found && string(mapped) == raw {
+				hasTool = true
+			}
+		}
+		if !ok {
+			row.Outcome, row.Action = "Denied", appv1.ApprovalActionDeny
+		} else if !hasTool && (read || toolForModificationOperation(op) != "") && kind != "AgentEnvironment" && g != "agentenv.kubecube.io" {
+			row.Outcome, row.Reason = "Denied", "tool-unavailable"
+		} else if read && g != "agentenv.kubecube.io" && kind != "AgentEnvironment" {
+			row.Reason = "target-required"
+			if t.UID != "" {
+				gv, err := schema.ParseGroupVersion(t.APIVersion)
+				if err == nil {
+					target := permission.Target{Cluster: t.Cluster, Namespace: t.Namespace, Name: t.Name, UID: t.UID, GVK: gv.WithKind(kind)}
+					d := resolver.DecideOperation(ctx, appv1.PermissionOperation(raw), target)
+					row.Outcome, row.Reason = string(decisionOutcome(d)), d.Reason
+				}
+			}
+		} else {
+			constraints.Default = resolution.InheritedAction(t, op)
+			tool := toolForModificationOperation(op)
+			constraints.SessionForbidden = modification.IsRequestTool(tool) && !modification.AllowedTool(tool, resolution)
+			decision := modification.DecideApproval(constraints, t, op)
+			row.Action, row.Reason = decision.Action, decision.Reason
+			switch decision.Action {
+			case appv1.ApprovalActionDeny:
+				row.Outcome = "Denied"
+			case appv1.ApprovalActionManual:
+				row.Outcome = "ApprovalRequired"
+			case appv1.ApprovalActionChangeRequest:
+				row.Outcome = "ChangeRequired"
+			}
+		}
+		view.Permissions = append(view.Permissions, row)
+	}
+	for _, k := range rows {
+		for _, op := range k.Operations {
+			add(k.Group, k.Kind, op, modification.ApprovalTarget{Cluster: sc.Ref.Cluster, Kind: k.Kind})
+		}
+	}
+	if p != nil {
+		for _, rules := range [][]appv1.SessionObjectPermission{p.Additions, p.Restrictions} {
+			for _, r := range rules {
+				t := r.Target
+				gv, err := schema.ParseGroupVersion(t.APIVersion)
+				if err != nil {
+					continue
+				}
+				for _, op := range r.Operations {
+					add(gv.Group, t.Kind, op, modification.ApprovalTarget{Cluster: r.Cluster, Kind: t.Kind, Namespace: t.Namespace, APIVersion: t.APIVersion, Name: t.Name, UID: t.UID})
+				}
+			}
+		}
+	}
 }
