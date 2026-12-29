@@ -444,7 +444,7 @@ func checkTools(tools []appv1.ToolName) error {
 		known[name] = true
 	}
 	for _, tool := range tools {
-		if !known[tool] {
+		if !known[tool] && !mcp.IsBusinessTool(tool) {
 			return fmt.Errorf("%q is not a tool this platform offers", tool)
 		}
 	}

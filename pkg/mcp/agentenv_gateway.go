@@ -73,6 +73,12 @@ func loadGatewayCatalogues() map[string]map[string]Tool {
 	return tables
 }
 
+// IsBusinessTool identifies names available only through explicit business grants.
+func IsBusinessTool(name appv1.ToolName) bool {
+	_, ok := gatewayCatalogues["user"][string(name)]
+	return ok && !scope.IsEnvironmentTool(string(name))
+}
+
 // ValidateAgentEnvGateway validates an explicit delegation. Ordinary sessions
 // and old tokens have no delegation and keep their original authorization.
 func ValidateAgentEnvGateway(kind scope.Kind, capabilities []scope.Capability, gateway *appv1.AgentEnvGateway) error {
@@ -153,4 +159,45 @@ func resolveGateway(live, issued *appv1.AgentEnvGateway) error {
 		}
 	}
 	return nil
+}
+
+// BusinessTools selects only explicit grants. Never infer a grant from a family.
+func BusinessTools(spec *appv1.AgentSessionSpec) []Tool {
+	if spec == nil || spec.AgentEnvGateway != nil || spec.Scope == nil || spec.Scope.Ref.Cluster == "" || (spec.Scope.Kind != appv1.SessionScopeKindTenant && spec.Scope.Kind != appv1.SessionScopeKindProject) {
+		return nil
+	}
+	enabled := false
+	for _, cap := range spec.Capabilities {
+		if cap == appv1.SessionCapabilityEnvironment {
+			enabled = true
+		}
+	}
+	if !enabled {
+		return nil
+	}
+	access := "user"
+	if sel := spec.Selection; sel != nil && sel.Mode != "" && sel.Mode != appv1.SessionSelectionModeAll && sel.Mode != "Inherit" {
+		if sel.Mode != appv1.SessionSelectionModeExplicit {
+			return nil
+		}
+		for _, r := range sel.Resources {
+			if r.Kind != "AgentEnvironment" {
+				continue
+			}
+			if access == "env" || r.APIVersion != appv1.GroupVersion.String() || r.Name == "" || r.UID == "" || r.Namespace == "" {
+				return nil
+			}
+			access = "env"
+		}
+		if access != "env" {
+			return nil
+		}
+	}
+	var out []Tool
+	for _, name := range spec.Tools {
+		if t, ok := gatewayCatalogues[access][string(name)]; ok {
+			out = append(out, t)
+		}
+	}
+	return out
 }

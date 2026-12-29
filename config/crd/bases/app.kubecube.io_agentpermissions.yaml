@@ -377,6 +377,34 @@ spec:
                   - release_checks
                   - release_timeline
                   - release_evidence_get
+                  - app_create
+                  - app_delete
+                  - app_env_create
+                  - app_env_delete
+                  - app_env_get
+                  - app_env_list
+                  - app_env_rebuild
+                  - app_env_runtime_start
+                  - app_env_runtime_stop
+                  - app_get
+                  - app_list
+                  - app_update
+                  - env_create
+                  - env_get
+                  - env_list
+                  - middleware_attach
+                  - middleware_catalog_list
+                  - middleware_create
+                  - middleware_detach
+                  - middleware_list
+                  - pipeline_run_cancel
+                  - pipeline_run_get
+                  - pipeline_run_logs
+                  - project_create
+                  - project_delete
+                  - project_get
+                  - project_list
+                  - project_update
                   type: string
                 type: array
               ttl:

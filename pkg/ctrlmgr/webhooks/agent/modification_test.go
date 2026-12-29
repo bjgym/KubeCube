@@ -909,3 +909,62 @@ func TestDirectPreviewBindsArguments(t *testing.T) {
 		t.Fatal("changed arguments accepted")
 	}
 }
+
+func TestDirectLogicalTargetsAndCreationPins(t *testing.T) {
+	live := func(apiVersion, kind string) appv1.ModificationTarget {
+		return appv1.ModificationTarget{Cluster: "member-a", APIVersion: apiVersion, Kind: kind, Namespace: "shop", Name: "web", UID: "target-uid", ResourceVersion: "42"}
+	}
+	create := func(apiVersion, kind string) appv1.ModificationTarget {
+		target := live(apiVersion, kind)
+		target.UID = modification.CreationNamespacePrefix + "shop-uid"
+		target.ResourceVersion = modification.CreationResourceVersion
+		return target
+	}
+	const (
+		envAPI = "app.kubecube.io/v1"
+		appAPI = "agentenv.kubecube.io/v1"
+	)
+	cases := []struct {
+		tool   appv1.ToolName
+		target appv1.ModificationTarget
+		create bool
+	}{
+		{appv1.ToolName("env_create"), create(envAPI, "AgentEnvironment"), true},
+		{appv1.ToolName("app_env_create"), create(envAPI, "AgentEnvironment"), true},
+		{appv1.ToolName("app_env_rebuild"), live(envAPI, "AgentEnvironment"), false},
+		{appv1.ToolName("middleware_create"), live(envAPI, "AgentEnvironment"), false},
+		{appv1.ToolName("project_create"), create(appAPI, "ProjectRepo"), true},
+		{appv1.ToolName("project_delete"), live(appAPI, "ProjectRepo"), false},
+		{appv1.ToolName("app_create"), create(appAPI, "ApplicationBlueprint"), true},
+		{appv1.ToolName("app_update"), live(appAPI, "ApplicationBlueprint"), false},
+		{appv1.ToolName("pipeline_run_cancel"), live(appAPI, "PipelineRun"), false},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.tool), func(t *testing.T) {
+			request := validModificationRequest(appv1.EnvironmentDev, 1)
+			spec := &request.Spec
+			spec.Target = tc.target
+			spec.Operation = appv1.ModificationOperation{Tool: tc.tool, Version: modification.ToolVersion}
+			spec.Preview = appv1.ModificationPreview{
+				Summary: string(tc.tool) + " " + tc.target.Kind + " " + tc.target.Namespace + "/" + tc.target.Name,
+				Impact:  spec.ArgsDigest,
+			}
+			var err error
+			spec.RequestDigest, err = modification.RequestDigest(request.Name, spec.Target, spec.Operation, spec.Preview, spec.RequestedTimeout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateModificationRequest(request); err != nil {
+				t.Fatalf("direct request refused: %v", err)
+			}
+			if tc.create {
+				unpinned := request.DeepCopy()
+				unpinned.Spec.Target.UID, unpinned.Spec.Target.ResourceVersion = "", ""
+				unpinned.Spec.RequestDigest, _ = modification.RequestDigest(unpinned.Name, unpinned.Spec.Target, unpinned.Spec.Operation, unpinned.Spec.Preview, nil)
+				if ValidateModificationRequest(unpinned) == nil {
+					t.Fatal("accepted an unpinned direct creation")
+				}
+			}
+		})
+	}
+}

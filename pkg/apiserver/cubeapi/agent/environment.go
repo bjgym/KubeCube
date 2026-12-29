@@ -96,6 +96,10 @@ func listEnvironmentTools(c *gin.Context) {
 		succeed(c, gin.H{"tools": mcp.AgentEnvGatewayTools(gateway)})
 		return
 	}
+	if tools := mcp.BusinessTools(&session.Spec); len(tools) > 0 {
+		succeed(c, gin.H{"tools": tools})
+		return
+	}
 	group, err := environmentGroupOf(c.Request.Context(), &session)
 	if err != nil {
 		fail(c, http.StatusForbidden, "%s", err.Error())
@@ -122,7 +126,7 @@ func callEnvironmentTool(c *gin.Context) {
 		return
 	}
 	tool := strings.TrimSpace(c.Param("tool"))
-	if _, known := mcp.EnvironmentCapabilityForTool(tool); !known && session.Spec.AgentEnvGateway == nil {
+	if _, known := mcp.EnvironmentCapabilityForTool(tool); !known && session.Spec.AgentEnvGateway == nil && !businessAllows(&session.Spec, tool) {
 		fail(c, http.StatusBadRequest, "%s is not an environment tool", tool)
 		return
 	}
@@ -132,7 +136,7 @@ func callEnvironmentTool(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the environment tool arguments could not be read: %s", err.Error())
 		return
 	}
-	if session.Spec.AgentEnvGateway != nil {
+	if session.Spec.AgentEnvGateway != nil || businessAllows(&session.Spec, tool) {
 		// MCP tools/call may omit arguments for tools such as env_list.
 		raw = bytes.TrimSpace(raw)
 		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -216,11 +220,31 @@ func callEnvironmentTool(c *gin.Context) {
 	forwardEnvironmentCall(c, &session, group, decision, claims, forwarded)
 }
 
+func environmentCallOperation(capability appv1.EnvironmentCapability, tool string, grouped bool) (appv1.ApprovalOperation, bool) {
+	direct := modification.IsDirectTool(appv1.ToolName(tool))
+	if op, ok := scope.ApprovalOperationForEnvironmentCapability(capability); ok {
+		return op, direct || mcp.EnvironmentToolWritesState(tool)
+	}
+	return appv1.ApprovalOperationUpdate, grouped && direct
+}
+
 // Both kinds of authorization share one short-lived grant and one cancellation path.
 func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, claims mcp.EnvironmentGrantClaims, forwarded json.RawMessage) {
 	ctx := c.Request.Context()
 	tool := claims.Tool
-	if operation, ok := scope.ApprovalOperationForEnvironmentCapability(decision.Capability); ok && (mcp.EnvironmentToolWritesState(tool) || modification.IsDirectTool(appv1.ToolName(tool))) {
+	if claims.GatewayScope != "" && session.Spec.AgentEnvGateway == nil {
+		req, ok := approveBusinessCall(c, session, claims, forwarded)
+		if !ok {
+			return
+		}
+		if req != nil {
+			defer finishCall(c, req)
+			if reason := environmentCallStillAllowed(ctx, session, group, decision, tool); reason != "" {
+				refuseDirectWrite(c, reason)
+				return
+			}
+		}
+	} else if operation, ok := environmentCallOperation(decision.Capability, tool, group != nil); ok {
 		t := decision.Target
 		if claims.GatewayScope != "" {
 			var err error
@@ -628,7 +652,7 @@ func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSessio
 	if live.Status.ExpiresAt == nil || !time.Now().Before(live.Status.ExpiresAt.Time) {
 		return "the session expired while the environment call was running"
 	}
-	if session.Spec.AgentEnvGateway != nil {
+	if session.Spec.AgentEnvGateway != nil || businessAllows(&session.Spec, tool) {
 		return gatewayStillAllowed(ctx, session, live, tool)
 	}
 	currentGroup, err := environmentGroupOf(ctx, live)

@@ -184,7 +184,7 @@ func (v Verifier) Verify(token string) (Session, error) {
 		}
 	}
 
-	return Session{
+	session := Session{
 		UID:                     claims.SessionUID,
 		Owner:                   claims.Subject,
 		SessionNamespace:        claims.SessionNamespace,
@@ -201,7 +201,23 @@ func (v Verifier) Verify(token string) (Session, error) {
 		Capabilities:            append([]scope.Capability(nil), claims.Capabilities...),
 		EnvironmentCapabilities: environmentCapabilitiesOf(claims.EnvironmentCapabilities),
 		AgentEnvGateway:         claims.AgentEnvGateway,
-	}, nil
+	}
+	// Discovery uses the signed tool list. The platform resolves the live
+	// selection and checks the pinned environment again before execution.
+	if session.namespaceScope() && session.AgentEnvGateway == nil {
+		for _, capability := range session.Capabilities {
+			if capability != scope.CapabilityEnvironment {
+				continue
+			}
+			for _, name := range session.Tools {
+				if tool, ok := gatewayCatalogues["user"][name]; ok {
+					session.business = append(session.business, tool)
+				}
+			}
+			break
+		}
+	}
+	return session, nil
 }
 
 // environmentCapabilitiesOf copies the token's environment narrowings into the

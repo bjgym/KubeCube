@@ -161,6 +161,15 @@ func (s *Server) handle(ctx context.Context, session Session, message []byte) ou
 		return outcome{reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Result: map[string]interface{}{}})}
 
 	case "tools/list":
+		// The live selection determines whether a tool accepts an environment ID.
+		if len(session.business) != 0 {
+			tools, err := s.environmentCatalogue(ctx)
+			if err != nil {
+				var auth *PlatformAuthError
+				return outcome{unauthorized: errors.As(err, &auth), forbidden: true, reply: marshal(response{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: codeSessionUnauthorized, Message: "environment catalogue unavailable"}})}
+			}
+			session.business = tools
+		}
 		if session.HasVerificationTool() {
 			if err := s.verificationDiscovery(ctx, session); err != nil {
 				var auth *PlatformAuthError
@@ -382,6 +391,7 @@ func (s *Server) advertised(session Session) []map[string]interface{} {
 	tools := Catalogue()
 	if session.namespaceScope() {
 		tools = append(tools, AgentEnvGatewayTools(session.AgentEnvGateway)...)
+		tools = append(tools, session.business...)
 	}
 
 	out := make([]map[string]interface{}, 0, len(tools))

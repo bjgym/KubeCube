@@ -72,29 +72,38 @@ func (s *Server) invalidateVerification(ctx context.Context, tool string) {
 	default:
 		return
 	}
-	p, ok := s.Handler.(verificationPlatform)
+	p, ok := s.Handler.(environmentPlatform)
 	if ok {
 		_ = p.Do(ctx, http.MethodPost, agentapi.Prefix+environmentToolPathPrefix+"verification_cancel", map[string]any{"forbidden_action": true}, nil)
 	}
 }
 
-type verificationPlatform interface {
+type environmentPlatform interface {
 	Do(context.Context, string, string, interface{}, interface{}) error
 }
 
-func (s *Server) verificationDiscovery(ctx context.Context, session Session) error {
-	p, ok := s.Handler.(verificationPlatform)
-	if !ok || !session.VerificationSession() {
-		return fmt.Errorf("verification unavailable")
+func (s *Server) environmentCatalogue(ctx context.Context) ([]Tool, error) {
+	p, ok := s.Handler.(environmentPlatform)
+	if !ok {
+		return nil, fmt.Errorf("environment catalogue unavailable")
 	}
 	var out struct {
 		Tools []Tool `json:"tools"`
 	}
-	if err := p.Do(ctx, http.MethodGet, agentapi.Prefix+"/environment/tools", nil, &out); err != nil {
+	err := p.Do(ctx, http.MethodGet, agentapi.Prefix+"/environment/tools", nil, &out)
+	return out.Tools, err
+}
+
+func (s *Server) verificationDiscovery(ctx context.Context, session Session) error {
+	if !session.VerificationSession() {
+		return fmt.Errorf("verification unavailable")
+	}
+	tools, err := s.environmentCatalogue(ctx)
+	if err != nil {
 		return err
 	}
 	seen := map[string]bool{}
-	for _, tool := range out.Tools {
+	for _, tool := range tools {
 		if appv1.IsVerificationTool(appv1.ToolName(tool.Name)) {
 			seen[tool.Name] = true
 		}

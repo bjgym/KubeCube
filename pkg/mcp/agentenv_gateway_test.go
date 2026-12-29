@@ -81,9 +81,9 @@ func gatewayTestToken(t *testing.T, record *appv1.AgentSession) Session {
 func TestGatewayNativeDiscoveryAndCalls(t *testing.T) {
 	for _, principal := range []string{"user", "ci", "env"} {
 		t.Run(principal, func(t *testing.T) {
-			count := 52
+			count := 57
 			if principal == "env" {
-				count = 33
+				count = 38
 			}
 			if len(gatewayCatalogues[principal]) != count {
 				t.Fatalf("native tool count = %d, want %d", len(gatewayCatalogues[principal]), count)
@@ -274,5 +274,37 @@ func TestAgentEnvTransportPreservesResultsAndBounds(t *testing.T) {
 	server.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(strings.Repeat(" ", (4<<20)+1))))
 	if res.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversize request returned %d", res.Code)
+	}
+}
+
+func TestBusinessToolsRequireExplicitGrant(t *testing.T) {
+	record := gatewayTestRecord("user")
+	s := record.Spec
+	s.AgentEnvGateway = nil
+	s.Tools = []appv1.ToolName{appv1.ToolListPermissions, "project_list", "shell_exec"}
+	s.Capabilities = nil
+	if len(BusinessTools(&s)) != 0 {
+		t.Fatal("no environment capability")
+	}
+	s.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityEnvironment}
+	if got := BusinessTools(&s); len(got) != 2 {
+		t.Fatalf("owner tools = %v", got)
+	}
+	record.Spec = s
+	token := gatewayTestToken(t, record)
+	seen := map[string]int{}
+	for _, tool := range (&Server{}).advertised(token) {
+		seen[tool["name"].(string)]++
+	}
+	if seen["project_list"] != 1 || seen["shell_exec"] != 1 || seen["project_delete"] != 0 {
+		t.Fatalf("advertised tools = %v", seen)
+	}
+	s.Selection = &appv1.SessionSelection{Mode: appv1.SessionSelectionModeExplicit, Resources: []appv1.TargetObject{{APIVersion: appv1.GroupVersion.String(), Kind: "AgentEnvironment", Namespace: "ns", Name: "env-1", UID: "uid"}}}
+	if got := BusinessTools(&s); len(got) != 1 || got[0].Name != "shell_exec" {
+		t.Fatalf("fixed tools = %v", got)
+	}
+	s.Selection.Resources[0].UID = ""
+	if len(BusinessTools(&s)) != 0 {
+		t.Fatal("missing environment UID")
 	}
 }

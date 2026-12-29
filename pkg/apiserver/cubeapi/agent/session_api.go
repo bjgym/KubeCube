@@ -449,7 +449,7 @@ func buildControlPlaneSession(c *gin.Context, user string, requested *createSess
 		return nil, false
 	}
 	for _, tool := range tools {
-		if !permscope.ScopeAllowsTool(permscope.Kind(target.kind), tool) {
+		if !permscope.ScopeAllowsTool(permscope.Kind(target.kind), tool) && !businessAllows(&requested.Spec, string(tool)) {
 			fail(c, http.StatusBadRequest, "a %s session cannot use the tool %s", target.kind, tool)
 			return nil, false
 		}

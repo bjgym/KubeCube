@@ -122,6 +122,7 @@ type Session struct {
 
 	// AgentEnvGateway is independently granted to tenant and project sessions.
 	AgentEnvGateway *appv1.AgentEnvGateway
+	business        []Tool
 }
 
 const describeSessionTool = "describe_session"
@@ -133,6 +134,11 @@ func (s Session) namespaceScope() bool {
 // describe_session is a filtered view of list_permissions. It has no
 // independent grant, route or token claim.
 func (s Session) platformTool(name string) (Tool, bool) {
+	for _, t := range s.business {
+		if t.Name == name {
+			return t, true
+		}
+	}
 	if s.namespaceScope() && s.AgentEnvGateway != nil {
 		if tool, ok := gatewayCatalogues[s.AgentEnvGateway.Scope][name]; ok {
 			return tool, true
@@ -180,6 +186,13 @@ func (s Session) Authorize(tool Tool) error {
 	case s.HasDeliveryTool() && (!s.DeliveryObserver() || !appv1.IsDeliveryTool(appv1.ToolName(tool.Name))):
 		return &Refusal{Tool: tool.Name, Reason: "delivery observation requires an independent readonly session"}
 	case tool.Class == classAgentEnvGateway:
+		if s.namespaceScope() && s.Scope.Valid() && s.AgentEnvGateway == nil {
+			for _, t := range s.business {
+				if t.Name == tool.Name && s.grants(t.Name) {
+					return nil
+				}
+			}
+		}
 		if !s.namespaceScope() || !s.Scope.Valid() ||
 			!scope.HasCapability(s.Capabilities, scope.CapabilityEnvironment) ||
 			!AgentEnvGatewayAllows(s.AgentEnvGateway, tool.Name) {

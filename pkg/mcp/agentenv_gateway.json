@@ -51,6 +51,28 @@
         "type": "object"
       }
     },
+    "browser_cancel_download": {
+      "name": "browser_cancel_download",
+      "description": "Request cancellation of one active download. Poll browser_downloads for its terminal state.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "guid": {
+            "description": "Download ID from this page",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "guid",
+          "target_id"
+        ],
+        "type": "object"
+      }
+    },
     "browser_click": {
       "name": "browser_click",
       "description": "Click by CSS selector or both viewport coordinates.",
@@ -89,8 +111,16 @@
           }
         ],
         "properties": {
+          "draft_only": {
+            "description": "Restrict actions to draft preparation. Always enforced in Work.",
+            "type": "boolean"
+          },
           "selector": {
             "pattern": "\\S",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           },
           "x": {
@@ -120,9 +150,34 @@
             "description": "default 50, maximum 200",
             "minimum": 0,
             "type": "integer"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "browser_downloads": {
+      "name": "browser_downloads",
+      "description": "Start tracking before triggering a page download. Poll by GUID until completed, canceled or failed. Only completed files have a verified path and SHA-256.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "guid": {
+            "description": "Optional download ID from this page",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_id"
+        ],
         "type": "object"
       }
     },
@@ -134,6 +189,10 @@
         "properties": {
           "expression": {
             "description": "JavaScript expression",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           }
         },
@@ -149,6 +208,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          },
           "timeout_ms": {
             "description": "default 15000",
             "minimum": 0,
@@ -183,6 +246,10 @@
           "only_errors": {
             "description": "only 4xx/5xx and failed requests",
             "type": "boolean"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
           }
         },
         "required": [],
@@ -191,7 +258,7 @@
     },
     "browser_screenshot": {
       "name": "browser_screenshot",
-      "description": "Capture a PNG screenshot; it is saved under .agentenv/artifacts and returned as an image.",
+      "description": "Capture a PNG screenshot as an image and save it with an active Run or under .agentenv/artifacts.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -199,8 +266,16 @@
             "description": "capture the whole page",
             "type": "boolean"
           },
+          "run_id": {
+            "description": "Active Run started by this user in this environment",
+            "type": "string"
+          },
           "save_as": {
             "description": "file name for the artifact",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           }
         },
@@ -218,8 +293,39 @@
             "description": "maximum outline size, default 32000",
             "minimum": 0,
             "type": "integer"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
           }
         },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "browser_switch": {
+      "name": "browser_switch",
+      "description": "Activate one browser page by ID.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_targets": {
+      "name": "browser_targets",
+      "description": "List browser pages with target_id, title, URL and active state.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
       }
@@ -235,12 +341,20 @@
             "description": "Clear the field first. Use false to append.",
             "type": "boolean"
           },
+          "draft_only": {
+            "description": "Restrict actions to draft preparation. Always enforced in Work.",
+            "type": "boolean"
+          },
           "press_enter": {
             "description": "press Enter afterwards",
             "type": "boolean"
           },
           "selector": {
             "description": "CSS selector of an input or textarea",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           },
           "text": {
@@ -251,6 +365,33 @@
         "required": [
           "selector",
           "text"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_upload": {
+      "name": "browser_upload",
+      "description": "Select one allowed file in an input. Verify receipt separately and wait for human confirmation before final submission.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Completed .agentenv/browser/downloads/\u003cguid\u003e for this page or a prepared .agentenv/browser/uploads/\u003cname\u003e file",
+            "type": "string"
+          },
+          "selector": {
+            "description": "CSS selector of a file input",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "selector",
+          "target_id"
         ],
         "type": "object"
       }
@@ -1218,6 +1359,33 @@
         "type": "object"
       }
     },
+    "browser_cancel_download": {
+      "name": "browser_cancel_download",
+      "description": "Request cancellation of one active download. Poll browser_downloads for its terminal state.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "guid": {
+            "description": "Download ID from this page",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "guid",
+          "target_id",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
     "browser_click": {
       "name": "browser_click",
       "description": "Click by CSS selector or both viewport coordinates.",
@@ -1256,12 +1424,20 @@
           }
         ],
         "properties": {
+          "draft_only": {
+            "description": "Restrict actions to draft preparation. Always enforced in Work.",
+            "type": "boolean"
+          },
           "env_id": {
             "description": "target environment ID",
             "type": "string"
           },
           "selector": {
             "pattern": "\\S",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           },
           "x": {
@@ -1297,9 +1473,39 @@
             "description": "default 50, maximum 200",
             "minimum": 0,
             "type": "integer"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
           }
         },
         "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_downloads": {
+      "name": "browser_downloads",
+      "description": "Start tracking before triggering a page download. Poll by GUID until completed, canceled or failed. Only completed files have a verified path and SHA-256.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "guid": {
+            "description": "Optional download ID from this page",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_id",
           "env_id"
         ],
         "type": "object"
@@ -1318,6 +1524,10 @@
           "expression": {
             "description": "JavaScript expression",
             "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
           }
         },
         "required": [
@@ -1335,6 +1545,10 @@
         "properties": {
           "env_id": {
             "description": "target environment ID",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           },
           "timeout_ms": {
@@ -1376,6 +1590,10 @@
           "only_errors": {
             "description": "only 4xx/5xx and failed requests",
             "type": "boolean"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
           }
         },
         "required": [
@@ -1386,7 +1604,7 @@
     },
     "browser_screenshot": {
       "name": "browser_screenshot",
-      "description": "Capture a PNG screenshot; it is saved under .agentenv/artifacts and returned as an image.",
+      "description": "Capture a PNG screenshot as an image and save it with an active Run or under .agentenv/artifacts.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1398,8 +1616,16 @@
             "description": "capture the whole page",
             "type": "boolean"
           },
+          "run_id": {
+            "description": "Active Run started by this user in this environment",
+            "type": "string"
+          },
           "save_as": {
             "description": "file name for the artifact",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
             "type": "string"
           }
         },
@@ -1423,6 +1649,49 @@
             "description": "maximum outline size, default 32000",
             "minimum": 0,
             "type": "integer"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_switch": {
+      "name": "browser_switch",
+      "description": "Activate one browser page by ID.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_id",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_targets": {
+      "name": "browser_targets",
+      "description": "List browser pages with target_id, title, URL and active state.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
           }
         },
         "required": [
@@ -1442,6 +1711,10 @@
             "description": "Clear the field first. Use false to append.",
             "type": "boolean"
           },
+          "draft_only": {
+            "description": "Restrict actions to draft preparation. Always enforced in Work.",
+            "type": "boolean"
+          },
           "env_id": {
             "description": "target environment ID",
             "type": "string"
@@ -1454,6 +1727,10 @@
             "description": "CSS selector of an input or textarea",
             "type": "string"
           },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          },
           "text": {
             "description": "text to type",
             "type": "string"
@@ -1462,6 +1739,38 @@
         "required": [
           "selector",
           "text",
+          "env_id"
+        ],
+        "type": "object"
+      }
+    },
+    "browser_upload": {
+      "name": "browser_upload",
+      "description": "Select one allowed file in an input. Verify receipt separately and wait for human confirmation before final submission.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "env_id": {
+            "description": "target environment ID",
+            "type": "string"
+          },
+          "path": {
+            "description": "Completed .agentenv/browser/downloads/\u003cguid\u003e for this page or a prepared .agentenv/browser/uploads/\u003cname\u003e file",
+            "type": "string"
+          },
+          "selector": {
+            "description": "CSS selector of a file input",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "Page ID from browser_targets. An unavailable ID fails without selecting another page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "selector",
+          "target_id",
           "env_id"
         ],
         "type": "object"

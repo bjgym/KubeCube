@@ -412,7 +412,10 @@ func TestValidateStoredDirectTools(t *testing.T) {
 	env.APIVersion, env.Kind = "app.kubecube.io/v1", "AgentEnvironment"
 	for _, tool := range appv1.ToolNames() {
 		name := string(tool)
-		want := tool == appv1.ToolPodExec || tool == appv1.ToolShellExec || strings.HasPrefix(name, "file_") || strings.HasPrefix(name, "browser_")
+		want := tool == appv1.ToolPodExec || tool == appv1.ToolShellExec || strings.HasPrefix(name, "file_") || strings.HasPrefix(name, "browser_") ||
+			tool == appv1.ToolProcessStart || tool == appv1.ToolProcessStop ||
+			tool == appv1.ToolEnvReset || tool == appv1.ToolEnvDelete || tool == appv1.ToolEnvExpose ||
+			tool == appv1.ToolMiddlewareQuery || tool == appv1.ToolMiddlewareResetSeed || tool == appv1.ToolMiddlewareMount
 		if IsDirectTool(tool) != want {
 			t.Fatalf("direct tool classification: %q", tool)
 		}
@@ -454,5 +457,88 @@ func TestValidateStoredDirectTools(t *testing.T) {
 	pod.UID = CreationNamespacePrefix + "shop"
 	if ValidateStored(pod, op, "") == nil {
 		t.Error("accepted a creation placeholder")
+	}
+}
+
+func TestValidateStoredAgentEnvDirectTools(t *testing.T) {
+	live := func(apiVersion, kind string) appv1.ModificationTarget {
+		return appv1.ModificationTarget{Cluster: "member-a", APIVersion: apiVersion, Kind: kind, Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"}
+	}
+	create := func(apiVersion, kind string) appv1.ModificationTarget {
+		target := live(apiVersion, kind)
+		target.UID, target.ResourceVersion = CreationNamespacePrefix+"shop-uid", CreationResourceVersion
+		return target
+	}
+
+	const (
+		envAPI = "app.kubecube.io/v1"
+		appAPI = "agentenv.kubecube.io/v1"
+	)
+	cases := []struct {
+		tool   appv1.ToolName
+		api    string
+		kind   string
+		create bool
+	}{
+		{appv1.ToolName("env_create"), envAPI, "AgentEnvironment", true},
+		{appv1.ToolName("app_env_create"), envAPI, "AgentEnvironment", true},
+		{appv1.ToolName("app_env_delete"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("app_env_rebuild"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("app_env_runtime_start"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("app_env_runtime_stop"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("middleware_create"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("middleware_attach"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("middleware_detach"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("app_create"), appAPI, "ApplicationBlueprint", true},
+		{appv1.ToolName("app_update"), appAPI, "ApplicationBlueprint", false},
+		{appv1.ToolName("app_delete"), appAPI, "ApplicationBlueprint", false},
+		{appv1.ToolName("project_create"), appAPI, "ProjectRepo", true},
+		{appv1.ToolName("project_update"), appAPI, "ProjectRepo", false},
+		{appv1.ToolName("project_delete"), appAPI, "ProjectRepo", false},
+		{appv1.ToolName("pipeline_run_cancel"), appAPI, "PipelineRun", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.tool), func(t *testing.T) {
+			if !IsDirectTool(tc.tool) {
+				t.Fatal("new direct tool is not classified as direct")
+			}
+			op := appv1.ModificationOperation{Tool: tc.tool, Version: ToolVersion}
+			target := live(tc.api, tc.kind)
+			opposite := create(tc.api, tc.kind)
+			if tc.create {
+				target, opposite = opposite, target
+			}
+			if err := ValidateStored(target, op, ""); err != nil {
+				t.Fatalf("valid direct target refused: %v", err)
+			}
+			if ValidateStored(opposite, op, "") == nil {
+				t.Fatalf("accepted the wrong presence form: %+v", opposite)
+			}
+			wrongKind := target
+			wrongKind.Kind = "Pod"
+			if ValidateStored(wrongKind, op, "") == nil {
+				t.Fatalf("accepted wrong kind %s", wrongKind.Kind)
+			}
+			if tc.create {
+				for _, change := range []func(*appv1.ModificationTarget){
+					func(target *appv1.ModificationTarget) { target.UID = "" },
+					func(target *appv1.ModificationTarget) { target.UID = CreationNamespacePrefix },
+					func(target *appv1.ModificationTarget) { target.ResourceVersion = "" },
+				} {
+					bad := target
+					change(&bad)
+					if ValidateStored(bad, op, "") == nil {
+						t.Errorf("accepted unpinned creation: %+v", bad)
+					}
+				}
+			}
+		})
+	}
+
+	for _, name := range []appv1.ToolName{"env_list", "env_get", "middleware_status", "project_get", "app_get", "app_env_list", "pipeline_run_get", "pipeline_run_logs"} {
+		if IsDirectTool(name) {
+			t.Errorf("%q is a read tool, not a direct write", name)
+		}
 	}
 }

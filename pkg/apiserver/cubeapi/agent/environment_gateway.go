@@ -83,8 +83,15 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 	var claims mcp.EnvironmentGrantClaims
 	spec := &session.Spec
 	gateway := spec.AgentEnvGateway
-	if err := mcp.ValidateGatewaySpec(spec); err != nil || !mcp.AgentEnvGatewayAllows(gateway, tool) {
-		fail(c, http.StatusForbidden, "this session does not grant the AgentEnv gateway tool %s", tool)
+	access, fixed := "user", ""
+	if gateway != nil {
+		if err := mcp.ValidateGatewaySpec(spec); err != nil || !mcp.AgentEnvGatewayAllows(gateway, tool) {
+			fail(c, http.StatusForbidden, "this session does not grant the AgentEnv gateway tool %s", tool)
+			return claims, false
+		}
+		access, fixed = gateway.Scope, gateway.EnvironmentID
+	} else if !businessAllows(spec, tool) {
+		fail(c, http.StatusForbidden, "the session does not grant this operation")
 		return claims, false
 	}
 	ctx := c.Request.Context()
@@ -105,9 +112,11 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 	if !authorizeNow(c, constants.LocalCluster, spec.Owner.User, constants.CreateVerb, target.namespace, "agentsessions", "") {
 		return claims, false
 	}
-	if err := checkGatewayOwner(ctx, spec.Owner.User, gateway, target); err != nil {
-		fail(c, http.StatusForbidden, "%s", err.Error())
-		return claims, false
+	if gateway != nil {
+		if err := checkGatewayOwner(ctx, spec.Owner.User, gateway, target); err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return claims, false
+		}
 	}
 	cluster := spec.Scope.Ref.Cluster
 	if _, grain := multicluster.NamespaceGrainOf(cluster); grain {
@@ -128,12 +137,37 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 		groupUID = gid
 	}
 	claims = mcp.EnvironmentGrantClaims{
-		Tool: tool, Capability: mcp.AgentEnvGatewayCapability, GatewayScope: gateway.Scope,
-		EnvironmentID: gateway.EnvironmentID, GroupUID: groupUID, Tenant: target.tenant,
+		Tool: tool, Capability: mcp.AgentEnvGatewayCapability, GatewayScope: access,
+		EnvironmentID: fixed, GroupUID: groupUID, Tenant: target.tenant,
 		Cluster: cluster, Namespaces: namespaces,
 	}
 	if target.kind == appv1.SessionScopeKindProject {
 		claims.Project = target.name
+	}
+	if gateway == nil && spec.Selection != nil && spec.Selection.Mode == appv1.SessionSelectionModeExplicit {
+		var anchor *appv1.TargetObject
+		for j := range spec.Selection.Resources {
+			obj := &spec.Selection.Resources[j]
+			if obj.Kind != "AgentEnvironment" {
+				continue
+			}
+			if anchor != nil || obj.UID == "" || obj.Namespace == "" || obj.APIVersion != appv1.GroupVersion.String() {
+				fail(c, 403, "select one pinned environment")
+				return claims, false
+			}
+			anchor = obj
+		}
+		if anchor == nil {
+			fail(c, 403, "missing selected environment")
+			return claims, false
+		}
+		claims.GatewayScope, claims.EnvironmentID = "env", anchor.Name
+		t, err := gatewayTarget(ctx, claims, raw)
+		if err != nil || t.AnchorUID != anchor.UID || t.Namespace != anchor.Namespace {
+			fail(c, 403, "the selected environment is no longer available")
+			return claims, false
+		}
+		claims.Namespaces = []string{anchor.Namespace}
 	}
 	return claims, true
 }
@@ -178,7 +212,7 @@ func gatewayCreationNamespace(ctx context.Context, session *appv1.AgentSession, 
 }
 
 func gatewayStillAllowed(ctx context.Context, previous, live *appv1.AgentSession, tool string) string {
-	if !reflect.DeepEqual(previous.Spec, live.Spec) || !mcp.AgentEnvGatewayAllows(live.Spec.AgentEnvGateway, tool) {
+	if !reflect.DeepEqual(previous.Spec, live.Spec) || !(mcp.AgentEnvGatewayAllows(live.Spec.AgentEnvGateway, tool) || businessAllows(&live.Spec, tool)) {
 		return "the gateway session permissions changed during execution"
 	}
 	allowed, err := permissionRequestNamespaces(ctx, live)
@@ -242,4 +276,19 @@ func gatewayTarget(ctx context.Context, claims mcp.EnvironmentGrantClaims, raw j
 		return target, fmt.Errorf("no live environment in the session scope")
 	}
 	return target, nil
+}
+
+func businessAllows(spec *appv1.AgentSessionSpec, name string) bool {
+	if spec.AgentEnvGateway != nil || spec.Scope == nil || spec.Scope.Kind == appv1.SessionScopeKindResourceGroup {
+		return false
+	}
+	if sel := spec.Selection; sel != nil && sel.Mode == appv1.SessionSelectionModeDynamic {
+		return false
+	}
+	for _, t := range mcp.BusinessTools(spec) {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
 }

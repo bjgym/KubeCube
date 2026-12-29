@@ -91,13 +91,20 @@ func IsRequestTool(name appv1.ToolName) bool {
 	return false
 }
 
-// IsDirectTool reports whether a name is one of the direct operation tools.
-// These tools bypass the request-only catalogue and target exactly one v1 Pod
-// or one app.kubecube.io/v1 AgentEnvironment.
-func IsDirectTool(tool appv1.ToolName) bool {
+// directTarget is the exact target identity one direct tool accepts. create
+// marks an operation that creates the target object itself, so its identity is
+// pinned to the namespace UID and absence instead of a live object.
+type directTarget struct {
+	apiVersion string
+	kind       string
+	create     bool
+}
+
+func directTargetOf(tool appv1.ToolName) (directTarget, bool) {
 	switch tool {
-	case appv1.ToolPodExec,
-		appv1.ToolShellExec,
+	case appv1.ToolPodExec:
+		return directTarget{apiVersion: "v1", kind: "Pod"}, true
+	case appv1.ToolShellExec,
 		appv1.ToolFileList,
 		appv1.ToolFileRead,
 		appv1.ToolFileWrite,
@@ -113,11 +120,47 @@ func IsDirectTool(tool appv1.ToolName) bool {
 		appv1.ToolBrowserSwitch,
 		appv1.ToolBrowserDownloads,
 		appv1.ToolBrowserCancelDownload,
-		appv1.ToolBrowserUpload:
-		return true
+		appv1.ToolBrowserUpload,
+		appv1.ToolProcessStart,
+		appv1.ToolProcessStop,
+		appv1.ToolEnvReset,
+		appv1.ToolEnvDelete,
+		appv1.ToolEnvExpose,
+		appv1.ToolMiddlewareQuery,
+		appv1.ToolMiddlewareResetSeed,
+		appv1.ToolMiddlewareMount,
+		appv1.ToolName("middleware_create"),
+		appv1.ToolName("middleware_attach"),
+		appv1.ToolName("middleware_detach"),
+		appv1.ToolName("app_env_delete"),
+		appv1.ToolName("app_env_rebuild"),
+		appv1.ToolName("app_env_runtime_start"),
+		appv1.ToolName("app_env_runtime_stop"):
+		return directTarget{apiVersion: "app.kubecube.io/v1", kind: "AgentEnvironment"}, true
+	case appv1.ToolName("env_create"), appv1.ToolName("app_env_create"):
+		return directTarget{apiVersion: "app.kubecube.io/v1", kind: "AgentEnvironment", create: true}, true
+	case appv1.ToolName("project_create"):
+		return directTarget{apiVersion: "agentenv.kubecube.io/v1", kind: "ProjectRepo", create: true}, true
+	case appv1.ToolName("project_update"), appv1.ToolName("project_delete"):
+		return directTarget{apiVersion: "agentenv.kubecube.io/v1", kind: "ProjectRepo"}, true
+	case appv1.ToolName("app_create"):
+		return directTarget{apiVersion: "agentenv.kubecube.io/v1", kind: "ApplicationBlueprint", create: true}, true
+	case appv1.ToolName("app_update"), appv1.ToolName("app_delete"):
+		return directTarget{apiVersion: "agentenv.kubecube.io/v1", kind: "ApplicationBlueprint"}, true
+	case appv1.ToolName("pipeline_run_cancel"):
+		return directTarget{apiVersion: "agentenv.kubecube.io/v1", kind: "PipelineRun"}, true
 	default:
-		return false
+		return directTarget{}, false
 	}
+}
+
+// IsDirectTool reports whether a name is one of the direct operation tools.
+// These tools bypass the request-only catalogue and target exactly one v1 Pod,
+// one app.kubecube.io/v1 AgentEnvironment, or one agentenv.kubecube.io/v1
+// ProjectRepo, ApplicationBlueprint or PipelineRun.
+func IsDirectTool(tool appv1.ToolName) bool {
+	_, ok := directTargetOf(tool)
+	return ok
 }
 
 // KindsFor returns the workload kinds a tool may target.
@@ -226,11 +269,15 @@ func ValidateStored(target appv1.ModificationTarget, op appv1.ModificationOperat
 }
 
 // validateDirectOperation checks a direct operation's own exact target scope.
-// Pod exec may only target v1 Pods; shell, file and browser tools may only
-// target app.kubecube.io/v1 AgentEnvironments. Running processes, env and
-// middleware tools are not direct tools and are not accepted here.
+// Pod exec may only target v1 Pods. Environment, process, env and middleware
+// tools target app.kubecube.io/v1 AgentEnvironments, project tools target
+// ProjectRepos, application tools target ApplicationBlueprints and the pipeline
+// cancel tool targets a PipelineRun. A tool that creates its target object must
+// pin the namespace UID and an absent name; every other direct tool must target
+// a live object.
 func validateDirectOperation(target appv1.ModificationTarget, op appv1.ModificationOperation) error {
-	if !IsDirectTool(op.Tool) {
+	targetSpec, ok := directTargetOf(op.Tool)
+	if !ok {
 		return fmt.Errorf("the tool %q is not a direct modification tool", op.Tool)
 	}
 	if op.Version != ToolVersion {
@@ -239,17 +286,14 @@ func validateDirectOperation(target appv1.ModificationTarget, op appv1.Modificat
 	if target.Namespace == "" || target.Name == "" {
 		return fmt.Errorf("the target must name a namespace and an object")
 	}
-	var apiVersion, kind string
-	if op.Tool == appv1.ToolPodExec {
-		apiVersion, kind = "v1", "Pod"
-	} else {
-		apiVersion, kind = "app.kubecube.io/v1", "AgentEnvironment"
-	}
-	if target.APIVersion != apiVersion || target.Kind != kind {
-		return fmt.Errorf("the tool %q must target %s %s, not %s %s", op.Tool, apiVersion, kind, target.APIVersion, target.Kind)
+	if target.APIVersion != targetSpec.apiVersion || target.Kind != targetSpec.kind {
+		return fmt.Errorf("the tool %q must target %s %s, not %s %s", op.Tool, targetSpec.apiVersion, targetSpec.kind, target.APIVersion, target.Kind)
 	}
 	if op.Replicas != nil || op.Container != "" || op.Image != "" {
 		return fmt.Errorf("%s takes no replicas, container or image", op.Tool)
+	}
+	if targetSpec.create {
+		return validateCreationPin(target)
 	}
 	if strings.HasPrefix(target.UID, CreationNamespacePrefix) || target.ResourceVersion == CreationResourceVersion {
 		return fmt.Errorf("a direct operation cannot target an absent object")

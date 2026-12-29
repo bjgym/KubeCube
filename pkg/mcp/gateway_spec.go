@@ -41,6 +41,24 @@ import (
 // is a separate delegation. Its exact native tool list must never widen an
 // existing resource selection or change the approval mode of Kubernetes tools.
 func ValidateGatewaySpec(spec *appv1.AgentSessionSpec) error {
+	if spec != nil && spec.AgentEnvGateway == nil {
+		offered := BusinessTools(spec)
+		for _, t := range spec.Tools {
+			if !IsBusinessTool(t) && !(spec.Scope != nil && spec.Scope.Kind != appv1.SessionScopeKindResourceGroup && scope.IsEnvironmentTool(string(t))) {
+				continue
+			}
+			found := false
+			for _, item := range offered {
+				if item.Name == string(t) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("tool %s requires an explicit matching environment grant", t)
+			}
+		}
+	}
 	if spec == nil || spec.AgentEnvGateway == nil {
 		return nil
 	}

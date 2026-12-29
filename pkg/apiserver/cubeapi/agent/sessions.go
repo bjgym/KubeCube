@@ -592,7 +592,7 @@ func validateTools(tools []appv1.ToolName) error {
 		known[name] = true
 	}
 	for _, name := range tools {
-		if !known[name] {
+		if !known[name] && !mcp.IsBusinessTool(name) {
 			return errString("the session asks for tool " + string(name) + ", which is not one of the tools the platform offers")
 		}
 	}
