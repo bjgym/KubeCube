@@ -43,6 +43,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/authorization"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/cluster"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/healthz"
+	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/helm"
 	cubeinstall "github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/install"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/k8s"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/key"
@@ -100,6 +101,7 @@ func registerCubeAPI(cfg *Config) http.Handler {
 	// requests. They are registered here, after the middlewares, because they are
 	// the console's calls and carry a person's token.
 	cubeagent.NewHandler().AddApisTo(router)
+	helm.Register(router)
 	alerttest.Register(router)
 
 	// Platform MCP personal-centre APIs: the external authorizations a person

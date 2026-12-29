@@ -1,6 +1,8 @@
 # Copyright 2026 KubeCube Authors
 # SPDX-License-Identifier: LicenseRef-MITC
 # Native Go cross-compilation keeps target architecture executables out of RUN.
+# The offline builder disables networking. For Git chart sources, supply a local
+# BASE_IMAGE with Git (2.31+) and the CA bundle installed for the target platform.
 ARG BASE_IMAGE=alpine:3.18
 FROM ${BASE_IMAGE} AS cube
 WORKDIR /

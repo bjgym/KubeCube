@@ -1,3 +1,7 @@
+# Unreleased
+
+- Add the workspace Helm API for release inventory, guarded adoption, previews, independent approvals, execution and history. Support project grants for Git over HTTPS, indexed HTTPS Chart repositories, OCI and offline packages.
+
 # v1.8.9
 
 - Admit scoped modification requests and carry the environment target cluster through the approval decision.
