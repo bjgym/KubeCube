@@ -2,6 +2,10 @@
 
 - Apply administrator resource and operation defaults through the same decision and validation path as session overrides.
 
+# Cube image v1.8.5 and MCP image v0.1.2
+
+- Use one session approval policy and resume live Pod exec, environment shell, file and browser calls after consent. Upgrade the session CRDs and console together.
+
 # v1.9.3
 
 ## Fix
