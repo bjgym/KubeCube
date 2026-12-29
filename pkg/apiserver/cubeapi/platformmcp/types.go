@@ -165,12 +165,21 @@ func (i Identity) AllowsTool(name string) bool {
 // authorization input: every tool still checks the user's RBAC and the target
 // object's own scope.
 type PageContext struct {
-	Route     string `json:"route,omitempty"`
-	Cluster   string `json:"cluster,omitempty"`
-	Tenant    string `json:"tenant,omitempty"`
-	Project   string `json:"project,omitempty"`
-	Namespace string `json:"namespace,omitempty"`
-	Resource  string `json:"resource,omitempty"`
+	Group        string `json:"group,omitempty"`
+	GroupUID     string `json:"groupUID,omitempty"`
+	Session      string `json:"session,omitempty"`
+	SessionUID   string `json:"sessionUID,omitempty"`
+	ApprovalName string `json:"approvalName,omitempty"`
+	ApprovalKind string `json:"approvalKind,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	Name         string `json:"name,omitempty"`
+	APIVersion   string `json:"apiVersion,omitempty"`
+	Route        string `json:"route,omitempty"`
+	Cluster      string `json:"cluster,omitempty"`
+	Tenant       string `json:"tenant,omitempty"`
+	Project      string `json:"project,omitempty"`
+	Namespace    string `json:"namespace,omitempty"`
+	Resource     string `json:"resource,omitempty"`
 }
 
 // Navigation is the page a platform tool is associated with. The assistant
@@ -184,11 +193,6 @@ type Navigation struct {
 
 	// Resource names the object the page shows, when the tool resolved one.
 	Resource *NavigationResource `json:"resource,omitempty"`
-
-	// Prefill is an optional form prefill the assistant may present on the
-	// destination page. Values are plain JSON scalars or arrays; a form owner
-	// must still validate them against the API it submits to.
-	Prefill map[string]interface{} `json:"prefill,omitempty"`
 }
 
 // NavigationResource identifies the platform object a navigation points at.
@@ -199,12 +203,9 @@ type NavigationResource struct {
 	Cluster   string `json:"cluster,omitempty"`
 }
 
-// Confirmation describes an action the platform MCP will not perform itself.
-// A sensitive write returns this object and the console path the human must
-// open; the human completes the existing RBAC-protected form. The assistant
-// also receives it as navigation, while an external client receives the data
-// without navigation metadata.
+// Confirmation is the validated action shared by the two presentation layers.
 type Confirmation struct {
+	TargetUID   string                 `json:"-"`
 	Required    bool                   `json:"required"`
 	Action      string                 `json:"action,omitempty"`
 	Summary     string                 `json:"summary,omitempty"`

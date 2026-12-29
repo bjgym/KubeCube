@@ -39,6 +39,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/audit"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/recovery"
@@ -56,6 +57,7 @@ type AuthorizeFunc func(ctx context.Context, cluster, user string, attrs authori
 
 // Handler serves the platform MCP endpoint and its personal-centre API.
 type Handler struct {
+	handoffClient client.Client
 	// Grants persists external authorizations. A nil store refuses external
 	// calls and grant management rather than inventing an in-memory store in a
 	// deployment where revocations would not survive a restart.
@@ -182,6 +184,9 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 		r.DELETE("/grants/:id", h.revokeGrant)
 		r.POST("/grants/:id/revoke", h.revokeGrant)
 		r.GET("/capabilities", h.listCapabilities)
+		if base == "/platformmcp" {
+			r.POST("/handoffs/consume", h.consumeHandoff)
+		}
 		r.GET("/me", h.me)
 	}
 }

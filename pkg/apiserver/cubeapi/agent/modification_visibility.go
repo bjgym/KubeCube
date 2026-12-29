@@ -41,6 +41,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 // modificationView is one request as a human caller may see it. Every verdict
@@ -324,4 +325,35 @@ func (h *Handler) getModificationRequestFor(ctx context.Context, namespace, name
 		return nil, err
 	}
 	return request, nil
+}
+
+// PermissionRequestDecidable reports whether caller may decide this permission
+// request under the same audience and grant-scope rule the console uses.
+func PermissionRequestDecidable(ctx context.Context, caller string, request *appv1.PermissionRequest) bool {
+	if request == nil {
+		return false
+	}
+	return readRequestView(ctx, caller, request).Decidable
+}
+
+// ChangeRequestDecidable reports whether caller may record a decision for this
+// change request: the request must still await this caller and the caller must
+// hold its live read and approvals-subresource authorization.
+func ChangeRequestDecidable(ctx context.Context, caller string, change *appv1.ChangeRequest) bool {
+	if change == nil || change.Spec.GroupRef.Cluster == "" || !awaitingApproval(change, caller) {
+		return false
+	}
+	cluster := change.Spec.GroupRef.Cluster
+	if err := checkReadAuthorized(ctx, cluster, caller, change.Namespace, "changerequests"); err != nil {
+		return false
+	}
+	return checkAuthorize(ctx, cluster, caller,
+		sessionAuthorizerAttributes(caller, constants.UpdateVerb, change.Namespace, "changerequests", changeRequestSubresourceApprovals)) == nil
+}
+
+// ModificationRequestDecidable reports whether caller may see and decide this
+// modification request under the console's own live visibility rule.
+func ModificationRequestDecidable(ctx context.Context, caller string, request *appv1.ModificationRequest) bool {
+	view, visible := modificationViewOf(ctx, caller, request)
+	return visible && view.Decidable
 }

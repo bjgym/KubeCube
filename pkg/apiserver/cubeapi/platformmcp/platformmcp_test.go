@@ -34,8 +34,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +46,7 @@ import (
 	"github.com/golang-jwt/jwt"
 	"k8s.io/api/authentication/v1beta1"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	"github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/audit"
@@ -891,8 +894,9 @@ func TestListAuditRecordsUsesQuerierAndKeepsExternalNavigationFree(t *testing.T)
 
 func TestPrepareToolsReturnConfirmationAndNoExternalNavigation(t *testing.T) {
 	now := time.Now()
-	pivot := &fakePivot{}
+	pivot := &fakePivot{groups: []ResourceGroupSummary{{Namespace: "demo", Name: "web", Cluster: "cluster-a", UID: "uid-web"}}}
 	h, store := newHandlerFor(now, allowAuthorization, pivot, nil, nil)
+	h.handoffClient = fake.NewClientBuilder().Build()
 	router := newMCPRouter(h)
 
 	args := map[string]interface{}{
@@ -918,7 +922,7 @@ func TestPrepareToolsReturnConfirmationAndNoExternalNavigation(t *testing.T) {
 		t.Errorf("prepare navigation = %v", navigation["path"])
 	}
 	prepared := structured["result"].(map[string]interface{})
-	if prepared["required"] != true || prepared["consolePath"] == nil {
+	if prepared["requiresHumanSubmit"] != true || prepared["consolePath"] == nil {
 		t.Errorf("prepare result is not a confirmation: %s", assistant.Body.String())
 	}
 
@@ -938,14 +942,50 @@ func TestPrepareToolsReturnConfirmationAndNoExternalNavigation(t *testing.T) {
 		t.Errorf("external prepare result carried navigation: %s", external.Body.String())
 	}
 	prepared = structured["result"].(map[string]interface{})
-	if prepared["required"] != true || prepared["consolePath"] == nil {
-		t.Errorf("external prepare result lost its confirmation: %s", external.Body.String())
+	if prepared["requiresHumanSubmit"] != true || prepared["consolePath"] != nil || prepared["handoff"] == nil {
+		t.Fatal("external result must carry a handoff without browser state")
+	}
+	u, err := url.Parse(prepared["handoff"].(map[string]interface{})["openUrl"].(string))
+	if err != nil || u.RawQuery != "" || !strings.HasPrefix(u.Fragment, "handoff=") {
+		t.Fatal("invalid handoff link")
+	}
+	ref := strings.TrimPrefix(u.Fragment, "handoff=")
+	body, _ := json.Marshal(gin.H{"ref": ref})
+	var secrets corev1.SecretList
+	if err := h.handoffClient.List(context.Background(), &secrets); err != nil || len(secrets.Items) != 1 {
+		t.Fatal("expected one server-side draft")
+	}
+	for _, data := range secrets.Items[0].Data {
+		if bytes.Contains(data, []byte(ref)) || bytes.Contains(data, []byte(token)) {
+			t.Fatal("handoff stored a raw reference or credential")
+		}
+	}
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set(constants.UserName, c.GetHeader("Test-User")) })
+	h.AddApisTo(r)
+	consume := func(user string) *httptest.ResponseRecorder {
+		return postJSON(r, constants.ApiPathRoot+"/platformmcp/handoffs/consume", string(body), map[string]string{"Test-User": user})
+	}
+	if consume("not-the-owner").Code < 400 {
+		t.Fatal("another user consumed the draft")
+	}
+	pivot.groups[0].UID = "replacement"
+	if consume(grant.Owner).Code < 400 {
+		t.Fatal("same-name replacement accepted")
+	}
+	pivot.groups[0].UID = "uid-web"
+	got := consume(grant.Owner)
+	if got.Code != 200 || !strings.Contains(got.Body.String(), prepared["draftId"].(string)) || strings.Contains(got.Body.String(), ref) {
+		t.Fatalf("owner could not recover the same draft: %d", got.Code)
+	}
+	if consume(grant.Owner).Code < 400 {
+		t.Fatal("handoff was reusable")
 	}
 }
 
 func TestPrepareAgentSessionSchemaAndPrefill(t *testing.T) {
 	now := time.Now()
-	h, _ := newHandlerFor(now, allowAuthorization, &fakePivot{}, nil, nil)
+	h, _ := newHandlerFor(now, allowAuthorization, &fakePivot{groups: []ResourceGroupSummary{{Namespace: "demo", Name: "web", Cluster: "cluster-a", UID: "uid-web"}}}, nil, nil)
 	router := newMCPRouter(h)
 	headers := map[string]string{"Authorization": "Bearer " + consoleToken(t, "alice")}
 
@@ -978,8 +1018,8 @@ func TestPrepareAgentSessionSchemaAndPrefill(t *testing.T) {
 		t.Fatalf("prepare_agent_session = %s", recorder.Body.String())
 	}
 	prepared := result["structuredContent"].(map[string]interface{})["result"].(map[string]interface{})
-	prefill := prepared["prefill"].(map[string]interface{})
-	if len(prefill) != 6 || prefill["action"] != "create" || prefill["session"] != "staging" || prefill["ttl"] != "2h" {
+	prefill := prepared["fields"].(map[string]interface{})
+	if len(prefill) != 2 || prepared["action"] != "agent_session_create" || prefill["session"] != "staging" || prefill["ttl"] != "2h" {
 		t.Errorf("prepare_agent_session prefill = %v", prefill)
 	}
 }
@@ -1090,5 +1130,51 @@ func TestLiveRBACRevocationTakesEffectOnNextCall(t *testing.T) {
 	response = decodeRPC(t, second)
 	if !response["result"].(map[string]interface{})["isError"].(bool) {
 		t.Fatalf("RBAC removal did not take effect on the next call: %s", second.Body.String())
+	}
+}
+
+func TestHandoffExpiryAndCleanup(t *testing.T) {
+	now := time.Now()
+	h, _ := newTestHandler(now, allowAuthorization)
+	h.Now = func() time.Time { return now }
+	h.handoffClient = fake.NewClientBuilder().Build()
+	ctx := context.Background()
+	id := Identity{User: "alice", Mode: ModeExternal, GrantID: "short", ExpiresAt: now.Add(time.Minute)}
+	_, expiry, err := h.issueHandoff(ctx, id, "prepare_platform_user", json.RawMessage("{}"), "draft", "")
+	if err != nil || !expiry.Equal(id.ExpiresAt) {
+		t.Fatal("expiry must not exceed the grant", err)
+	}
+	id.ExpiresAt = now.Add(time.Hour)
+	_, expiry, err = h.issueHandoff(ctx, id, "prepare_platform_user", json.RawMessage("{}"), "draft2", "")
+	if err != nil || !expiry.Equal(now.Add(10*time.Minute)) {
+		t.Fatal("handoff lifetime", err)
+	}
+	now = now.Add(2 * time.Minute)
+	h.cleanupHandoffs(ctx)
+	var secrets corev1.SecretList
+	if err = h.handoffClient.List(ctx, &secrets); err != nil || len(secrets.Items) != 1 {
+		t.Fatal("cleanup should leave the live draft", err)
+	}
+}
+
+func TestPrepareContextAndAllowlist(t *testing.T) {
+	h, _ := newHandlerFor(time.Now(), allowAuthorization, &fakePivot{groups: []ResourceGroupSummary{{Namespace: "team", Name: "proof", UID: "a", Cluster: "pivot"}}}, nil, nil)
+	tool, _ := h.lookupTool("prepare_agent_session")
+	call := &Call{Tool: tool, Identity: Identity{User: "alice", Mode: ModeAssistant, Page: PageContext{Cluster: "pivot", Namespace: "team", Group: "proof"}}, Arguments: json.RawMessage(`{"action":"create"}`)}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	result, err := h.runPlatformTool(context.Background(), c, call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft := result["result"].(map[string]interface{})
+	if draft["action"] != "agent_session_create" || draft["handoff"] != nil || !strings.Contains(draft["consolePath"].(string), "/sessions?") {
+		t.Fatal("assistant must target the session wizard")
+	}
+	call.Identity.Mode = ModeExternal
+	for _, bad := range []string{`{"action":"create"}`, `{"action":"create","cluster":"pivot","token":"not-allowed"}`, `{"action":"create","cluster":"pivot","group":{"password":"not-allowed"}}`} {
+		call.Arguments = json.RawMessage(bad)
+		if normalizeArguments(call) == nil {
+			t.Fatal("accepted missing target or undeclared field")
+		}
 	}
 }

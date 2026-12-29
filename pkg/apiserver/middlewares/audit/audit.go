@@ -156,6 +156,16 @@ func (h *Handler) handle(c *gin.Context, w *responseBodyWriter) {
 		e = h.handleProxyApi(ctx, c, *e)
 	}
 
+	// A draft ID is only a correlation hint. Actor, route and outcome
+	// always come from the actual console request, never the handoff.
+	if id, err := uuid.Parse(c.GetHeader("X-KubeCube-Draft-ID")); err == nil && id != uuid.Nil && draftSubmission(c) {
+		if e.EventName == "" {
+			e.EventName = "PlatformMCP.FormSubmit"
+			e.Description = e.EventName
+			e.ResponseElements = ""
+			e.ErrorMessage = ""
+		}
+	}
 	if e.EventName != "" {
 		sendEvent(e)
 	}
@@ -441,6 +451,17 @@ func getUserIdentity(c *gin.Context) *UserIdentity {
 	return userIdentity
 }
 
+func draftSubmission(c *gin.Context) bool {
+	switch c.Request.Method {
+	case "POST", "PATCH", "DELETE":
+		switch strings.Split(strings.TrimPrefix(c.Request.URL.Path, constants.ApiPathRoot+"/"), "/")[0] {
+		case "agentsessions", "resourcegroups", "permissionrequests", "changerequests", "modificationrequests", "user":
+			return true
+		}
+	}
+	return false
+}
+
 // ConsistParameters includes header、body and queryString
 func ConsistParameters(c *gin.Context, body []byte) string {
 	var parameters parameters
@@ -454,6 +475,9 @@ func ConsistParameters(c *gin.Context, body []byte) string {
 				break
 			}
 		}
+	}
+	if id, err := uuid.Parse(c.GetHeader("X-KubeCube-Draft-ID")); err == nil && id != uuid.Nil && draftSubmission(c) {
+		parameters.DraftID = id.String()
 	}
 	parameters.Headers = headers
 	parameters.Body = c.GetString(audit.EventRequestBody)
@@ -477,6 +501,7 @@ func ConsistParameters(c *gin.Context, body []byte) string {
 }
 
 type parameters struct {
+	DraftID string              `json:"draftId,omitempty"`
 	Query   map[string]string   `json:"querystring"`
 	Body    string              `json:"body"`
 	Headers map[string][]string `json:"header"`
