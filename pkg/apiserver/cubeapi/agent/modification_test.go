@@ -458,6 +458,9 @@ func TestModificationSubmissionOwnerConsentExecutesOnce(t *testing.T) {
 	if view.Request == nil || view.Request.Status.Phase != appv1.ModificationRequestPhaseApplied {
 		t.Fatalf("after consent phase = %+v, want Applied: %s", view.Request, consented.Body.String())
 	}
+	if view.Why != "the Kubernetes write was accepted; this does not claim rollout completion" {
+		t.Fatalf("normal change why = %q", view.Why)
+	}
 	if patchUser != "alice" || patchVerb != "patch" || patchResource != "deployments" || patchNamespace != modTestNamespace {
 		t.Fatalf("owner live RBAC was checked as user=%q verb=%q resource=%q namespace=%q", patchUser, patchVerb, patchResource, patchNamespace)
 	}
@@ -1004,7 +1007,12 @@ func TestDirectCallUsesExistingConsent(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if len(rec.calls) != 0 || getModification(t, s.Namespace, req.Name).Status.Phase != appv1.ModificationRequestPhaseApplied {
+	final := getModification(t, s.Namespace, req.Name)
+	if len(rec.calls) != 0 || final.Status.Phase != appv1.ModificationRequestPhaseApplied {
 		t.Fatal("the original handler did not exclusively finish the call")
+	}
+	finalView, visible := modificationViewOf(context.Background(), "alice", final)
+	if !visible || finalView.Why != "the approved call completed" {
+		t.Fatalf("direct call view = %+v (visible %v)", finalView, visible)
 	}
 }

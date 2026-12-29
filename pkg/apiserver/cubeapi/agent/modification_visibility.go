@@ -195,7 +195,11 @@ func modificationViewOf(ctx context.Context, caller string, request *appv1.Modif
 			view.Why = "the final approval claimed the one execution attempt"
 		}
 	case appv1.ModificationRequestPhaseApplied:
-		view.Why = "the Kubernetes write was accepted; this does not claim rollout completion"
+		if modification.IsDirectTool(request.Spec.Operation.Tool) {
+			view.Why = "the approved call completed"
+		} else {
+			view.Why = "the Kubernetes write was accepted; this does not claim rollout completion"
+		}
 	case appv1.ModificationRequestPhaseFailed:
 		view.Why = request.Status.Message
 		if view.Why == "" {
