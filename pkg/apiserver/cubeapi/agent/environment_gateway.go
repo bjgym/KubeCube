@@ -126,6 +126,11 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 	namespaces := set.ScopeNamespaces()
 	sort.Strings(namespaces)
 	var groupUID string
+	claimsProject := ""
+	verified := false
+	if target.kind == appv1.SessionScopeKindProject {
+		claimsProject = target.name
+	}
 	if tool == "env_create" || tool == "app_env_create" {
 		// Only the authorized destination is delegated for provisioning.
 		ns, gid, err := gatewayCreationNamespace(ctx, session, tool, raw, namespaces)
@@ -135,14 +140,27 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 		}
 		namespaces = []string{ns}
 		groupUID = gid
+		if gateway == nil {
+			// AgentEnv cannot read Namespaces in local mode. Verify the real
+			// destination ownership here and sign those live values; the old
+			// Gateway path keeps its existing behavior.
+			actual, err := memberScope(ctx, cluster, ns)
+			if err != nil {
+				fail(c, http.StatusForbidden, "the creation namespace ownership could not be verified: %s", err.Error())
+				return claims, false
+			}
+			if actual.PlatformOwned || actual.Tenant == "" || actual.Tenant != target.tenant ||
+				(target.kind == appv1.SessionScopeKindProject && actual.Project != target.name) {
+				fail(c, http.StatusForbidden, "the creation namespace is outside the session's tenant or project")
+				return claims, false
+			}
+			claimsProject, verified = actual.Project, true
+		}
 	}
 	claims = mcp.EnvironmentGrantClaims{
 		Tool: tool, Capability: mcp.AgentEnvGatewayCapability, GatewayScope: access,
-		EnvironmentID: fixed, GroupUID: groupUID, Tenant: target.tenant,
+		EnvironmentID: fixed, GroupUID: groupUID, Tenant: target.tenant, Project: claimsProject, PlacementVerified: verified,
 		Cluster: cluster, Namespaces: namespaces,
-	}
-	if target.kind == appv1.SessionScopeKindProject {
-		claims.Project = target.name
 	}
 	if gateway == nil && spec.Selection != nil && spec.Selection.Mode == appv1.SessionSelectionModeExplicit {
 		var anchor *appv1.TargetObject

@@ -95,9 +95,10 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 	tool := claims.Tool
 	i := ModificationImpact{Tool: appv1.ToolName(tool), Cluster: claims.Cluster, Namespace: s.Namespace, APIVersion: businessAPI, Operation: appv1.ApprovalOperationUpdate, Exists: true}
 	var a struct {
-		ID    int64
-		RunID string `json:"run_id"`
-		Name  string
+		ID              int64
+		RunID           string `json:"run_id"`
+		Name            string
+		Tenant, Project string
 	}
 	var lookup string
 	var key any
@@ -147,6 +148,13 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 		ns, err := readMemberNamespace(ctx, i.Cluster, i.Namespace)
 		if err != nil {
 			return i, "", err
+		}
+		if claims.PlacementVerified {
+			actual, err := scopeOfMemberNamespace(ns)
+			if err != nil || actual.PlatformOwned || actual.Tenant != claims.Tenant || actual.Project != claims.Project ||
+				a.Tenant != "" && a.Tenant != actual.Tenant || a.Project != "" && a.Project != actual.Project {
+				return i, "", fmt.Errorf("creation target ownership does not match")
+			}
 		}
 		i.Name = a.Name
 		i.UID = modification.CreationNamespacePrefix + string(ns.UID)

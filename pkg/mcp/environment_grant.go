@@ -80,6 +80,7 @@ type EnvironmentGrantClaims struct {
 	Tool                   string   `json:"tool"`
 	Capability             string   `json:"cap"`
 	Capabilities           []string `json:"caps,omitempty"`
+	PlacementVerified      bool     `json:"placementVerified,omitempty"`
 	GatewayScope           string   `json:"gatewayScope,omitempty"`
 	Tenant                 string   `json:"tenant,omitempty"`
 	Project                string   `json:"project,omitempty"`

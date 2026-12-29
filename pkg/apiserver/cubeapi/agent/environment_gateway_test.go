@@ -38,6 +38,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -205,4 +206,85 @@ func TestEnvironmentCreationRetainsCapabilityNarrowing(t *testing.T) {
 	if rec.Code != 202 || !strings.Contains(rec.Body.String(), `"environmentCapabilities":["status"]`) {
 		t.Fatalf("narrowed session %d %s", rec.Code, rec.Body)
 	}
+}
+
+func callGatewayGrant(t *testing.T, session *appv1.AgentSession, resolver permission.Set, tool, raw string) (*httptest.ResponseRecorder, mcp.EnvironmentGrantClaims, bool) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(raw))
+	c.Request = c.Request.WithContext(permission.WithResolver(c.Request.Context(), resolver))
+	claims, ok := gatewayGrant(c, session, tool, []byte(raw))
+	return recorder, claims, ok
+}
+
+// Ordinary tenant/project creation must verify the real member Namespace
+// ownership before signing the verified placement. The legacy
+// Gateway path remains on its original authorization.
+func TestOrdinaryCreationUsesLiveNamespaceScope(t *testing.T) {
+	t.Run("tenant fills the live project", func(t *testing.T) {
+		tenant := &tenantv1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", UID: "tenant-a-uid"}, Spec: tenantv1.TenantSpec{Namespace: "tenant-a-ns"}}
+		startPlatform(t, []client.Object{tenant}, []client.Object{modTestNamespaceObject(testNamespace, "tenant-a", "demo", appv1.EnvironmentDev)})
+		withAuthorize(t, allowAll)
+		previous := authorizeModificationRBAC
+		t.Cleanup(func() { authorizeModificationRBAC = previous })
+		authorizeModificationRBAC = func(_ context.Context, cluster, user, verb, group, version, resource, subresource, namespace string) (bool, error) {
+			return cluster == testCluster && user == testUser && verb == "create" && group == "apps" && version == "v1" && resource == "deployments" && subresource == "" && namespace == testNamespace, nil
+		}
+		session := &appv1.AgentSession{
+			ObjectMeta: metav1.ObjectMeta{Name: "ordinary", Namespace: "tenant-a-ns", UID: "ordinary-uid"},
+			Spec: appv1.AgentSessionSpec{
+				Owner:        appv1.SessionOwner{User: testUser},
+				Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindTenant, Ref: appv1.ScopeRef{Name: "tenant-a", UID: "tenant-a-uid", Cluster: testCluster}},
+				Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityEnvironment},
+				Selection:    &appv1.SessionSelection{Mode: appv1.SessionSelectionModeAll},
+				Tools:        []appv1.ToolName{appv1.ToolName("env_create"), appv1.ToolName("app_env_create")},
+			},
+		}
+		facts, err := scope.FactsOf(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := permission.Set{Scoped: true, Scope: facts.Scope, Namespaces: []string{testNamespace}}
+		raw := fmt.Sprintf(`{"cluster":%q,"namespace":%q}`, testCluster, testNamespace)
+		for _, tool := range []string{"env_create", "app_env_create"} {
+			recorder, claims, ok := callGatewayGrant(t, session, resolver, tool, raw)
+			if !ok || recorder.Code != http.StatusOK && recorder.Code != 0 {
+				t.Fatalf("%s refused: %d %s", tool, recorder.Code, recorder.Body.String())
+			}
+			if !claims.PlacementVerified || claims.Tenant != "tenant-a" || claims.Project != "demo" || claims.GatewayScope != "user" || len(claims.Namespaces) != 1 || claims.Namespaces[0] != testNamespace {
+				t.Fatalf("%s signed wrong boundary: %+v", tool, claims)
+			}
+		}
+	})
+	t.Run("tenant refuses another tenant", func(t *testing.T) {
+		tenant := &tenantv1.Tenant{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", UID: "tenant-a-uid"}, Spec: tenantv1.TenantSpec{Namespace: "tenant-a-ns"}}
+		startPlatform(t, []client.Object{tenant}, []client.Object{modTestNamespaceObject(testNamespace, "tenant-b", "demo", appv1.EnvironmentDev)})
+		withAuthorize(t, allowAll)
+		previous := authorizeModificationRBAC
+		t.Cleanup(func() { authorizeModificationRBAC = previous })
+		authorizeModificationRBAC = func(context.Context, string, string, string, string, string, string, string, string) (bool, error) {
+			return true, nil
+		}
+		session := &appv1.AgentSession{
+			ObjectMeta: metav1.ObjectMeta{Name: "ordinary", Namespace: "tenant-a-ns", UID: "ordinary-uid"},
+			Spec: appv1.AgentSessionSpec{
+				Owner:        appv1.SessionOwner{User: testUser},
+				Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindTenant, Ref: appv1.ScopeRef{Name: "tenant-a", UID: "tenant-a-uid", Cluster: testCluster}},
+				Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityEnvironment},
+				Selection:    &appv1.SessionSelection{Mode: appv1.SessionSelectionModeAll},
+				Tools:        []appv1.ToolName{appv1.ToolName("app_env_create")},
+			},
+		}
+		facts, err := scope.FactsOf(session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolver := permission.Set{Scoped: true, Scope: facts.Scope, Namespaces: []string{testNamespace}}
+		raw := fmt.Sprintf(`{"cluster":%q,"namespace":%q}`, testCluster, testNamespace)
+		if recorder, _, ok := callGatewayGrant(t, session, resolver, "app_env_create", raw); ok || recorder.Code != http.StatusForbidden {
+			t.Fatalf("cross-tenant creation accepted or wrong status: %d %s", recorder.Code, recorder.Body.String())
+		}
+	})
 }
