@@ -487,11 +487,11 @@ func authorizeModificationImpactRBAC(ctx context.Context, cluster, user string, 
 	if modification.IsRequestTool(tool) {
 		return namedTargetRBAC(ctx, cluster, user, tool, impact.Kind, impact.Namespace, impact.Name)
 	}
-	if impact.APIVersion == businessAPI && modification.IsDirectTool(tool) {
-		return businessAccess(ctx, user, impact.Namespace)
-	}
 	if tool == "env_create" || tool == "app_env_create" {
 		return authorizeModificationRBAC(ctx, cluster, user, "create", "apps", "v1", "deployments", "", impact.Namespace)
+	}
+	if impact.APIVersion == businessAPI && modification.IsDirectTool(tool) {
+		return businessAccess(ctx, user, impact.Namespace)
 	}
 	gv, err := schema.ParseGroupVersion(impact.APIVersion)
 	if err != nil {

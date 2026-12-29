@@ -97,6 +97,7 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 	var a struct {
 		ID              int64
 		RunID           string `json:"run_id"`
+		EnvID           string `json:"env_id"`
 		Name            string
 		Tenant, Project string
 	}
@@ -117,8 +118,14 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 			return i, "", fmt.Errorf("creation requires a single namespace")
 		}
 		i.Namespace = claims.Namespaces[0]
-		i.Kind = "AgentEnvironment"
-		i.APIVersion = appv1.GroupVersion.String()
+		i.Kind = "ApplicationEnvironment"
+		if tool == "env_create" {
+			i.Kind = "AgentEnvironment"
+			i.APIVersion = appv1.GroupVersion.String()
+		}
+	case "app_env_rebuild", "app_env_delete", "app_env_runtime_start", "app_env_runtime_stop":
+		i.Kind = "ApplicationEnvironment"
+		lookup = "app_env_get"
 	default:
 		t, err := gatewayTarget(ctx, claims, args)
 		if err != nil {
@@ -132,9 +139,6 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 		cap, _ := mcp.EnvironmentCapabilityForTool(tool)
 		if op, ok := scope.ApprovalOperationForEnvironmentCapability(cap); ok {
 			i.Operation = op
-		}
-		if tool == "app_env_delete" {
-			i.Operation = appv1.ApprovalOperationDelete
 		}
 		if tool == "middleware_create" || tool == "middleware_attach" || tool == "middleware_detach" {
 			i.Operation = appv1.ApprovalOperationMountMiddleware
@@ -162,7 +166,13 @@ func businessImpact(ctx context.Context, s *appv1.AgentSession, claims mcp.Envir
 		i.Operation = appv1.ApprovalOperationCreate
 		return i, modification.CreationResourceVersion, nil
 	}
-	if tool == "pipeline_run_cancel" {
+	if lookup == "app_env_get" {
+		if a.EnvID == "" || strings.TrimSpace(a.EnvID) != a.EnvID {
+			return i, "", fmt.Errorf("an environment ID is required")
+		}
+		i.Name = a.EnvID
+		key = map[string]string{"env_id": a.EnvID}
+	} else if tool == "pipeline_run_cancel" {
 		i.Name = a.RunID
 		key = map[string]string{"run_id": a.RunID}
 	} else {

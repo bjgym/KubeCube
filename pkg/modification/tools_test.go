@@ -481,11 +481,11 @@ func TestValidateStoredAgentEnvDirectTools(t *testing.T) {
 		create bool
 	}{
 		{appv1.ToolName("env_create"), envAPI, "AgentEnvironment", true},
-		{appv1.ToolName("app_env_create"), envAPI, "AgentEnvironment", true},
-		{appv1.ToolName("app_env_delete"), envAPI, "AgentEnvironment", false},
-		{appv1.ToolName("app_env_rebuild"), envAPI, "AgentEnvironment", false},
-		{appv1.ToolName("app_env_runtime_start"), envAPI, "AgentEnvironment", false},
-		{appv1.ToolName("app_env_runtime_stop"), envAPI, "AgentEnvironment", false},
+		{appv1.ToolName("app_env_create"), appAPI, "ApplicationEnvironment", true},
+		{appv1.ToolName("app_env_delete"), appAPI, "ApplicationEnvironment", false},
+		{appv1.ToolName("app_env_rebuild"), appAPI, "ApplicationEnvironment", false},
+		{appv1.ToolName("app_env_runtime_start"), appAPI, "ApplicationEnvironment", false},
+		{appv1.ToolName("app_env_runtime_stop"), appAPI, "ApplicationEnvironment", false},
 		{appv1.ToolName("middleware_create"), envAPI, "AgentEnvironment", false},
 		{appv1.ToolName("middleware_attach"), envAPI, "AgentEnvironment", false},
 		{appv1.ToolName("middleware_detach"), envAPI, "AgentEnvironment", false},
@@ -540,5 +540,56 @@ func TestValidateStoredAgentEnvDirectTools(t *testing.T) {
 		if IsDirectTool(name) {
 			t.Errorf("%q is a read tool, not a direct write", name)
 		}
+	}
+}
+
+func TestApplicationEnvironmentDirectTargetIdentity(t *testing.T) {
+	const (
+		api    = "agentenv.kubecube.io/v1"
+		envID  = "env-demo-1"
+		envUID = "ApplicationEnvironment/" + envID
+	)
+	live := appv1.ModificationTarget{
+		Cluster: "member-a", APIVersion: api, Kind: "ApplicationEnvironment",
+		Namespace: "shop", Name: envID, UID: envUID, ResourceVersion: "7",
+	}
+	for _, tool := range []appv1.ToolName{"app_env_delete", "app_env_rebuild", "app_env_runtime_start", "app_env_runtime_stop"} {
+		op := appv1.ModificationOperation{Tool: tool, Version: ToolVersion}
+		if err := ValidateStored(live, op, ""); err != nil {
+			t.Errorf("%s rejected the anchorless ApplicationEnvironment identity: %v", tool, err)
+		}
+		wrong := live
+		wrong.Kind, wrong.APIVersion = "AgentEnvironment", "app.kubecube.io/v1"
+		if ValidateStored(wrong, op, "") == nil {
+			t.Errorf("%s accepted an AgentEnvironment target for an ApplicationEnvironment operation", tool)
+		}
+	}
+
+	create := live
+	create.UID = CreationNamespacePrefix + "shop-uid"
+	create.ResourceVersion = CreationResourceVersion
+	createOp := appv1.ModificationOperation{Tool: "app_env_create", Version: ToolVersion}
+	if err := ValidateStored(create, createOp, ""); err != nil {
+		t.Fatalf("app_env_create no longer accepts a namespace-pinned creation: %v", err)
+	}
+	if ValidateStored(live, createOp, "") == nil {
+		t.Fatal("app_env_create accepted a live ApplicationEnvironment target")
+	}
+
+	envTarget := live
+	envTarget.APIVersion, envTarget.Kind = "app.kubecube.io/v1", "AgentEnvironment"
+	envOp := appv1.ModificationOperation{Tool: "env_create", Version: ToolVersion}
+	envCreate := envTarget
+	envCreate.UID = CreationNamespacePrefix + "shop-uid"
+	envCreate.ResourceVersion = CreationResourceVersion
+	if err := ValidateStored(envCreate, envOp, ""); err != nil {
+		t.Fatalf("env_create no longer accepts its AgentEnvironment creation target: %v", err)
+	}
+	envDelete := appv1.ModificationOperation{Tool: "env_delete", Version: ToolVersion}
+	if err := ValidateStored(envTarget, envDelete, ""); err != nil {
+		t.Fatalf("env_delete no longer accepts its AgentEnvironment target: %v", err)
+	}
+	if ValidateStored(live, envDelete, "") == nil {
+		t.Fatal("env_delete accepted an ApplicationEnvironment target")
 	}
 }
