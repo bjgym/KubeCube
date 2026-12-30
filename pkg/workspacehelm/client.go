@@ -42,7 +42,9 @@ import (
 	"time"
 
 	"helm.sh/helm/v3/pkg/action"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/discovery"
 	memorycache "k8s.io/client-go/discovery/cached/memory"
@@ -132,6 +134,14 @@ func (t scopedTransport) allowed(method, p string) bool {
 	return len(parts) >= offset+3 && parts[offset] == "namespaces" && parts[offset+1] == t.namespace
 }
 
+// UserConfig binds Helm writes and resource reads to the same identity.
+// Never mutate a shared member-cluster configuration.
+func UserConfig(base *rest.Config, user string) *rest.Config {
+	cfg := rest.CopyConfig(base)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: user}
+	return cfg
+}
+
 func New(config *rest.Config, namespace string) (*Client, error) {
 	return newClient(config, namespace, false)
 }
@@ -196,4 +206,16 @@ func (c *Client) actionConfig(ctx context.Context) (*action.Configuration, error
 	store := *c.cfg.Releases
 	cfg.Releases = &store
 	return &cfg, nil
+}
+
+type createdSecret struct {
+	corev1.SecretInterface
+	ctx    context.Context
+	result *v1.Secret
+}
+
+func (s *createdSecret) Create(_ context.Context, secret *v1.Secret, options metav1.CreateOptions) (*v1.Secret, error) {
+	var err error
+	s.result, err = s.SecretInterface.Create(s.ctx, secret, options)
+	return s.result, err
 }

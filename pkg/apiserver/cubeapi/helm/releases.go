@@ -279,7 +279,7 @@ func resource(s *session) (interface{}, error) {
 		if member.Name != s.Query("resourceName") || member.Kind != s.Query("kind") || member.APIVersion != s.Query("apiVersion") || member.Namespace != s.namespace {
 			continue
 		}
-		cli, err := client.New(s.config, client.Options{})
+		cli, err := s.resourceClient()
 		if err != nil {
 			return nil, err
 		}
@@ -325,7 +325,7 @@ func events(s *session) (interface{}, error) {
 			members[m.Kind+"/"+m.Name] = true
 		}
 	}
-	cli, err := client.New(s.config, client.Options{})
+	cli, err := s.resourceClient()
 	if err != nil {
 		return nil, err
 	}

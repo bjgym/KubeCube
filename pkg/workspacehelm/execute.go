@@ -40,9 +40,6 @@ import (
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
-	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 // Execute reproduces preview, including admission, before invoking Helm.
@@ -307,16 +304,4 @@ func (d *reviewedDriver) Create(key string, r *release.Release) error {
 		*p.request.CreatedUID = string(obj.UID)
 	}
 	return nil
-}
-
-type createdSecret struct {
-	corev1.SecretInterface
-	ctx    context.Context
-	result *v1.Secret
-}
-
-func (s *createdSecret) Create(_ context.Context, secret *v1.Secret, options metav1.CreateOptions) (*v1.Secret, error) {
-	var err error
-	s.result, err = s.SecretInterface.Create(s.ctx, secret, options)
-	return s.result, err
 }

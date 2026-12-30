@@ -32,6 +32,7 @@ package helm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -42,7 +43,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	userinfo "k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	tenantv1 "github.com/kubecube-io/kubecube/pkg/apis/tenant/v1"
@@ -78,7 +78,7 @@ type session struct {
 	rights                                                       permissions
 	restricted, production                                       bool
 	runtime                                                      runtime
-	config                                                       *rest.Config
+	resourceClient                                               func() (client.Client, error)
 }
 type endpoint func(*session) (interface{}, error)
 
@@ -143,7 +143,7 @@ func (s *session) decode(out interface{}) error {
 	}
 	d := json.NewDecoder(http.MaxBytesReader(s.Writer, s.Request.Body, max))
 	d.DisallowUnknownFields()
-	if d.Decode(out) != nil || d.Decode(new(interface{})) != io.EOF {
+	if d.Decode(out) != nil || !errors.Is(d.Decode(new(interface{})), io.EOF) {
 		return bad("请求格式错误或数据过大")
 	}
 	return nil
@@ -183,14 +183,13 @@ func openSession(c *gin.Context, admin bool) (*session, error) {
 	if err != nil || mc == nil || mc.Config == nil || mc.Client == nil || mc.RawCluster == nil || mc.RawCluster.UID == "" {
 		return nil, conflict("集群未注册或不可用")
 	}
-	s.config = rest.CopyConfig(mc.Config)
 	if ns, limited := multicluster.NamespaceGrainOf(s.cluster); limited {
 		if !s.rights.Admin || ns != s.namespace {
 			return nil, denied()
 		}
 		s.restricted = true
 		s.scope = hash(string(mc.RawCluster.UID), ns)
-		s.runtime, err = wh.NewReadOnly(s.config, s.namespace)
+		s.runtime, err = wh.NewReadOnly(mc.Config, s.namespace)
 		return s, err
 	}
 	ns := &corev1.Namespace{}
@@ -209,19 +208,21 @@ func openSession(c *gin.Context, admin bool) (*session, error) {
 	s.production = s.production || mc.RawCluster.Labels[constants.EnvironmentLabel] == "prod"
 	s.scope = hash(s.cluster, string(mc.RawCluster.UID), string(ns.UID), s.projectUID, s.namespace)
 	s.rights.Values = !s.restricted && (s.rights.Admin || s.allows("list", "secrets", "", "") && s.allows("get", "secrets", "", ""))
+	userConfig := wh.UserConfig(mc.Config, s.user)
+	s.resourceClient = func() (client.Client, error) {
+		return client.New(userConfig, client.Options{})
+	}
 	if !s.rights.Values {
 		if !s.rights.Admin && (!s.allows("list", "deployments", "apps", "") || !s.allows("list", "pods", "", "")) {
 			return nil, denied()
 		}
 		// Project viewers receive only the release summary and resource status.
-		s.runtime, err = wh.NewReadOnly(s.config, s.namespace)
-		s.config.Impersonate = rest.ImpersonationConfig{UserName: s.user}
+		s.runtime, err = wh.NewReadOnly(mc.Config, s.namespace)
 		return s, err
 	}
 	s.rights.Write = s.rights.Values && (s.rights.Admin || (s.allows("create", "secrets", "", "") && s.allows("update", "secrets", "", "") && s.allows("create", "deployments", "apps", "")))
 	s.rights.Approve = s.rights.Values && (s.rights.Admin || s.allows("update", "changerequests", "app.kubecube.io", "approvals"))
-	s.config.Impersonate = rest.ImpersonationConfig{UserName: s.user}
-	s.runtime, err = wh.New(s.config, s.namespace)
+	s.runtime, err = wh.New(userConfig, s.namespace)
 	return s, err
 }
 func (s *session) verifySpace(ns *corev1.Namespace) error {

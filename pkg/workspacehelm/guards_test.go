@@ -71,7 +71,11 @@ func TestNamespaceTransportAndRestrictedAccess(t *testing.T) {
 	if err = c.Execute(context.Background(), Request{}, "digest"); !errors.Is(err, ErrScope) {
 		t.Fatalf("read-only execute: %v", err)
 	}
-	cfg.Impersonate.UserName = "alice"
+	member := cfg
+	cfg = UserConfig(member, "alice")
+	if member.Impersonate.UserName != "" || cfg.Impersonate.UserName != "alice" {
+		t.Fatal("member identity was mutated or user impersonation was lost")
+	}
 	if _, err = New(cfg, ""); !errors.Is(err, ErrScope) {
 		t.Fatal("empty namespace accepted")
 	}

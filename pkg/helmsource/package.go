@@ -33,6 +33,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"io/fs"
 	"path"
@@ -68,7 +69,7 @@ func (b *archiveBudget) check(data []byte, depth int) error {
 	var root string
 	for {
 		h, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

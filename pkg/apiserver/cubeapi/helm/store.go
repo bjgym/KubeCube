@@ -50,11 +50,12 @@ import (
 
 // The pivot holds records outside the namespaces in which Helm runs. The
 // service account may only touch typed records, never arbitrary Secret names.
+const recordType corev1.SecretType = "helm.kubecube.io/record"
+
 const (
-	recordType corev1.SecretType = "helm.kubecube.io/record"
-	kindKey                      = "helm.kubecube.io/kind"
-	scopeKey                     = "helm.kubecube.io/scope"
-	prefix                       = "kc-helm-"
+	kindKey  = "helm.kubecube.io/kind"
+	scopeKey = "helm.kubecube.io/scope"
+	prefix   = "kc-helm-"
 )
 
 type store struct {
