@@ -81,7 +81,7 @@ func watchGroupVerification(session *appv1.AgentSession, group *appv1.ResourceGr
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if environmentCallStillAllowed(ctx, session, group, decision, claims.Tool) != "" {
+			if environmentCallStillAllowed(ctx, session, group, decision, claims.Tool, false) != "" {
 				return
 			}
 			claims.TokenID = ""
@@ -95,7 +95,7 @@ func watchGroupVerification(session *appv1.AgentSession, group *appv1.ResourceGr
 				return
 			}
 			callCtx, stop := context.WithTimeout(ctx, 12*time.Second)
-			watch := startEnvironmentCallWatch(callCtx, stop, session, group, decision, claims.Tool)
+			watch := startEnvironmentCallWatch(callCtx, stop, session, group, decision, claims.Tool, false)
 			raw, status, _ := callEnvironmentExecution(callCtx, endpoint, grant, claims.Tool, args)
 			watch.stop()
 			stop()

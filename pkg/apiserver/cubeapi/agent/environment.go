@@ -201,7 +201,7 @@ func callEnvironmentTool(c *gin.Context) {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
 	}
-	if !decision.Allowed {
+	if !decision.Allowed && decision.Outcome != scope.OutcomeApprovalRequired {
 		fail(c, http.StatusForbidden, "%s", decision.Reason)
 		return
 	}
@@ -233,6 +233,7 @@ func environmentCallOperation(capability appv1.EnvironmentCapability, tool strin
 func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, claims mcp.EnvironmentGrantClaims, forwarded json.RawMessage) {
 	ctx := c.Request.Context()
 	tool := claims.Tool
+	manualApproved := false
 	if claims.GatewayScope != "" && session.Spec.AgentEnvGateway == nil {
 		req, ok := approveBusinessCall(c, session, claims, forwarded)
 		if !ok {
@@ -240,7 +241,7 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 		}
 		if req != nil {
 			defer finishCall(c, req)
-			if reason := environmentCallStillAllowed(ctx, session, group, decision, tool); reason != "" {
+			if reason := environmentCallStillAllowed(ctx, session, group, decision, tool, false); reason != "" {
 				refuseDirectWrite(c, reason)
 				return
 			}
@@ -262,6 +263,7 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 			return
 		}
 		if approved != nil {
+			manualApproved = true
 			defer finishCall(c, approved)
 			if claims.GatewayScope != "" {
 				current, err := gatewayTarget(ctx, claims, forwarded)
@@ -270,11 +272,17 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 					return
 				}
 			}
-			if reason := environmentCallStillAllowed(ctx, session, group, decision, tool); reason != "" {
+			if reason := environmentCallStillAllowed(ctx, session, group, decision, tool, manualApproved); reason != "" {
 				refuseDirectWrite(c, reason)
 				return
 			}
+		} else if decision.Outcome == scope.OutcomeApprovalRequired {
+			refuseDirectWrite(c, "the approval flow did not record an approved request")
+			return
 		}
+	} else if decision.Outcome == scope.OutcomeApprovalRequired {
+		refuseDirectWrite(c, "the approval flow does not support this environment tool")
+		return
 	}
 	endpoint := environmentInternalEndpoint()
 	if endpoint == "" {
@@ -325,7 +333,7 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 
 	callCtx, cancelCall := context.WithDeadline(ctx, session.Status.ExpiresAt.Time)
 	defer cancelCall()
-	watch := startEnvironmentCallWatch(callCtx, cancelCall, session, group, decision, tool)
+	watch := startEnvironmentCallWatch(callCtx, cancelCall, session, group, decision, tool, manualApproved)
 	result, status, message := callEnvironmentExecution(callCtx, endpoint, grant, tool, forwarded)
 	watch.stop()
 	if reason := watch.reason(); reason != "" {
@@ -610,7 +618,7 @@ func (w *environmentCallWatch) reason() string {
 	return w.failure
 }
 
-func startEnvironmentCallWatch(parent context.Context, cancel context.CancelFunc, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, tool string) *environmentCallWatch {
+func startEnvironmentCallWatch(parent context.Context, cancel context.CancelFunc, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, tool string, manualApproved bool) *environmentCallWatch {
 	watch := &environmentCallWatch{stopCh: make(chan struct{})}
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -622,7 +630,7 @@ func startEnvironmentCallWatch(parent context.Context, cancel context.CancelFunc
 			case <-watch.stopCh:
 				return
 			case <-ticker.C:
-				if failure := environmentCallStillAllowed(parent, session, group, decision, tool); failure != "" {
+				if failure := environmentCallStillAllowed(parent, session, group, decision, tool, manualApproved); failure != "" {
 					watch.fail(failure, cancel)
 					return
 				}
@@ -632,7 +640,7 @@ func startEnvironmentCallWatch(parent context.Context, cancel context.CancelFunc
 	return watch
 }
 
-func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, tool string) string {
+func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSession, group *appv1.ResourceGroup, decision mcp.EnvironmentDecision, tool string, manualApproved bool) string {
 	cli, err := pivot()
 	if err != nil {
 		return "the session could not be revalidated while the environment call was running"
@@ -672,7 +680,12 @@ func environmentCallStillAllowed(ctx context.Context, session *appv1.AgentSessio
 		return "the environment call could not be revalidated: " + err.Error()
 	}
 	if !current.Allowed {
-		return "the environment call is no longer allowed: " + current.Reason
+		// Only the Manual ceiling the original call satisfied through
+		// approveCall may pass this recheck. A newly introduced Deny,
+		// ChangeRequest or requirement with no approved request still fails.
+		if !(manualApproved && decision.Outcome == scope.OutcomeApprovalRequired && current.Outcome == scope.OutcomeApprovalRequired) {
+			return "the environment call is no longer allowed: " + current.Reason
+		}
 	}
 	if current.Target.EnvironmentID != decision.Target.EnvironmentID || current.Target.AnchorUID != decision.Target.AnchorUID || current.Target.ResourceVersion != decision.Target.ResourceVersion {
 		return "the selected environment was unbound or replaced while the environment call was running"

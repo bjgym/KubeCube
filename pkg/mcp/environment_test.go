@@ -246,11 +246,11 @@ func TestEnvironmentOperationLimitReportsTheFlowItDemands(t *testing.T) {
 	}
 }
 
-// A tool the group's ceiling withholds from direct execution is not offered.
-// Offering it would tell a session that a call exists which every attempt
-// would refuse.
+// A tool the group's ceiling forbids, or sends through a change request with
+// no flow on this surface, is not offered. Manual still has the approval flow,
+// so its tools stay discoverable for the caller to enter it.
 func TestEnvironmentToolsForSessionHidesWhatTheCeilingWithholds(t *testing.T) {
-	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionDeny, appv1.ApprovalActionManual, appv1.ApprovalActionChangeRequest} {
+	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionDeny, appv1.ApprovalActionChangeRequest} {
 		group := environmentTestGroup()
 		group.Spec.OperationLimits = []appv1.OperationLimit{{
 			Operation: appv1.ApprovalOperationFileRead,
@@ -263,19 +263,21 @@ func TestEnvironmentToolsForSessionHidesWhatTheCeilingWithholds(t *testing.T) {
 		}
 	}
 
-	group := environmentTestGroup()
-	group.Spec.OperationLimits = []appv1.OperationLimit{{
-		Operation: appv1.ApprovalOperationFileRead,
-		Action:    appv1.ApprovalActionAuto,
-	}}
-	offered := false
-	for _, tool := range EnvironmentToolsForSession(environmentTestSession(), group) {
-		if tool.Name == EnvToolFileRead {
-			offered = true
+	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionAuto, appv1.ApprovalActionManual} {
+		group := environmentTestGroup()
+		group.Spec.OperationLimits = []appv1.OperationLimit{{
+			Operation: appv1.ApprovalOperationFileRead,
+			Action:    action,
+		}}
+		offered := false
+		for _, tool := range EnvironmentToolsForSession(environmentTestSession(), group) {
+			if tool.Name == EnvToolFileRead {
+				offered = true
+			}
 		}
-	}
-	if !offered {
-		t.Error("file_read was hidden under an Auto ceiling, which does not withhold it")
+		if !offered {
+			t.Errorf("file_read was hidden under a %s ceiling", action)
+		}
 	}
 }
 
@@ -361,8 +363,8 @@ func TestEnvironmentBrowserToolsFollowSessionAndApproval(t *testing.T) {
 			call(scope.OutcomeAllowed)
 			group.Spec.OperationLimits = []appv1.OperationLimit{{Operation: appv1.ApprovalOperationBrowser, Action: appv1.ApprovalActionManual}}
 			call(scope.OutcomeApprovalRequired)
-			if len(EnvironmentToolsForSession(session, group)) != 0 {
-				t.Fatal("browser tools were offered despite the approval requirement")
+			if tools := EnvironmentToolsForSession(session, group); len(tools) != 1 || tools[0].Name != name {
+				t.Fatal("a browser tool stayed hidden when its Manual approval flow was available")
 			}
 		})
 	}

@@ -31,6 +31,7 @@ package agent
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -97,14 +98,15 @@ type effectiveResourceView struct {
 // identity is optional because an operation may be reported for a type without
 // a concrete object.
 type effectivePermissionPreview struct {
-	Group     string               `json:"group"`
-	Kind      string               `json:"kind"`
-	Operation string               `json:"operation"`
-	Outcome   string               `json:"outcome"`
-	Reason    string               `json:"reason,omitempty"`
-	UID       string               `json:"uid,omitempty"`
-	Name      string               `json:"name,omitempty"`
-	Action    appv1.ApprovalAction `json:"action,omitempty"`
+	Group      string               `json:"group"`
+	APIVersion string               `json:"apiVersion,omitempty"`
+	Kind       string               `json:"kind"`
+	Operation  string               `json:"operation"`
+	Outcome    string               `json:"outcome"`
+	Reason     string               `json:"reason,omitempty"`
+	UID        string               `json:"uid,omitempty"`
+	Name       string               `json:"name,omitempty"`
+	Action     appv1.ApprovalAction `json:"action,omitempty"`
 }
 
 // effectiveGroupPolicy is the group ceiling the session is read against. It is
@@ -353,7 +355,7 @@ func decisionOutcome(decision permission.Decision) permission.Outcome {
 
 func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *appv1.AgentSession, group *appv1.ResourceGroup, resolver permission.Resolver, rows []appv1.SessionKindPermission) {
 	p := s.Spec.Permissions
-	rows = view.permissionRows(s, group, rows)
+	rows, versions := view.permissionRowsWithVersions(s, group, rows)
 	if len(rows) == 0 && p == nil {
 		return
 	}
@@ -363,22 +365,6 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 		return
 	}
 	sc, _ := s.EffectiveScope()
-	match := modification.PolicyMatch{Owner: s.Spec.Owner.User, SessionUID: string(s.UID)}
-	switch sc.Kind {
-	case appv1.SessionScopeKindTenant:
-		match.Tenant = sc.Ref.Name
-	case appv1.SessionScopeKindProject:
-		match.Project = sc.Ref.Name
-	}
-	if b, err := memberScope(ctx, sc.Ref.Cluster, sc.Ref.Namespace); err == nil {
-		if b.Tenant != "" {
-			match.Tenant = b.Tenant
-		}
-		if b.Project != "" {
-			match.Project = b.Project
-		}
-	}
-	resolution := modification.ResolvePolicies(policies, match)
 	constraints := modification.ApprovalConstraints{Session: effectiveSessionApproval(s)}
 	if group != nil {
 		constraints.GroupLimits = group.Spec.OperationLimits
@@ -389,18 +375,65 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 	if s.Spec.Selection != nil && s.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit {
 		selected = s.Spec.Selection.Resources
 	}
-	var exceptions []appv1.ResourceApprovalRule
-	if rules := s.Spec.Approval; rules != nil {
-		exceptions = append(exceptions, rules.ResourceRules...)
+	kindVersion := func(group, kind string) string {
+		return versions[group+"\x00"+kind]
 	}
-	for _, policy := range policies {
-		if modification.Matches(&policy, match) {
-			exceptions = append(exceptions, policy.Spec.ResourceRules...)
+	targetScopes := map[string]struct {
+		scope modificationTargetScope
+		known bool
+	}{}
+	targetScopeOf := func(t modification.ApprovalTarget) (modificationTargetScope, bool) {
+		if t.Namespace == "" {
+			return modificationTargetScope{}, false
+		}
+		cluster := t.Cluster
+		if cluster == "" {
+			cluster = sc.Ref.Cluster
+		}
+		key := cluster + "\x00" + t.Namespace
+		if cached, ok := targetScopes[key]; ok {
+			return cached.scope, cached.known
+		}
+		scope, err := memberScope(ctx, cluster, t.Namespace)
+		known := err == nil
+		targetScopes[key] = struct {
+			scope modificationTargetScope
+			known bool
+		}{scope: scope, known: known}
+		return scope, known
+	}
+	scopedPolicies := false
+	for i := range policies {
+		switch policies[i].Spec.Scope {
+		case appv1.ModificationPolicyScopeTenant, appv1.ModificationPolicyScopeProject:
+			scopedPolicies = true
 		}
 	}
-	needsTarget := func(kind string, op appv1.ApprovalOperation) bool {
+	resolveFor := func(t modification.ApprovalTarget) (modification.PolicyResolution, []appv1.ResourceApprovalRule, bool) {
+		match := modification.PolicyMatch{Owner: s.Spec.Owner.User, SessionUID: string(s.UID)}
+		scope, known := targetScopeOf(t)
+		if known {
+			match.Tenant = scope.Tenant
+			match.Project = scope.Project
+		}
+		resolution := modification.ResolvePolicies(policies, match)
+		var exceptions []appv1.ResourceApprovalRule
+		if rules := s.Spec.Approval; rules != nil {
+			exceptions = append(exceptions, rules.ResourceRules...)
+		}
+		for i := range policies {
+			if modification.Matches(&policies[i], match) {
+				exceptions = append(exceptions, policies[i].Spec.ResourceRules...)
+			}
+		}
+		return resolution, exceptions, known
+	}
+	needsTarget := func(t modification.ApprovalTarget, op appv1.ApprovalOperation, exceptions []appv1.ResourceApprovalRule) bool {
 		for _, rule := range exceptions {
-			if rule.Kind != "" && rule.Kind != kind && !strings.HasSuffix(rule.Kind, "/"+kind) {
+			if rule.Kind != "" && !previewRuleKindMatches(rule.Kind, t.Kind, t.APIVersion) {
+				continue
+			}
+			if rule.APIVersion != "" && t.APIVersion != "" && rule.APIVersion != t.APIVersion {
 				continue
 			}
 			if modification.OperationListMatches(rule.Operations, op) {
@@ -415,12 +448,20 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 		g, kind, op := mcp.EnvironmentToolPermission(tool)
 		enabled[[3]string{g, kind, op}] = true
 	}
+	readAccess, readAccessErr := memberAccessForRead(sessionScopeCluster(s), s.Spec.Owner.User, string(s.UID))
+	basicView := readAccessErr == nil && readAccess != nil && readAccess.readAsOwner(s)
+	seen := map[[8]string]bool{}
 	add := func(g, kind, raw string, t modification.ApprovalTarget) {
+		key := [8]string{g, kind, raw, t.Cluster, t.Namespace, t.Name, t.UID, t.APIVersion}
+		if seen[key] {
+			return
+		}
 		if len(view.Permissions) >= 500 {
 			view.Truncated = true
 			return
 		}
-		row := effectivePermissionPreview{Group: g, Kind: kind, Operation: raw, UID: t.UID, Name: t.Name, Outcome: "PermissionRequired"}
+		seen[key] = true
+		row := effectivePermissionPreview{Group: g, APIVersion: t.APIVersion, Kind: kind, Operation: raw, UID: t.UID, Name: t.Name, Outcome: "PermissionRequired"}
 		ok, _ := scope.SessionOperationAllowed(p, t.Cluster, g, kind, t.Namespace, t.Name, t.UID, raw)
 		op := appv1.ApprovalOperation(raw)
 		if cap, known := scope.EnvironmentCapabilityForTool(raw); known && kind == "AgentEnvironment" {
@@ -431,24 +472,36 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 			}
 		}
 		read := permission.IsReadOperation(appv1.PermissionOperation(raw))
-		hasTool := false
+		var requestTools []appv1.ToolName
+		hasTool, otherTool := false, false
 		for _, name := range view.Tools {
 			tool := appv1.ToolName(name)
-			if mapped, found := modification.ApprovalOperationForTool(tool); found && (mapped == op ||
-				(mapped == appv1.ApprovalOperationApply && (op == appv1.ApprovalOperationCreate || op == appv1.ApprovalOperationUpdate))) {
-				hasTool = true
+			if !previewToolApplicable(tool, g, kind, raw, op) {
+				continue
 			}
-			if mapped, found := permission.OperationForTool(tool); found && string(mapped) == raw {
-				hasTool = true
+			hasTool = true
+			if modification.IsRequestTool(tool) {
+				requestTools = append(requestTools, tool)
+			} else {
+				otherTool = true
 			}
 		}
 		native := g == "agentenv.kubecube.io" || g == appv1.GroupVersion.Group && kind == "AgentEnvironment"
+		helmRelease := g == "helm.sh" && kind == "HelmRelease"
 		if !ok {
 			row.Outcome, row.Action = "Denied", appv1.ApprovalActionDeny
 		} else if native && !enabled[[3]string{g, kind, raw}] {
 			row.Outcome, row.Reason = "Denied", "tool-unavailable"
 		} else if native && (read || scope.IsEnvironmentTool(raw) && !modification.IsDirectTool(appv1.ToolName(raw))) {
 			row.Reason = "target-required"
+		} else if helmRelease && (raw == "install" || raw == "upgrade" || raw == "rollback" || raw == "uninstall") {
+			if raw == "install" {
+				row.Outcome, row.Action, row.Reason = "Denied", appv1.ApprovalActionDeny, "helm-install-disabled"
+			} else if !hasTool {
+				row.Outcome, row.Reason = "Denied", "tool-unavailable"
+			} else {
+				row.Outcome, row.Action, row.Reason = "ChangeRequired", appv1.ApprovalActionChangeRequest, "the Helm change requires a change request"
+			}
 		} else if !hasTool && (read || toolForModificationOperation(op) != "") && kind != "AgentEnvironment" && g != "agentenv.kubecube.io" {
 			row.Outcome, row.Reason = "Denied", "tool-unavailable"
 		} else if read && g != "agentenv.kubecube.io" && kind != "AgentEnvironment" {
@@ -456,35 +509,39 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 			if t.UID != "" {
 				gv, err := schema.ParseGroupVersion(t.APIVersion)
 				if err == nil {
-					target := permission.Target{Cluster: t.Cluster, Namespace: t.Namespace, Name: t.Name, UID: t.UID, GVK: gv.WithKind(kind)}
+					target := permission.Target{Cluster: t.Cluster, Namespace: t.Namespace, Name: t.Name, UID: t.UID, GVK: gv.WithKind(kind), BasicView: basicView}
 					d := resolver.DecideOperation(ctx, appv1.PermissionOperation(raw), target)
 					row.Outcome, row.Reason = string(decisionOutcome(d)), d.Reason
 				}
 			}
-		} else if t.UID == "" && needsTarget(kind, op) {
-			row.Reason = "target-required"
 		} else {
-			constraints.Default = resolution.InheritedAction(t, op)
-			tool := toolForModificationOperation(op)
-			constraints.SessionForbidden = modification.IsRequestTool(tool) && !modification.AllowedTool(tool, resolution)
-			decision := modification.DecideApproval(constraints, t, op)
-			row.Action, row.Reason = decision.Action, decision.Reason
-			switch decision.Action {
-			case appv1.ApprovalActionAuto:
-				row.Outcome = "Allowed"
-			case appv1.ApprovalActionDeny:
-				row.Outcome = "Denied"
-			case appv1.ApprovalActionManual:
-				row.Outcome = "ApprovalRequired"
-			case appv1.ApprovalActionChangeRequest:
-				row.Outcome = "ChangeRequired"
+			resolution, exceptions, knownScope := resolveFor(t)
+			if t.UID == "" && needsTarget(t, op, exceptions) {
+				row.Reason = "target-required"
+			} else if !knownScope && scopedPolicies {
+				row.Reason = "target-required"
+			} else {
+				constraints.Default = resolution.InheritedAction(t, op)
+				constraints.SessionForbidden = previewSessionForbidden(requestTools, otherTool, resolution)
+				decision := modification.DecideApproval(constraints, t, op)
+				row.Action, row.Reason = decision.Action, decision.Reason
+				switch decision.Action {
+				case appv1.ApprovalActionAuto:
+					row.Outcome = "Allowed"
+				case appv1.ApprovalActionDeny:
+					row.Outcome = "Denied"
+				case appv1.ApprovalActionManual:
+					row.Outcome = "ApprovalRequired"
+				case appv1.ApprovalActionChangeRequest:
+					row.Outcome = "ChangeRequired"
+				}
 			}
 		}
 		view.Permissions = append(view.Permissions, row)
 	}
 	for _, k := range rows {
 		for _, op := range k.Operations {
-			target := modification.ApprovalTarget{Cluster: sc.Ref.Cluster, Kind: k.Kind}
+			target := modification.ApprovalTarget{Cluster: sc.Ref.Cluster, Kind: k.Kind, APIVersion: kindVersion(k.Group, k.Kind)}
 			if pinned && k.Kind == "ApplicationEnvironment" && k.Group == "agentenv.kubecube.io" {
 				target.APIVersion, target.Namespace, target.Name, target.UID = businessAPI, s.Namespace, fixed.Name, "ApplicationEnvironment/"+fixed.Name
 			}
@@ -525,8 +582,18 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 // The wizard sends candidate operations. Saved sessions also need disabled
 // operations, so rebuild the candidates from configured tools, not just grants.
 func (view *effectivePermissionsView) permissionRows(s *appv1.AgentSession, group *appv1.ResourceGroup, requested []appv1.SessionKindPermission) []appv1.SessionKindPermission {
+	rows, _ := view.permissionRowsWithVersions(s, group, requested)
+	return rows
+}
+
+// permissionRowsWithVersions returns the candidate rows together with the real
+// API version each discovered (or explicitly selected) type carries. Callers
+// use the map instead of guessing a version from the group name.
+func (view *effectivePermissionsView) permissionRowsWithVersions(s *appv1.AgentSession, group *appv1.ResourceGroup, requested []appv1.SessionKindPermission) ([]appv1.SessionKindPermission, map[string]string) {
+	versions := map[string]string{}
+	kindKey := func(group, kind string) string { return group + "\x00" + kind }
 	if s.Spec.AgentEnvGateway != nil {
-		return requested
+		return requested, versions
 	}
 	var rows []appv1.SessionKindPermission
 	seen := map[[3]string]bool{}
@@ -534,21 +601,44 @@ func (view *effectivePermissionsView) permissionRows(s *appv1.AgentSession, grou
 		var names []string
 		for _, op := range ops {
 			key := [3]string{g, k, op}
-			if !seen[key] {
-				names = append(names, op)
-				seen[key] = true
+			if seen[key] {
+				continue
 			}
+			if len(seen) >= 500 {
+				view.Truncated = true
+				break
+			}
+			seen[key] = true
+			names = append(names, op)
 		}
 		if len(names) > 0 {
 			rows = append(rows, appv1.SessionKindPermission{Group: g, Kind: k, Operations: names})
 		}
 	}
-	for _, row := range requested {
-		add(row.Group, row.Kind, row.Operations...)
+	// A resource-group preview rebuilds its candidates from the configured
+	// tools, the saved permission table and the same restricted discovery as
+	// the live effective-permission answer. It must not accept the wizard's
+	// requested general-type list as a route to re-inject a disabled type.
+	if group == nil {
+		for _, row := range requested {
+			add(row.Group, row.Kind, row.Operations...)
+		}
 	}
 	if p := s.Spec.Permissions; p != nil && p.Operations != nil {
 		for _, row := range *p.Operations {
 			add(row.Group, row.Kind, row.Operations...)
+		}
+	}
+	if s.Spec.Selection != nil && s.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit {
+		for _, object := range s.Spec.Selection.Resources {
+			if object.APIVersion == "" || object.Kind == "" {
+				continue
+			}
+			gv, err := schema.ParseGroupVersion(object.APIVersion)
+			if err != nil {
+				continue
+			}
+			versions[kindKey(gv.Group, object.Kind)] = object.APIVersion
 		}
 	}
 	verbs := []string{"create", "update", "delete", "get", "list"}
@@ -558,10 +648,6 @@ func (view *effectivePermissionsView) permissionRows(s *appv1.AgentSession, grou
 		switch cap {
 		case appv1.SessionCapabilityKubernetes, appv1.SessionCapabilitySandbox:
 			kubernetes = true
-			add("", "Pod", "exec", "logs")
-			add("apps", "Deployment", "scale", "restart", "set_image")
-			add("apps", "StatefulSet", "scale", "restart", "set_image")
-			add("apps", "DaemonSet", "restart", "set_image")
 		case appv1.SessionCapabilityHelm:
 			add("helm.sh", "HelmRelease", "install", "upgrade", "rollback", "uninstall")
 		case appv1.SessionCapabilityEnvironment:
@@ -594,27 +680,161 @@ func (view *effectivePermissionsView) permissionRows(s *appv1.AgentSession, grou
 			add("helm.sh", "HelmRelease", "chart_versions")
 		}
 	}
-	// The group wizard already requested its discovered kinds.
-	if kubernetes && (group == nil || len(requested) == 0) {
+	// Both the POST preview and the GET effective answer discover against the
+	// same restricted resource set. A missing or partial discovery is flagged
+	// so neither path can present an incomplete candidate list as complete.
+	if kubernetes {
 		if group == nil {
 			group = &appv1.ResourceGroup{}
 		}
 		access, err := memberAccessForRead(sessionScopeCluster(s), s.Spec.Owner.User, string(s.UID))
 		if err != nil || access.discovery == nil {
 			view.Truncated = true
-			return rows
+			return rows, versions
 		}
 		lists, err := access.discovery.ServerPreferredNamespacedResources()
-		if err != nil {
+		if err != nil || len(lists) == 0 {
 			view.Truncated = true
 		}
 		kinds, _ := permissionOptionResources(lists, group, nil)
 		for _, res := range kinds {
+			key := kindKey(res.gvr.Group, res.kind)
+			if versions[key] == "" {
+				versions[key] = res.gvr.GroupVersion().String()
+			}
+		}
+		kindSet, narrowed := previewSelectionKindSet(s)
+		allowedKinds := map[schema.GroupKind]bool{}
+		for _, res := range kinds {
 			if res.kind == "AgentEnvironment" && res.gvr.Group == appv1.GroupVersion.Group {
 				continue
 			}
+			gk := schema.GroupKind{Group: res.gvr.Group, Kind: res.kind}
+			if narrowed && !kindSet[gk] {
+				continue
+			}
+			allowedKinds[gk] = true
 			add(res.gvr.Group, res.kind, ordinary...)
 		}
+		for _, special := range []struct {
+			group, kind string
+			operations  []string
+		}{
+			{"", "Pod", []string{"exec", "logs"}},
+			{"apps", "Deployment", []string{"scale", "restart", "set_image"}},
+			{"apps", "StatefulSet", []string{"scale", "restart", "set_image"}},
+			{"apps", "DaemonSet", []string{"restart", "set_image"}},
+		} {
+			if !allowedKinds[schema.GroupKind{Group: special.group, Kind: special.kind}] {
+				continue
+			}
+			add(special.group, special.kind, special.operations...)
+		}
 	}
-	return rows
+	return rows, versions
+}
+
+// previewSelectionKindSet returns the explicit or dynamic kinds a session
+// narrows its discovery candidates to. A label-only dynamic selection cannot
+// narrow by kind, so it returns false and leaves the discovered set intact.
+func previewSelectionKindSet(s *appv1.AgentSession) (map[schema.GroupKind]bool, bool) {
+	if s == nil || s.Spec.Selection == nil {
+		return nil, false
+	}
+	selection := s.Spec.Selection
+	switch selection.Mode {
+	case appv1.SessionSelectionModeExplicit:
+		if len(selection.Resources) == 0 {
+			return nil, false
+		}
+		set := make(map[schema.GroupKind]bool, len(selection.Resources))
+		for _, object := range selection.Resources {
+			if object.APIVersion == "" || object.Kind == "" {
+				return nil, false
+			}
+			gvk, err := permission.ParseKind(object.APIVersion + "/" + object.Kind)
+			if err != nil {
+				return nil, false
+			}
+			set[gvk.GroupKind()] = true
+		}
+		return set, len(set) > 0
+	case appv1.SessionSelectionModeDynamic:
+		if len(selection.Kinds) == 0 {
+			return nil, false
+		}
+		gvks, err := permission.ParseKinds(selection.Kinds)
+		if err != nil || len(gvks) == 0 {
+			return nil, false
+		}
+		set := make(map[schema.GroupKind]bool, len(gvks))
+		for _, gvk := range gvks {
+			set[gvk.GroupKind()] = true
+		}
+		return set, true
+	default:
+		return nil, false
+	}
+}
+
+// previewRuleKindMatches accepts a bare kind or the qualified
+// apiVersion/Kind spelling a kind approval rule may already carry.
+func previewRuleKindMatches(ruleKind, kind, apiVersion string) bool {
+	trimmed := strings.TrimSpace(ruleKind)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == kind {
+		return true
+	}
+	return apiVersion != "" && trimmed == apiVersion+"/"+kind
+}
+
+func previewToolApplicable(tool appv1.ToolName, group, kind, raw string, op appv1.ApprovalOperation) bool {
+	switch tool {
+	case appv1.ToolHelmInstall:
+		return group == "helm.sh" && kind == "HelmRelease" && raw == "install"
+	case appv1.ToolHelmUpgrade:
+		return group == "helm.sh" && kind == "HelmRelease" && raw == "upgrade"
+	case appv1.ToolHelmRollback:
+		return group == "helm.sh" && kind == "HelmRelease" && raw == "rollback"
+	case appv1.ToolHelmUninstall:
+		return group == "helm.sh" && kind == "HelmRelease" && raw == "uninstall"
+	case appv1.ToolPodExec, appv1.ToolGetLogs:
+		if group != "" || kind != "Pod" {
+			return false
+		}
+	case appv1.ToolListChartVersions:
+		if group != "helm.sh" || kind != "HelmRelease" {
+			return false
+		}
+	}
+	if kinds, ok := modification.KindsFor(tool); ok {
+		if group != "apps" || !slices.Contains(kinds, kind) {
+			return false
+		}
+	}
+	mapped, ok := modification.ApprovalOperationForTool(tool)
+	if !ok {
+		readOp, found := permission.OperationForTool(tool)
+		return found && string(readOp) == raw
+	}
+	return previewToolOperationMatches(mapped, op)
+}
+
+func previewToolOperationMatches(mapped, op appv1.ApprovalOperation) bool {
+	return mapped == op || (mapped == appv1.ApprovalOperationApply &&
+		(op == appv1.ApprovalOperationCreate || op == appv1.ApprovalOperationUpdate))
+}
+
+func previewSessionForbidden(requestTools []appv1.ToolName, hasOtherTool bool, resolution modification.PolicyResolution) bool {
+	if len(requestTools) == 0 || hasOtherTool {
+		return false
+	}
+	for _, tool := range requestTools {
+		if modification.AllowedTool(tool, resolution) {
+			return false
+		}
+	}
+	return true
 }

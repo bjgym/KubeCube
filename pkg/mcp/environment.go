@@ -803,12 +803,11 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 		if len(session.Spec.EnvironmentCapabilities) > 0 && !environmentCapabilitiesContain(session.Spec.EnvironmentCapabilities, capability) {
 			continue
 		}
-		// A tool the group's ceiling withholds from direct execution is not
-		// offered: this surface never performs an unapproved side effect, and
-		// offering a tool whose every call would be refused is a promise the
-		// catalogue cannot keep.
+		// A Manual ceiling has an approval flow the caller can enter, so the
+		// tool stays discoverable. Deny and ChangeRequest have no flow on this
+		// surface: offering them would promise something no call can complete.
 		if group != nil {
-			if outcome, _ := environmentOperationLimitOutcome(group, tool.Name); !outcome.Executable() {
+			if outcome, _ := environmentOperationLimitOutcome(group, tool.Name); outcome == scope.OutcomeDenied || outcome == scope.OutcomeChangeRequired {
 				continue
 			}
 		}
@@ -821,11 +820,8 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 }
 
 // environmentOperationLimitOutcome applies the group's operation ceilings to
-// one environment tool. Environment tools execute directly, so a Manual or
-// ChangeRequest ceiling cannot be satisfied by this call; it is reported as
-// the flow it demands rather than executed, and the caller refuses to forward
-// the side effect until that flow has completed. The combination rule is the
-// shared permission vocabulary's, so the preview and the call cannot disagree.
+// one environment tool. Manual calls must complete approval before forwarding.
+// A change request cannot be fulfilled by this direct call.
 func environmentOperationLimitOutcome(group *appv1.ResourceGroup, tool string) (scope.Outcome, string) {
 	if group == nil {
 		return scope.OutcomeAllowed, ""

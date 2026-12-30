@@ -35,6 +35,7 @@ import (
 	"testing"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 )
 
 func TestSessionPermissionsPatchWriteAndClear(t *testing.T) {
@@ -126,5 +127,138 @@ func TestSavedPreviewIncludesDisabledOperations(t *testing.T) {
 				t.Fatalf("%s: got %d rows", key, seen[key])
 			}
 		}
+	}
+}
+
+func TestGroupPreviewDoesNotReinjectRequestedTypes(t *testing.T) {
+	ops := []appv1.SessionKindPermission{{Kind: "Pod", Operations: []string{"get"}}}
+	s := &appv1.AgentSession{}
+	s.Spec.Permissions = &appv1.SessionPermissions{Operations: &ops}
+	requested := []appv1.SessionKindPermission{{Kind: "ConfigMap", Operations: []string{"create"}}}
+	var view effectivePermissionsView
+	rows := view.permissionRows(s, &appv1.ResourceGroup{}, requested)
+	seen := map[string]bool{}
+	for _, row := range rows {
+		for _, op := range row.Operations {
+			seen[row.Kind+"/"+op] = true
+		}
+	}
+	if seen["ConfigMap/create"] {
+		t.Fatalf("group preview re-injected the requested type: %+v", rows)
+	}
+	if !seen["Pod/get"] {
+		t.Fatalf("group preview dropped the saved authorization: %+v", rows)
+	}
+}
+
+func TestPreviewDiscoveryMissingIsTruncated(t *testing.T) {
+	s := &appv1.AgentSession{}
+	s.Spec.Owner.User = "alice"
+	s.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
+	var view effectivePermissionsView
+	view.permissionRows(s, &appv1.ResourceGroup{}, nil)
+	if !view.Truncated {
+		t.Fatal("missing member discovery did not mark the preview truncated")
+	}
+}
+
+func TestPreviewRowsCarryExplicitAPIVersion(t *testing.T) {
+	s := &appv1.AgentSession{}
+	s.Spec.Selection = &appv1.SessionSelection{
+		Mode: appv1.SessionSelectionModeExplicit,
+		Resources: []appv1.TargetObject{{
+			Namespace: "space", Name: "web", UID: "web-uid",
+			APIVersion: "apps/v1", Kind: "Deployment",
+		}},
+	}
+	var view effectivePermissionsView
+	_, versions := view.permissionRowsWithVersions(s, nil, nil)
+	if got := versions["apps\x00Deployment"]; got != "apps/v1" {
+		t.Fatalf("explicit selection version = %q, want apps/v1", got)
+	}
+}
+
+func TestPreviewSelectionNarrowsCandidates(t *testing.T) {
+	explicit := &appv1.AgentSession{}
+	explicit.Spec.Selection = &appv1.SessionSelection{
+		Mode: appv1.SessionSelectionModeExplicit,
+		Resources: []appv1.TargetObject{{
+			Namespace: "space", Name: "web", UID: "web-uid",
+			APIVersion: "apps/v1", Kind: "Deployment",
+		}},
+	}
+	set, narrowed := previewSelectionKindSet(explicit)
+	if !narrowed || len(set) != 1 {
+		t.Fatalf("explicit selection did not narrow: %#v", set)
+	}
+	for gk := range set {
+		if gk.Group != "apps" || gk.Kind != "Deployment" {
+			t.Fatalf("explicit selection narrowed to %+v", gk)
+		}
+	}
+
+	dynamic := &appv1.AgentSession{}
+	dynamic.Spec.Selection = &appv1.SessionSelection{
+		Mode:  appv1.SessionSelectionModeDynamic,
+		Kinds: []string{"apps/v1/Deployment"},
+	}
+	set, narrowed = previewSelectionKindSet(dynamic)
+	if !narrowed || len(set) != 1 {
+		t.Fatalf("dynamic selection did not narrow: %#v", set)
+	}
+	for gk := range set {
+		if gk.Group != "apps" || gk.Kind != "Deployment" {
+			t.Fatalf("dynamic selection narrowed to %+v", gk)
+		}
+	}
+
+	labelOnly := &appv1.AgentSession{}
+	labelOnly.Spec.Selection = &appv1.SessionSelection{
+		Mode: appv1.SessionSelectionModeDynamic, MatchLabels: map[string]string{"app": "web"},
+	}
+	if _, narrowed := previewSelectionKindSet(labelOnly); narrowed {
+		t.Fatal("a label-only dynamic selection narrowed by kind")
+	}
+}
+
+func TestPreviewToolApplicabilityUsesKindsFor(t *testing.T) {
+	if previewToolApplicable(appv1.ToolRequestCreateDeployment, "", "ConfigMap", "create", appv1.ApprovalOperationCreate) {
+		t.Fatal("request_create_deployment granted ConfigMap/create")
+	}
+	if !previewToolApplicable(appv1.ToolRequestCreateDeployment, "apps", "Deployment", "create", appv1.ApprovalOperationCreate) {
+		t.Fatal("request_create_deployment did not apply to apps/Deployment create")
+	}
+	if previewToolApplicable(appv1.ToolRequestCreateDeployment, "other.example.io", "Deployment", "create", appv1.ApprovalOperationCreate) {
+		t.Fatal("request_create_deployment matched the same kind in another group")
+	}
+	if previewToolApplicable(appv1.ToolHelmUpgrade, "helm.sh", "HelmRelease", "install", appv1.ApprovalOperationInstall) {
+		t.Fatal("helm_upgrade matched a Helm install")
+	}
+	if !previewToolApplicable(appv1.ToolHelmUpgrade, "helm.sh", "HelmRelease", "upgrade", appv1.ApprovalOperationUpgrade) {
+		t.Fatal("helm_upgrade did not apply to a Helm upgrade")
+	}
+	requestTools := []appv1.ToolName{appv1.ToolRequestCreateDeployment}
+	emptyPolicy := modification.PolicyResolution{AllowedTools: map[appv1.ToolName]bool{}}
+	if !previewSessionForbidden(requestTools, false, emptyPolicy) {
+		t.Fatal("a request tool disallowed by the policy was not forbidden")
+	}
+	allowedPolicy := modification.PolicyResolution{AllowedTools: map[appv1.ToolName]bool{appv1.ToolRequestCreateDeployment: true}}
+	if previewSessionForbidden(requestTools, false, allowedPolicy) {
+		t.Fatal("an allowed request tool was marked forbidden")
+	}
+	if previewSessionForbidden(requestTools, true, emptyPolicy) {
+		t.Fatal("a non-request tool path was marked forbidden")
+	}
+}
+
+func TestPreviewRuleKindMatchesQualifiedAPIVersion(t *testing.T) {
+	if !previewRuleKindMatches("apps/v1/Deployment", "Deployment", "apps/v1") {
+		t.Fatal("qualified apps/v1/Deployment did not match its own type")
+	}
+	if previewRuleKindMatches("apps/v1/Deployment", "Deployment", "other.example.io/v1") {
+		t.Fatal("qualified apps/v1/Deployment matched another group's same kind")
+	}
+	if !previewRuleKindMatches("Deployment", "Deployment", "apps/v1") {
+		t.Fatal("a bare kind rule no longer matches")
 	}
 }
