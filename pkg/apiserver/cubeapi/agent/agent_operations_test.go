@@ -225,6 +225,37 @@ func TestAgentSurfaceExecConstraintsDoNotRequireGetYAML(t *testing.T) {
 	}
 }
 
+// An exec that still needs a person may enter the approval flow, but the
+// authorization decision alone is not permission to run. Without an approved
+// ModificationRequest the call is refused before the member exec starts.
+func TestAgentSurfaceExecManualDecisionNeedsApprovedRequest(t *testing.T) {
+	directOperationPlatform(t, podWithIdentity("web-0", "pod-uid", "44"))
+	allowDirectWrites(t, "create")
+	resolver := stubResolver{decision: permission.Decision{
+		Outcome: permission.OutcomeApprovalRequired,
+		Reason:  "the resource group requires a person to approve exec",
+	}}
+	router := newSurfaceRouter(preApprovedSandboxSession("Pod"), resolver)
+
+	previous := runPodExec
+	executed := false
+	runPodExec = func(context.Context, *memberAccess, string, string, string, []string) (podExecResult, error) {
+		executed = true
+		return podExecResult{Stdout: "ok\n"}, nil
+	}
+	t.Cleanup(func() { runPodExec = previous })
+
+	recorder := perform(router, http.MethodPost,
+		agentapi.Prefix+"/resources/"+testNamespace+"/Pod/web-0/exec?apiVersion=v1", "",
+		[]byte(`{"container":"app","command":["echo","ok"]}`))
+	if recorder.Code != http.StatusForbidden || !strings.Contains(recorder.Body.String(), "approved request") {
+		t.Fatalf("exec = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if executed {
+		t.Fatal("exec ran without an approved request")
+	}
+}
+
 // captureAuditChains records the audit chain each routed call attached, after
 // the handler has finished and while the gin context still holds it.
 func captureAuditChains() (gin.HandlerFunc, *[]auditdef.Chain) {

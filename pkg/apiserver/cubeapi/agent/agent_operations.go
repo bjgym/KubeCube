@@ -125,6 +125,12 @@ func decideOperation(c *gin.Context, operation appv1.PermissionOperation, target
 	if decision.Allowed {
 		return decision, true
 	}
+	// Only exec has a Manual flow on this surface. Reaching the existing
+	// approveCall is not authorization: the decision stays non-Allowed until
+	// a person approves it and the handler revalidates.
+	if operation == appv1.OperationExec && decision.Outcome == permission.OutcomeApprovalRequired {
+		return decision, true
+	}
 	message := decision.Reason
 	if message == "" {
 		message = "the session has no authorization for this operation"
@@ -585,6 +591,10 @@ func execResource(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if approved == nil && decision.Outcome == permission.OutcomeApprovalRequired {
+		refuseDirectWrite(c, "the approval flow did not record an approved request")
+		return
+	}
 	if approved != nil {
 		defer finishCall(c, approved)
 		ctx := c.Request.Context()
@@ -598,8 +608,9 @@ func execResource(c *gin.Context) {
 			refuseDirectWrite(c, "the session grants could not be revalidated")
 			return
 		}
+		wasManual := decision.Outcome == permission.OutcomeApprovalRequired
 		decision = resolver.DecideOperation(ctx, operation, target)
-		if !decision.Allowed {
+		if !decision.Allowed && !(wasManual && decision.Outcome == permission.OutcomeApprovalRequired) {
 			refuseDirectWrite(c, decision.Reason)
 			return
 		}

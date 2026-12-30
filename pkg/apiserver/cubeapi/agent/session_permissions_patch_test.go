@@ -30,12 +30,15 @@ SOFTWARE.
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/modification"
+	"github.com/kubecube-io/kubecube/pkg/permission"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func TestSessionPermissionsPatchWriteAndClear(t *testing.T) {
@@ -260,5 +263,85 @@ func TestPreviewRuleKindMatchesQualifiedAPIVersion(t *testing.T) {
 	}
 	if !previewRuleKindMatches("Deployment", "Deployment", "apps/v1") {
 		t.Fatal("a bare kind rule no longer matches")
+	}
+}
+
+type previewTestResolver struct {
+	decideOperation func(permission.Target) permission.Decision
+}
+
+func (r previewTestResolver) Decide(_ context.Context, _ appv1.ToolName, target permission.Target) permission.Decision {
+	return r.decideOperation(target)
+}
+
+func (r previewTestResolver) DecideOperation(_ context.Context, _ appv1.PermissionOperation, target permission.Target) permission.Decision {
+	return r.decideOperation(target)
+}
+
+func TestExplicitPodExecKeepsResolverFlowOutcome(t *testing.T) {
+	for _, outcome := range []permission.Outcome{
+		permission.OutcomePermissionRequired,
+		permission.OutcomeDenied,
+		permission.OutcomeChangeRequired,
+	} {
+		t.Run(string(outcome), func(t *testing.T) {
+			view := effectivePermissionsView{}
+			resolver := previewTestResolver{decideOperation: func(permission.Target) permission.Decision {
+				return permission.Decision{Outcome: outcome, Reason: "from resolver"}
+			}}
+			row := effectivePermissionPreview{Outcome: "PermissionRequired"}
+			target := modification.ApprovalTarget{
+				Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
+				APIVersion: "v1", Kind: "Pod",
+			}
+			if !view.applyPodExecPermission(context.Background(), resolver, target, &row) {
+				t.Fatal("non-allowed pod exec decision did not settle the preview row")
+			}
+			if row.Outcome != string(outcome) || row.Reason != "from resolver" {
+				t.Fatalf("row = %+v, want outcome %s", row, outcome)
+			}
+		})
+	}
+}
+
+func TestExplicitPodExecAllowedContinuesToApproval(t *testing.T) {
+	view := effectivePermissionsView{}
+	resolver := previewTestResolver{decideOperation: func(permission.Target) permission.Decision {
+		return permission.Decision{Outcome: permission.OutcomeAllowed, Allowed: true}
+	}}
+	row := effectivePermissionPreview{Outcome: "PermissionRequired"}
+	target := modification.ApprovalTarget{
+		Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
+		APIVersion: "v1", Kind: "Pod",
+	}
+	if view.applyPodExecPermission(context.Background(), resolver, target, &row) {
+		t.Fatalf("allowed pod exec stopped before approval: %+v", row)
+	}
+}
+
+func TestExplicitPodExecReusesEvaluatedTargetLabels(t *testing.T) {
+	gvk := schema.GroupVersionKind{Version: "v1", Kind: "Pod"}
+	evaluated := permission.Target{
+		Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
+		GVK: gvk, Labels: map[string]string{"app": "web"},
+	}
+	view := effectivePermissionsView{evaluatedTargets: map[string]permission.Target{
+		previewTargetKey(evaluated): evaluated,
+	}}
+	sawLabels := false
+	resolver := previewTestResolver{decideOperation: func(target permission.Target) permission.Decision {
+		sawLabels = target.Labels["app"] == "web"
+		return permission.Decision{Outcome: permission.OutcomePermissionRequired, Reason: "needs grant"}
+	}}
+	row := effectivePermissionPreview{Outcome: "PermissionRequired"}
+	target := modification.ApprovalTarget{
+		Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
+		APIVersion: "v1", Kind: "Pod",
+	}
+	if !view.applyPodExecPermission(context.Background(), resolver, target, &row) {
+		t.Fatal("pod exec decision was not applied")
+	}
+	if !sawLabels {
+		t.Fatal("preview evaluated a group member without its live labels")
 	}
 }

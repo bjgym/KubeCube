@@ -142,6 +142,11 @@ type effectivePermissionsView struct {
 	Permissions             []effectivePermissionPreview  `json:"permissions"`
 	Truncated               bool                          `json:"truncated"`
 	GeneratedAt             string                        `json:"generatedAt"`
+
+	// evaluatedTargets keeps the live object targets computeEffectivePermissions
+	// already evaluated, including labels and annotations, so a later preview
+	// decision can reuse the same facts instead of a label-less identity.
+	evaluatedTargets map[string]permission.Target
 }
 
 // sessionSummaryOf builds the non-secret summary of one session.
@@ -230,6 +235,7 @@ func computeEffectivePermissions(
 		Resources:               make([]effectiveResourceView, 0),
 		Permissions:             make([]effectivePermissionPreview, 0),
 		GeneratedAt:             time.Now().UTC().Format(time.RFC3339),
+		evaluatedTargets:        make(map[string]permission.Target),
 	}
 	// Keep session.tools as the requested set and tools as the effective catalogue.
 	view.Tools = mcp.PreviewTools(session, group, view.Tools)
@@ -283,6 +289,9 @@ func computeEffectivePermissions(
 			ResourceVersion: object.GetResourceVersion(),
 			Labels:          object.GetLabels(),
 			Annotations:     object.GetAnnotations(),
+		}
+		if target.GVK.Group == "" && target.GVK.Kind == "Pod" {
+			view.evaluatedTargets[previewTargetKey(target)] = target
 		}
 		decisions := make([]effectiveOperationDecision, 0, len(operations))
 		reachable := false
@@ -504,6 +513,10 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 			}
 		} else if !hasTool && (read || toolForModificationOperation(op) != "") && kind != "AgentEnvironment" && g != "agentenv.kubecube.io" {
 			row.Outcome, row.Reason = "Denied", "tool-unavailable"
+		} else if g == "" && kind == "Pod" && raw == string(appv1.OperationExec) && t.UID != "" &&
+			view.applyPodExecPermission(ctx, resolver, t, &row) {
+			view.Permissions = append(view.Permissions, row)
+			return
 		} else if read && g != "agentenv.kubecube.io" && kind != "AgentEnvironment" {
 			row.Reason = "target-required"
 			if t.UID != "" {
@@ -837,4 +850,55 @@ func previewSessionForbidden(requestTools []appv1.ToolName, hasOtherTool bool, r
 		}
 	}
 	return true
+}
+
+func previewTargetKey(t permission.Target) string {
+	return strings.Join([]string{
+		t.Cluster, t.Namespace, t.GVK.Group, t.GVK.Version, t.GVK.Kind, t.Name, t.UID,
+	}, "\x00")
+}
+
+func (view *effectivePermissionsView) permissionTargetFor(t modification.ApprovalTarget) (permission.Target, bool) {
+	gv, err := schema.ParseGroupVersion(t.APIVersion)
+	if err != nil {
+		return permission.Target{}, false
+	}
+	target := permission.Target{
+		Cluster: t.Cluster, Namespace: t.Namespace, Name: t.Name, UID: t.UID,
+		GVK: gv.WithKind("Pod"),
+	}
+	if evaluated, ok := view.evaluatedTargets[previewTargetKey(target)]; ok {
+		return evaluated, true
+	}
+	return target, true
+}
+
+// applyPodExecPermission keeps the resolver's own refusal or flow outcome for
+// an explicit Pod exec target. Only an allowed decision continues to the later
+// approval preview.
+func (view *effectivePermissionsView) applyPodExecPermission(
+	ctx context.Context,
+	resolver permission.Resolver,
+	t modification.ApprovalTarget,
+	row *effectivePermissionPreview,
+) bool {
+	target, ok := view.permissionTargetFor(t)
+	if !ok {
+		return false
+	}
+	decision := resolver.DecideOperation(ctx, appv1.OperationExec, target)
+	outcome := decisionOutcome(decision)
+	switch outcome {
+	case permission.OutcomePermissionRequired, permission.OutcomeDenied, permission.OutcomeChangeRequired:
+		row.Outcome = string(outcome)
+		row.Reason = decision.Reason
+		if outcome == permission.OutcomeDenied {
+			row.Action = appv1.ApprovalActionDeny
+		} else if outcome == permission.OutcomeChangeRequired {
+			row.Action = appv1.ApprovalActionChangeRequest
+		}
+		return true
+	default:
+		return false
+	}
 }
