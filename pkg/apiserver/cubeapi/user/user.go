@@ -118,6 +118,7 @@ func CreateUser(c *gin.Context) {
 		response.FailReturn(c, errInfo)
 		return
 	}
+	user.Spec.Password = ""
 	c = audit.SetAuditInfo(c, audit.CreateUser, user.Name, user)
 	response.SuccessReturn(c, nil)
 	return

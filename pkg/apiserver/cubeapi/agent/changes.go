@@ -418,7 +418,7 @@ func (h *Handler) listChangeRequests(c *gin.Context) {
 			key := [2]string{cluster, change.Namespace}
 			allowed, known := byScope[key]
 			if !known {
-				attrs := sessionAuthorizerAttributes(user, constants.UpdateVerb, change.Namespace, "changerequests", "status")
+				attrs := sessionAuthorizerAttributes(user, constants.UpdateVerb, change.Namespace, "changerequests", changeRequestSubresourceApprovals)
 				allowed = checkAuthorize(c.Request.Context(), cluster, user, attrs) == nil
 				byScope[key] = allowed
 			}

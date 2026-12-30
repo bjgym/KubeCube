@@ -52,6 +52,8 @@ RUN	CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH GO111MODULE=on go build -mod=ven
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
 FROM ${RUNTIME_IMAGE}
+# Git chart sources use the HTTPS transport and the system trust store.
+RUN apk add --no-cache git ca-certificates
 WORKDIR /
 COPY --from=builder /workspace/cube .
 

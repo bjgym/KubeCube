@@ -683,10 +683,10 @@ func TestChangeListApprovalHints(t *testing.T) {
 		if attrs.GetVerb() == constants.GetVerb {
 			return nil
 		}
-		if cluster == testCluster && attrs.GetVerb() == constants.UpdateVerb && attrs.GetResource() == "changerequests" && attrs.GetSubresource() == "status" && attrs.GetNamespace() == testNamespace && user != "reader" {
+		if cluster == testCluster && attrs.GetVerb() == constants.UpdateVerb && attrs.GetResource() == "changerequests" && attrs.GetSubresource() == "approvals" && attrs.GetNamespace() == testNamespace && user != "reader" {
 			return nil
 		}
-		return errString("status update refused")
+		return errString("approval refused")
 	})
 	for _, tc := range []struct {
 		user string
