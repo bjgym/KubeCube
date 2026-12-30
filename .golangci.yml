@@ -65,6 +65,11 @@ linters-settings:
       - "**/yamldeploy/restclient_e2e.go"  # the e2e's raw-HTTP escape hatch
       - "**/pkg/multicluster/**"
       - "**/pkg/clients/**"
+      # Helm's RESTClientGetter and Secret driver require client-go.
+      # Keep those types in the SDK adapter and its transport tests.
+      - "**/pkg/workspacehelm/client.go"
+      - "**/pkg/workspacehelm/client_test.go"
+      - "**/pkg/workspacehelm/guards_test.go"
       - "**/pkg/ctrlmgr/**"
       - "**/pkg/warden/**"
       - "**/pkg/apis/**"

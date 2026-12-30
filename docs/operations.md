@@ -191,6 +191,56 @@ Legacy `install` and `uninstall` target only CRDs. A CRD deletion destroys
 all its instances.
 
 
+## Workspace Helm
+
+Deploy the matching Cube, web console and console proxy together. The production
+Cube image installs Git and CA certificates. An offline image build needs a
+preloaded `BASE_IMAGE` with Git 2.31 or later and the registry and Git server
+trust roots. The Cube process needs a writable temporary directory. Restrict
+its outbound connections to the repositories and artifact hosts you operate.
+
+1. Open **Helm governance** as a platform administrator. Register an HTTPS Git
+   clone URL, an HTTPS directory containing `index.yaml`, an OCI chart path
+   such as `oci://registry.example.com/team/web`, or a reviewed `.tgz` up to
+   950 KiB. An offline digest uses `sha256:` followed by 64 hex digits.
+   Test, enable and grant the repository to specific projects. A grant is
+   bound to the project's UID. Recreating the project requires a new grant.
+2. For private sources, reference the name of a read-only credential Secret in
+   the Cube namespace. Set label `helm.kubecube.io/credential=true` and
+   annotation `helm.kubecube.io/host` to the exact host and optional port.
+   Supply `username` and `password` in the Secret, using the provider's
+   read-only token as the password if applicable. Keep credentials out of URLs.
+3. Select a project space under **Workspace → Helm management**. Viewers need
+   list access to Pods and Deployments for summaries. Full detail requires
+   list and get on Secrets. Writers also need create and update on Secrets,
+   create on Deployments and the actual permissions for every affected
+   resource and hook. Uninstall requires delete on Secrets. Member operations
+   impersonate the console account. Namespace-grain registrations are read-only.
+4. Pick a chart version or a Git branch, tag or full commit. Git charts must
+   include their dependencies. Verify the resolved commit, path, Values file,
+   artifact digest and affected objects. Previews expire after 15 minutes.
+   Uninstall and production changes require a second person. Other protected
+   namespace patterns and mandatory approval are configurable. A platform
+   administrator or authorized reviewer with update on
+   `changerequests/approvals` in `app.kubecube.io` can review. A writer
+   executes the approved change separately.
+
+The API uses `/api/v1/cube/helm` with `tenant`, `project`, `cluster` and
+`namespace` for workspace requests. Helm revisions live in the member
+namespace. The pivot stores grants, approval state, source baselines, in-flight
+input and history in Secrets of type `helm.kubecube.io/record` in the Cube
+namespace. Protect these records like the underlying release Secrets and
+include them in backups. Individual records have a 980 KiB limit.
+
+If a request times out, look up the change ID and verify the member revision
+before retrying. The API never automatically repeats an executing action.
+Admission checks run per object and cannot reserve aggregate quota. A failed
+action may leave a partial revision. Check events, then preview a rollback to
+a successful revision or an uninstall. A rollback uses stored Helm history
+and cannot restore external data. Revocation blocks new installs and upgrades.
+Values-only edits use the installed chart unless Helm storage omitted child
+charts, in which case the pinned source must still be available and authorized.
+
 ## Alert channel tests
 
 [Approve a saved channel](alert-channel-test.md) before sending a test.
