@@ -70,10 +70,6 @@ type ModificationImpact struct {
 	// Only a submission may wait for owner-directed escalation after RBAC denial.
 	ReviewRequest bool
 
-	// Incomplete says the caller could not identify every effect of the write.
-	// The shared decision then requires a change request rather than guessing.
-	Incomplete bool
-
 	// Object is the live target when the caller has it. It lets the decision
 	// verify declared group membership for a default-approved member and the
 	// session's dynamic selection labels.
@@ -272,7 +268,6 @@ func decideOneModificationImpact(ctx context.Context, session *appv1.AgentSessio
 	constraints := modification.ApprovalConstraints{
 		SessionForbidden: sessionForbidden,
 		GroupLimits:      groupLimits,
-		ForceChange:      impact.Incomplete,
 		Session:          effectiveSessionApproval(session),
 		Default:          resolution.InheritedAction(approvalTarget, operation),
 	}
@@ -495,7 +490,7 @@ func explicitBusinessTargetSelected(session *appv1.AgentSession, selection *appv
 	}
 	onlyKubernetes := false
 	for _, object := range selection.Resources {
-		if object.Kind == "AgentEnvironment" || object.APIVersion == businessAPI {
+		if object.APIVersion == businessAPI || (object.Kind == "AgentEnvironment" && (object.APIVersion == "" || object.APIVersion == appv1.GroupVersion.String())) {
 			return false
 		}
 		onlyKubernetes = true
@@ -541,7 +536,11 @@ func authorizeModificationImpactRBAC(ctx context.Context, cluster, user string, 
 	if tool == "env_create" || tool == "app_env_create" {
 		return authorizeModificationRBAC(ctx, cluster, user, "create", "apps", "v1", "deployments", "", impact.Namespace)
 	}
-	if impact.APIVersion == businessAPI && modification.IsDirectTool(tool) {
+	// AgentEnv's business objects are authorized by their own owner-scoped
+	// read, not by member RBAC. The generic resource writers name arbitrary
+	// kinds, so a manifest that happens to carry the business group must still
+	// be checked against the real member resource.
+	if impact.APIVersion == businessAPI && modification.IsDirectTool(tool) && !genericResourceTool(tool) {
 		return businessAccess(ctx, user, impact.Namespace)
 	}
 	gv, err := schema.ParseGroupVersion(impact.APIVersion)
@@ -580,88 +579,78 @@ func authorizeModificationImpactRBAC(ctx context.Context, cluster, user string, 
 	return authorizeModificationRBAC(ctx, cluster, user, verb, mapping.Resource.Group, mapping.Resource.Version, mapping.Resource.Resource, subresource, impact.Namespace)
 }
 
+// genericResourceTool reports whether a tool writes an arbitrary, caller-named
+// kind. Such a write can never be authorized by AgentEnv's owner-scoped read:
+// the manifest's apiVersion is only the caller's claim about a member object.
+func genericResourceTool(tool appv1.ToolName) bool {
+	return tool == appv1.ToolResourceApply || tool == appv1.ToolResourceDelete
+}
+
+// workloadKind reports whether an apps/v1 kind is one of the workloads whose
+// scale, image and restart effects the one-shot modification rules describe.
+// A custom resource may carry a field spelled spec.replicas with a different
+// meaning, so no other kind is classified as a scale.
+func workloadKind(apiVersion, kind string) bool {
+	if apiVersion != "apps/v1" {
+		return false
+	}
+	switch kind {
+	case "Deployment", "StatefulSet", "DaemonSet":
+		return true
+	default:
+		return false
+	}
+}
+
 // ModificationImpactsForApply derives the concrete operations a direct apply
-// performs by comparing the live object with the desired manifest. It reports
-// complete=false when the comparison finds a change outside the operations the
-// approval rules know; the caller must then require a change request rather
-// than treating the write as a known auto-approved operation.
-func ModificationImpactsForApply(existing, desired *unstructured.Unstructured) (impacts []ModificationImpact, complete bool) {
+// performs. A create is one Create impact on an absent name; a modification is
+// always at least one Update impact against the live object, with the known
+// workload-specific operations appended when the manifest really changes them.
+// The live object is carried on every impact so the session's dynamic label
+// selection is evaluated against what exists, not against the submitted text.
+func ModificationImpactsForApply(existing, desired *unstructured.Unstructured) []ModificationImpact {
 	if desired == nil {
-		return nil, false
+		return nil
 	}
-	apiVersion := desired.GetAPIVersion()
-	kind := desired.GetKind()
-	namespace := desired.GetNamespace()
-	name := desired.GetName()
 	base := ModificationImpact{
-		APIVersion: apiVersion,
-		Kind:       kind,
-		Namespace:  namespace,
-		Name:       name,
-		Exists:     existing != nil,
-	}
-	if existing != nil {
-		base.UID = string(existing.GetUID())
+		Tool:       appv1.ToolResourceApply,
+		APIVersion: desired.GetAPIVersion(),
+		Kind:       desired.GetKind(),
+		Namespace:  desired.GetNamespace(),
+		Name:       desired.GetName(),
 	}
 	if existing == nil {
-		// Creating an object has effects the closed operation catalogue cannot
-		// fully describe. It belongs in a change request.
 		base.Operation = appv1.ApprovalOperationCreate
-		base.Incomplete = true
-		return []ModificationImpact{base}, false
+		// No live object exists yet, so the submitted manifest is the only
+		// evidence of the labels the created object will carry.
+		base.Object = desired
+		return []ModificationImpact{base}
+	}
+	base.Operation = appv1.ApprovalOperationUpdate
+	base.UID = string(existing.GetUID())
+	base.Exists = true
+	base.Object = existing
+	impacts := []ModificationImpact{base}
+	if !workloadKind(base.APIVersion, base.Kind) {
+		return impacts
 	}
 
-	existingCopy := existing.DeepCopy()
-	desiredCopy := desired.DeepCopy()
-	known := false
-
-	oldReplicas, oldHasReplicas, _ := unstructured.NestedInt64(existingCopy.Object, "spec", "replicas")
-	newReplicas, newHasReplicas, _ := unstructured.NestedInt64(desiredCopy.Object, "spec", "replicas")
-	if oldHasReplicas || newHasReplicas {
-		if oldReplicas != newReplicas || oldHasReplicas != newHasReplicas {
-			impacts = append(impacts, withOperation(base, appv1.ApprovalOperationScale))
-			known = true
-		}
-		unstructured.RemoveNestedField(existingCopy.Object, "spec", "replicas")
-		unstructured.RemoveNestedField(desiredCopy.Object, "spec", "replicas")
+	oldReplicas, oldHasReplicas, _ := unstructured.NestedInt64(existing.Object, "spec", "replicas")
+	newReplicas, newHasReplicas, _ := unstructured.NestedInt64(desired.Object, "spec", "replicas")
+	if oldReplicas != newReplicas || oldHasReplicas != newHasReplicas {
+		impacts = append(impacts, withOperation(base, appv1.ApprovalOperationScale))
 	}
-
-	oldImages := containerImages(existingCopy)
-	newImages := containerImages(desiredCopy)
-	if !reflect.DeepEqual(oldImages, newImages) {
+	if !reflect.DeepEqual(containerImages(existing), containerImages(desired)) {
 		impacts = append(impacts, withOperation(base, appv1.ApprovalOperationSetImage))
-		known = true
 	}
-	removeContainerImages(existingCopy)
-	removeContainerImages(desiredCopy)
-
-	oldRestart := restartAnnotation(existingCopy)
-	newRestart := restartAnnotation(desiredCopy)
-	if oldRestart != newRestart {
+	if restartAnnotation(existing) != restartAnnotation(desired) {
 		impacts = append(impacts, withOperation(base, appv1.ApprovalOperationRestart))
-		known = true
 	}
-	removeRestartAnnotation(existingCopy)
-	removeRestartAnnotation(desiredCopy)
-
-	if !reflect.DeepEqual(existingCopy.Object, desiredCopy.Object) {
-		// Something outside the known operations changed. It may be a label, a
-		// probe, a volume or a whole new container; none of those can be
-		// expressed by a one-shot modification rule.
-		base.Operation = appv1.ApprovalOperationUpdate
-		base.Incomplete = true
-		impacts = append(impacts, base)
-		return impacts, false
-	}
-	if !known {
-		return nil, true
-	}
-	return impacts, true
+	return impacts
 }
 
 func withOperation(base ModificationImpact, operation appv1.ApprovalOperation) ModificationImpact {
 	base.Operation = operation
-	base.Incomplete = false
 	return base
 }
 
@@ -683,36 +672,10 @@ func containerImages(object *unstructured.Unstructured) map[string]string {
 	return images
 }
 
-func removeContainerImages(object *unstructured.Unstructured) {
-	containers, found, _ := unstructured.NestedSlice(object.Object, "spec", "template", "spec", "containers")
-	if !found {
-		return
-	}
-	for i := range containers {
-		if container, ok := containers[i].(map[string]interface{}); ok {
-			delete(container, "image")
-		}
-	}
-	_ = unstructured.SetNestedSlice(object.Object, containers, "spec", "template", "spec", "containers")
-}
-
 func restartAnnotation(object *unstructured.Unstructured) string {
 	annotations, found, _ := unstructured.NestedStringMap(object.Object, "spec", "template", "metadata", "annotations")
 	if !found {
 		return ""
 	}
 	return annotations[modification.RestartAnnotationKey]
-}
-
-func removeRestartAnnotation(object *unstructured.Unstructured) {
-	annotations, found, _ := unstructured.NestedStringMap(object.Object, "spec", "template", "metadata", "annotations")
-	if !found {
-		return
-	}
-	delete(annotations, modification.RestartAnnotationKey)
-	if len(annotations) == 0 {
-		unstructured.RemoveNestedField(object.Object, "spec", "template", "metadata", "annotations")
-		return
-	}
-	_ = unstructured.SetNestedStringMap(object.Object, annotations, "spec", "template", "metadata", "annotations")
 }

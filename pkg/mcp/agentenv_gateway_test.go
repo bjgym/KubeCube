@@ -309,6 +309,11 @@ func TestBusinessToolsRequireExplicitGrant(t *testing.T) {
 	if got := BusinessTools(&s); len(got) != 1 || got[0].Name != "shell_exec" {
 		t.Fatalf("fixed tools = %v", got)
 	}
+	s.Selection.Resources[0].APIVersion = "other.example/v1"
+	if _, fixed := FixedEnvironment(s.Selection); fixed || len(BusinessTools(&s)) != 2 {
+		t.Fatal("a custom kind must not pin the session to an environment")
+	}
+	s.Selection.Resources[0].APIVersion = appv1.GroupVersion.String()
 	s.Selection.Resources[0].UID = ""
 	if len(BusinessTools(&s)) != 0 {
 		t.Fatal("missing environment UID")

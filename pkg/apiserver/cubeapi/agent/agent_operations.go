@@ -47,12 +47,16 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	kubejson "k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 	utilexec "k8s.io/client-go/util/exec"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 const (
@@ -125,10 +129,8 @@ func decideOperation(c *gin.Context, operation appv1.PermissionOperation, target
 	if decision.Allowed {
 		return decision, true
 	}
-	// Only exec has a Manual flow on this surface. Reaching the existing
-	// approveCall is not authorization: the decision stays non-Allowed until
-	// a person approves it and the handler revalidates.
-	if operation == appv1.OperationExec && decision.Outcome == permission.OutcomeApprovalRequired {
+	// Only a handler that waits for consent and revalidates may proceed.
+	if permission.IsMutatingOperation(operation) && decision.Outcome == permission.OutcomeApprovalRequired {
 		return decision, true
 	}
 	message := decision.Reason
@@ -139,13 +141,23 @@ func decideOperation(c *gin.Context, operation appv1.PermissionOperation, target
 	return decision, false
 }
 
-func writeAccessFor(c *gin.Context, session appv1.AgentSession) (*memberAccess, bool) {
+func writeAccessFor(c *gin.Context, op operationSession) (*memberAccess, bool) {
+	session := op.session
 	cluster := sessionScopeCluster(&session)
 	if cluster == "" {
 		fail(c, http.StatusConflict, "the session names no cluster")
 		return nil, false
 	}
-	access, err := memberAccessFor(cluster, session.Spec.Owner.User, string(session.UID))
+	// Keep the owner and agent marker on every request. Only the two
+	// approval-gated resource handlers may write outside a sandbox.
+	marker := string(session.UID)
+	if genericResourceTool(op.tool) && !session.WantsSandbox() {
+		marker += constants.AgentDirectMarker
+		if scope, _ := session.EffectiveScope(); scope.Kind == appv1.SessionScopeKindResourceGroup {
+			marker += scope.Ref.UID
+		}
+	}
+	access, err := memberAccessFor(cluster, session.Spec.Owner.User, marker)
 	if err != nil {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return nil, false
@@ -284,27 +296,55 @@ func listResources(c *gin.Context) {
 }
 
 func manifestFromBody(c *gin.Context) (*unstructured.Unstructured, bool) {
-	var body map[string]interface{}
+	var body struct {
+		Manifest json.RawMessage `json:"manifest"`
+	}
 	if err := json.NewDecoder(c.Request.Body).Decode(&body); err != nil {
 		fail(c, http.StatusBadRequest, "the apply body cannot be read: %s", err.Error())
 		return nil, false
 	}
-	rawManifest, hasManifest := body["manifest"]
-	if !hasManifest {
+	object := &unstructured.Unstructured{}
+	if err := kubejson.Unmarshal(body.Manifest, &object.Object); err != nil || object.Object == nil {
 		fail(c, http.StatusBadRequest, "resource_apply needs a manifest object")
 		return nil, false
 	}
-	raw, err := json.Marshal(rawManifest)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "the manifest cannot be encoded: %s", err.Error())
-		return nil, false
-	}
-	object := &unstructured.Unstructured{}
-	if err := json.Unmarshal(raw, &object.Object); err != nil {
-		fail(c, http.StatusBadRequest, "the manifest cannot be read: %s", err.Error())
-		return nil, false
-	}
 	return object, true
+}
+
+func approveResourceWrite(c *gin.Context, session *appv1.AgentSession, op appv1.PermissionOperation, target permission.Target, resource dynamic.ResourceInterface, args any, impacts ...ModificationImpact) (*appv1.ModificationRequest, bool) {
+	decision, ok := decideOperation(c, op, target)
+	if !ok {
+		return nil, false
+	}
+	manual := decision.Outcome == permission.OutcomeApprovalRequired
+	req, ok := approveImpacts(c, session, target.ResourceVersion, args, manual, impacts...)
+	if !ok || req == nil {
+		return req, ok
+	}
+	ctx := c.Request.Context()
+	current, err := resource.Get(ctx, target.Name, metav1.GetOptions{})
+	if req.Spec.Target.ResourceVersion == modification.CreationResourceVersion {
+		ns, nsErr := readMemberNamespace(ctx, target.Cluster, target.Namespace)
+		if !apierrors.IsNotFound(err) || nsErr != nil || ns.DeletionTimestamp != nil || modification.CreationNamespacePrefix+string(ns.UID) != req.Spec.Target.UID {
+			refuseDirectWrite(c, "the creation target changed during approval")
+			finishCall(c, req)
+			return nil, false
+		}
+	} else if err != nil || current.GetDeletionTimestamp() != nil || string(current.GetUID()) != target.UID || current.GetResourceVersion() != target.ResourceVersion {
+		refuseDirectWrite(c, "the resource changed during approval")
+		finishCall(c, req)
+		return nil, false
+	}
+	resolver, _, _, err := buildSessionResolver(ctx, session)
+	if err == nil && ctx.Err() == nil {
+		live := resolver.DecideOperation(ctx, op, target)
+		if live.Allowed || live.Outcome == permission.OutcomeApprovalRequired {
+			return req, true
+		}
+	}
+	refuseDirectWrite(c, "the resource write is no longer authorized")
+	finishCall(c, req)
+	return nil, false
 }
 
 func applyResource(c *gin.Context) {
@@ -323,7 +363,7 @@ func applyResource(c *gin.Context) {
 	if !ok {
 		return
 	}
-	access, ok := writeAccessFor(c, os.session)
+	access, ok := writeAccessFor(c, os)
 	if !ok {
 		return
 	}
@@ -376,17 +416,17 @@ func applyResource(c *gin.Context) {
 	}
 	// An existing object is authorized against its current labels and UID, so a
 	// manifest cannot move an object into a narrower grant by carrying labels.
-	existing, getErr := access.dynamic.Resource(gvr).Namespace(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
+	resource := access.dynamic.Resource(gvr).Namespace(namespace)
+	existing, getErr := resource.Get(c.Request.Context(), name, metav1.GetOptions{})
 	if getErr == nil {
 		target.UID = string(existing.GetUID())
 		target.ResourceVersion = existing.GetResourceVersion()
 		target.Labels = existing.GetLabels()
 		target.Annotations = existing.GetAnnotations()
-	} else if !apierrors.IsNotFound(getErr) {
+	} else if apierrors.IsNotFound(getErr) {
+		existing = nil
+	} else {
 		fail(c, http.StatusInternalServerError, "reading the current %s %q: %s", gvk.Kind, name, getErr.Error())
-		return
-	}
-	if _, ok := decideOperation(c, operation, target); !ok {
 		return
 	}
 	if metadata, exists := manifest.Object["metadata"].(map[string]interface{}); exists {
@@ -404,28 +444,29 @@ func applyResource(c *gin.Context) {
 			}
 		}
 	}
-	impacts, complete := ModificationImpactsForApply(existing, manifest)
-	if !(complete && len(impacts) == 0) {
-		approved, reason, err := directWriteDecision(c.Request.Context(), &os.session, impacts...)
-		if err != nil {
-			directDecisionError(c, err)
-			return
-		}
-		if !approved {
-			refuseDirectWrite(c, reason)
-			return
-		}
+	impacts := ModificationImpactsForApply(existing, manifest)
+	for i := range impacts {
+		impacts[i].Cluster = access.cluster
 	}
-	data, err := json.Marshal(manifest.Object)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "encoding the apply patch: %s", err.Error())
+	req, ok := approveResourceWrite(c, &os.session, operation, target, resource, manifest.Object, impacts...)
+	if !ok {
 		return
 	}
-	force := false
-	applied, err := access.dynamic.Resource(gvr).Namespace(namespace).Patch(
-		c.Request.Context(), name, types.ApplyPatchType, data,
-		metav1.PatchOptions{FieldManager: "kubecube-agent", Force: &force},
-	)
+	if req != nil {
+		defer finishCall(c, req)
+	}
+	var applied *unstructured.Unstructured
+	if existing == nil {
+		applied, err = resource.Create(c.Request.Context(), manifest, metav1.CreateOptions{FieldManager: resourceFieldManager})
+	} else {
+		manifest.SetResourceVersion(target.ResourceVersion)
+		data, encodeErr := json.Marshal(manifest.Object)
+		if encodeErr != nil {
+			fail(c, http.StatusInternalServerError, "encoding the apply patch: %s", encodeErr.Error())
+			return
+		}
+		applied, err = resource.Patch(c.Request.Context(), name, resourcePatchType(existing), data, metav1.PatchOptions{FieldManager: resourceFieldManager})
+	}
 	if err != nil {
 		failApply(c, gvk, name, err)
 		return
@@ -440,11 +481,24 @@ func applyResource(c *gin.Context) {
 	})
 }
 
+const resourceFieldManager = "kubecube-agent"
+
+// Create records an Update manager, which conflicts with Apply even under
+// the same name. Keep that manager only while it is the sole owner. The
+// resourceVersion precondition still protects against concurrent writes.
+func resourcePatchType(existing *unstructured.Unstructured) types.PatchType {
+	fields := existing.GetManagedFields()
+	if len(fields) == 1 && fields[0].Manager == resourceFieldManager && fields[0].Operation == metav1.ManagedFieldsOperationUpdate {
+		return types.MergePatchType
+	}
+	return types.ApplyPatchType
+}
+
 func failApply(c *gin.Context, gvk schema.GroupVersionKind, name string, err error) {
 	switch {
 	case apierrors.IsForbidden(err):
 		fail(c, http.StatusForbidden, "the member credential cannot apply %s %q", gvk.Kind, name)
-	case apierrors.IsConflict(err):
+	case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err):
 		fail(c, http.StatusConflict, "applying %s %q conflicts with another field manager: %s", gvk.Kind, name, err.Error())
 	default:
 		fail(c, http.StatusBadGateway, "applying %s %q: %s", gvk.Kind, name, err.Error())
@@ -463,7 +517,7 @@ func deleteResource(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "apiVersion is required: a kind alone does not identify a type")
 		return
 	}
-	access, ok := writeAccessFor(c, os.session)
+	access, ok := writeAccessFor(c, os)
 	if !ok {
 		return
 	}
@@ -481,7 +535,8 @@ func deleteResource(c *gin.Context) {
 		fail(c, http.StatusForbidden, "a Secret is never deletable through the agent surface")
 		return
 	}
-	object, err := access.dynamic.Resource(gvr).Namespace(namespace).Get(c.Request.Context(), name, metav1.GetOptions{})
+	resource := access.dynamic.Resource(gvr).Namespace(namespace)
+	object, err := resource.Get(c.Request.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		failMemberRead(c, "the object to delete", err)
 		return
@@ -496,20 +551,17 @@ func deleteResource(c *gin.Context) {
 		Labels:          object.GetLabels(),
 		Annotations:     object.GetAnnotations(),
 	}
-	if _, ok := decideOperation(c, operation, target); !ok {
+	impact := directImpact(access.cluster, "delete", appv1.ToolResourceDelete, target, object)
+	uid := object.GetUID()
+	pin := metav1.Preconditions{UID: &uid, ResourceVersion: &target.ResourceVersion}
+	req, ok := approveResourceWrite(c, &os.session, operation, target, resource, pin, impact)
+	if !ok {
 		return
 	}
-	approved, reason, err := directWriteDecision(c.Request.Context(), &os.session,
-		directImpact(sessionClusterOf(c), "delete", appv1.ToolResourceDelete, target, object, true, false))
-	if err != nil {
-		directDecisionError(c, err)
-		return
+	if req != nil {
+		defer finishCall(c, req)
 	}
-	if !approved {
-		refuseDirectWrite(c, reason)
-		return
-	}
-	if err := access.dynamic.Resource(gvr).Namespace(namespace).Delete(c.Request.Context(), name, metav1.DeleteOptions{}); err != nil {
+	if err := resource.Delete(c.Request.Context(), name, metav1.DeleteOptions{Preconditions: &pin}); err != nil {
 		fail(c, http.StatusBadGateway, "deleting %s %q: %s", gvk.Kind, name, err.Error())
 		return
 	}
@@ -550,7 +602,7 @@ func execResource(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "pod_exec needs a command")
 		return
 	}
-	access, ok := writeAccessFor(c, os.session)
+	access, ok := writeAccessFor(c, os)
 	if !ok {
 		return
 	}
@@ -586,8 +638,8 @@ func execResource(c *gin.Context) {
 	if !ok {
 		return
 	}
-	impact := directImpact(sessionClusterOf(c), "exec", appv1.ToolPodExec, target, podObject, true, false)
-	approved, ok := approveCall(c, &os.session, impact, target.ResourceVersion, request)
+	impact := directImpact(sessionClusterOf(c), "exec", appv1.ToolPodExec, target, podObject)
+	approved, ok := approveImpacts(c, &os.session, target.ResourceVersion, request, decision.Outcome == permission.OutcomeApprovalRequired, impact)
 	if !ok {
 		return
 	}

@@ -62,6 +62,10 @@ func DefaultChangeApprovers(environment Environment) int {
 // and modification requests keep their own independently fixed baselines, so
 // changing this policy never moves their thresholds.
 type ChangeApprovalPolicySpec struct {
+	// FinalApprovers lists the eligible sandbox reviewers per destination.
+	// +optional
+	FinalApprovers map[Environment][]string `json:"finalApprovers,omitempty"`
+
 	// RequiredApprovers is the number of distinct human approvers one change
 	// order in that environment needs, 0 through 5. A missing environment uses
 	// DefaultChangeApprovers. A singleton policy normally lists all three

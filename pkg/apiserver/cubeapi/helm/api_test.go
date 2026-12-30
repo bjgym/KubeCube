@@ -138,7 +138,7 @@ func setup(t *testing.T) *fixture {
 		if admin && f.actor != "admin" {
 			return nil, denied()
 		}
-		s := &session{Context: c, ctx: c.Request.Context(), user: f.actor, store: f.store, runtime: f.runtime, rights: permissions{Admin: f.actor == "admin", Approve: f.actor == "admin" || f.actor == "reviewer", Write: f.actor == "admin" || f.actor == "writer", Values: f.actor != "guest"}}
+		s := &session{Context: c, ctx: c.Request.Context(), user: f.actor, store: f.store, runtime: f.runtime, rights: permissions{Admin: f.actor == "admin", Write: f.actor == "admin" || f.actor == "writer", Values: f.actor != "guest"}}
 		if !admin {
 			s.cluster, s.namespace, s.scope, s.project, s.projectUID, s.tenant = "east", "shop-test", f.scope, "shop", f.uid, "retail"
 		}
@@ -200,27 +200,30 @@ func (f *fixture) submit(c change, want string) change {
 	f.t.Helper()
 	return f.post("/changes/"+c.ID+"/submit", decision{Digest: c.Plan.Digest, Confirm: c.Name}, want)
 }
-func TestApprovalAndLifecycle(t *testing.T) {
+func TestChartVersionsRespectProjectGrant(t *testing.T) {
 	f := setup(t)
 	source := f.importRepo()
-	f.request("PUT", "/admin/policy", policy{ProtectedNamespaces: []string{"shop-*"}}, 200)
+	s := session{ctx: context.Background(), store: f.store, project: "shop", projectUID: "verified"}
+	versions, err := s.chartVersions(source.Chart)
+	if err != nil || len(versions) != 1 || versions[0] != source.Version {
+		t.Fatalf("authorized chart: %v %v", versions, err)
+	}
+	s.projectUID = "new"
+	if versions, err = s.chartVersions(source.Chart); err != nil || len(versions) > 0 {
+		t.Fatal("grant leaked to recreated project")
+	}
+}
+func TestDirectLifecycle(t *testing.T) {
+	f := setup(t)
+	source := f.importRepo()
 	install := operation{Action: "install", Name: "orders", Source: &source, Values: map[string]interface{}{"password": "do-not-echo"}}
 	p := f.post("/preview", install, "preview")
 	key := "/changes/" + p.ID
 	f.request("POST", key+"/submit", decision{Digest: "tampered"}, 409)
-	f.submit(p, "pending")
-	f.request("POST", "/preview", install, 409)
-	f.request("POST", key+"/approve", decision{}, 403)
-	f.actor = "reviewer"
-	f.request("POST", key+"/reject", decision{}, 400)
-	f.post(key+"/approve", decision{Comment: "ok"}, "approved")
-	f.request("POST", key+"/execute", decision{}, 403)
-	if f.runtime.writes != 0 {
-		t.Fatal("approval mutated release")
-	}
-	f.actor = "writer"
-	f.post(key+"/execute", decision{}, "succeeded")
-	f.request("POST", key+"/execute", decision{}, 409)
+	f.submit(p, "succeeded")
+	f.request("POST", key+"/approve", decision{}, 404)
+	f.request("GET", "/admin/policy", nil, 404)
+	f.request("POST", key+"/submit", decision{Digest: p.Plan.Digest}, 409)
 	if f.runtime.writes != 1 {
 		t.Fatal("repeated execution")
 	}
@@ -234,7 +237,6 @@ func TestApprovalAndLifecycle(t *testing.T) {
 		t.Fatalf("guest received protected fields: %s", body)
 	}
 	f.actor = "admin"
-	f.request("PUT", "/admin/policy", policy{ProtectedNamespaces: []string{}}, 200)
 	f.request("PUT", "/admin/repositories/local", gin.H{"name": "local", "type": "offline", "enabled": false, "projects": []string{}}, 200)
 	f.request("DELETE", "/admin/repositories/local", nil, 409)
 	f.request("POST", "/preview", install, 403)
@@ -248,11 +250,10 @@ func TestApprovalAndLifecycle(t *testing.T) {
 	p = f.post("/preview", operation{Name: "orders", Action: "uninstall", UID: "secret-3", Revision: 3}, "preview")
 	key = "/changes/" + p.ID
 	f.request("POST", key+"/submit", decision{Digest: p.Plan.Digest, Confirm: "other"}, 400)
-	f.submit(p, "pending")
-	f.actor = "reviewer"
-	f.post(key+"/approve", decision{}, "approved")
-	f.actor = "admin"
-	f.post(key+"/execute", decision{}, "succeeded")
+	f.submit(p, "succeeded")
+	if rows, err := f.store.list(context.Background(), "release", f.scope); err != nil || len(rows) != 0 {
+		t.Fatal("empty release track retained", err)
+	}
 	f.request("DELETE", "/admin/repositories/local", nil, 200)
 	if f.runtime.live.Name != "" {
 		t.Fatal("release not uninstalled")
@@ -264,18 +265,13 @@ func TestGrantRevocationAndIdentity(t *testing.T) {
 	f.uid = "recreated"
 	f.request("POST", "/resolve", source, 403)
 	f.uid = "verified"
-	f.request("PUT", "/admin/policy", policy{RequireApproval: true, ProtectedNamespaces: []string{}}, 200)
 	f.actor = "writer"
 	op := operation{Action: "install", Name: "orders", Source: &source}
-	c := f.submit(f.post("/preview", op, "preview"), "pending")
+	c := f.post("/preview", op, "preview")
 	f.actor = "admin"
-	f.post("/changes/"+c.ID+"/reject", decision{Comment: "revise"}, "rejected")
-	f.actor = "writer"
-	c = f.submit(f.post("/preview", op, "preview"), "pending")
-	f.actor = "admin"
-	f.post("/changes/"+c.ID+"/approve", decision{}, "approved")
 	f.request("PUT", "/admin/repositories/local", gin.H{"name": "local", "type": "offline", "enabled": true, "projects": []string{}}, 200)
-	f.post("/changes/"+c.ID+"/execute", decision{}, "stale")
+	f.actor = "writer"
+	f.submit(c, "stale")
 	if f.runtime.writes != 0 {
 		t.Fatal("executed without source grant")
 	}

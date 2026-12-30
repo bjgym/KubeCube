@@ -30,10 +30,18 @@ SOFTWARE.
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"reflect"
+	"strconv"
+
 	"fmt"
 	"net/http"
-	"sort"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -45,7 +53,9 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agenthelm"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	"github.com/kubecube-io/kubecube/pkg/clients"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/kinds"
@@ -314,17 +324,6 @@ func helmPolicyOf(group *appv1.ResourceGroup, binding agenthelm.ReleaseBinding, 
 		DeniedKinds:    kindPolicy.Denied,
 		ProtectedKinds: agenthelm.PlatformProtectedKinds(),
 	}
-	if session.Spec.Selection != nil && session.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit {
-		for _, resource := range session.Spec.Selection.Resources {
-			policy.AllowedResources = append(policy.AllowedResources, agenthelm.ResourceRef{
-				APIVersion: resource.APIVersion,
-				Kind:       resource.Kind,
-				Namespace:  resource.Namespace,
-				Name:       resource.Name,
-				UID:        resource.UID,
-			})
-		}
-	}
 	return policy
 }
 
@@ -374,7 +373,7 @@ func helmReleaseOf(c *gin.Context, session appv1.AgentSession, group *appv1.Reso
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return agenthelm.ReleaseBinding{}, nil, agenthelm.Loader{}, false
 	}
-	if !helmSessionAllowsRelease(session, release) {
+	if !helmVisible(c.Request.Context(), session, group, release, false) {
 		fail(c, http.StatusNotFound, "the Helm release %q is outside this session's explicit selection", name)
 		return agenthelm.ReleaseBinding{}, nil, agenthelm.Loader{}, false
 	}
@@ -413,7 +412,7 @@ func listHelmReleases(c *gin.Context) {
 			refused = append(refused, gin.H{"release": binding.Name, "reason": scopeErr.Error()})
 			continue
 		}
-		if !helmSessionAllowsRelease(session, release) {
+		if !helmVisible(c.Request.Context(), session, group, release, false) {
 			continue
 		}
 		releases = append(releases, agenthelm.SummaryOf(release))
@@ -466,6 +465,10 @@ func getHelmReleaseValues(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !helmVisible(c.Request.Context(), session, group, release, true) {
+		fail(c, 403, "release content exceeds read access")
+		return
+	}
 	helmSetReleaseAudit(c, session, group, agenthelm.ToolReleaseValues, "allow", "redacted-values", release)
 	succeed(c, gin.H{
 		"name":      release.Name,
@@ -482,6 +485,10 @@ func getHelmReleaseManifests(c *gin.Context) {
 	}
 	_, release, _, ok := helmReleaseOf(c, session, group, bindings, c.Param("name"))
 	if !ok {
+		return
+	}
+	if !helmVisible(c.Request.Context(), session, group, release, true) {
+		fail(c, 403, "release content exceeds read access")
 		return
 	}
 	redacted := agenthelm.RedactRelease(release)
@@ -509,6 +516,10 @@ func renderHelmRelease(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !helmVisible(c.Request.Context(), session, group, current, true) {
+		fail(c, 403, "release content exceeds read access")
+		return
+	}
 	var body helmRenderBody
 	if err := decodeBody(c, &body); err != nil {
 		fail(c, http.StatusBadRequest, "the render request could not be read: %s", err.Error())
@@ -519,7 +530,7 @@ func renderHelmRelease(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the Helm release %q could not be rendered with the proposed values", current.Name)
 		return
 	}
-	if !helmSessionAllowsRelease(session, target) {
+	if !helmSessionAllowsRelease(session, target) || !helmVisible(c.Request.Context(), session, group, target, true) {
 		fail(c, http.StatusForbidden, "the rendered release is outside this session's selection")
 		return
 	}
@@ -562,6 +573,10 @@ func diffHelmRelease(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !helmVisible(c.Request.Context(), session, group, current, true) {
+		fail(c, 403, "release content exceeds read access")
+		return
+	}
 	var body helmRenderBody
 	if err := decodeBody(c, &body); err != nil {
 		fail(c, http.StatusBadRequest, "the diff request could not be read: %s", err.Error())
@@ -593,7 +608,7 @@ func diffHelmRelease(c *gin.Context) {
 			return
 		}
 	}
-	if target != nil && !helmSessionAllowsRelease(session, target) {
+	if target != nil && (!helmSessionAllowsRelease(session, target) || !helmVisible(c.Request.Context(), session, group, target, true)) {
 		fail(c, http.StatusForbidden, "the target release is outside this session's selection")
 		return
 	}
@@ -631,11 +646,7 @@ func submitHelmChange(c *gin.Context) {
 		return
 	}
 	if operation == agenthelm.OperationInstall {
-		// This platform has no controlled chart source. Accepting a caller's
-		// URL or a chart from an unverified directory would execute content
-		// nobody reviewed, so the operation is refused rather than degraded
-		// into a narrower write.
-		fail(c, http.StatusNotImplemented, "installing a new Helm release needs a controlled chart source, and this platform has none; install it through the channel that already owns it")
+		fail(c, http.StatusNotImplemented, "install new releases through workspace Helm management")
 		return
 	}
 	binding, current, loader, ok := helmReleaseOf(c, session, group, bindings, c.Param("name"))
@@ -658,139 +669,15 @@ func submitHelmChange(c *gin.Context) {
 		return
 	}
 
-	var target *agenthelm.Release
-	var err error
-	switch operation {
-	case agenthelm.OperationUpgrade:
-		target, err = agenthelm.Render(current, body.Values)
-		if err != nil {
-			fail(c, http.StatusBadRequest, "the Helm release %q could not be rendered with the proposed values", current.Name)
-			return
-		}
-	case agenthelm.OperationRollback:
-		if body.Revision <= 0 {
-			fail(c, http.StatusBadRequest, "a rollback needs the revision to return to")
-			return
-		}
-		if body.Revision == current.Version {
-			fail(c, http.StatusBadRequest, "revision %d is already the current revision", body.Revision)
-			return
-		}
-		target, err = loader.Get(c.Request.Context(), binding.Name, body.Revision)
-		if errors.Is(err, agenthelm.ErrReleaseNotFound) {
-			fail(c, http.StatusNotFound, "the Helm release %q revision %d was not found", binding.Name, body.Revision)
-			return
-		}
-	case agenthelm.OperationUninstall:
-		target = nil
-	default:
-		fail(c, http.StatusBadRequest, "the Helm operation %q is not supported", operation)
-		return
-	}
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
-		return
-	}
-	if target != nil && !helmSessionAllowsRelease(session, target) {
-		fail(c, http.StatusForbidden, "the target release is outside this session's selection")
-		return
-	}
-
-	plan, err := agenthelm.PlanChange(operation, binding, current, target)
-	if err != nil {
-		fail(c, http.StatusConflict, "%s", err.Error())
-		return
-	}
-	review := agenthelm.ReviewChange(agenthelm.ReviewInput{
-		Operation: operation,
-		Binding:   binding,
-		Policy:    helmPolicyOf(group, binding, session),
-		Bindings:  bindings,
-		Current:   current,
-		Target:    target,
-		Session:   helmSessionStatePtr(session),
-	})
-	helmSetAuditPlan(c, session, group, tool, "allow", "reviewed", plan, review.Findings)
-	if !review.Allowed || review.Refusal() != nil {
-		helmSetAuditPlan(c, session, group, tool, "deny", "refused", plan, review.Findings)
-		fail(c, http.StatusForbidden, "%s", review.Refusal().Error())
-		return
-	}
-
-	targets, helmEvidence := helmEvidenceOf(plan, binding)
-	evidence := &appv1.Evidence{
-		Source: appv1.ChangeSourceHelm,
-		Digest: plan.Digest,
-		Policy: appv1.EvidencePassed,
-		Checks: []appv1.EvidenceCheck{
-			{
-				Name:    "helm-render",
-				Result:  appv1.EvidencePassed,
-				Source:  "helm-render",
-				Digest:  plan.Digest,
-				Message: "the complete rendered object and hook set was computed",
-			},
-			{
-				Name:    "helm-scope",
-				Result:  appv1.EvidencePassed,
-				Source:  "helm-scope",
-				Digest:  plan.Digest,
-				Message: "every current, desired and hook object is inside the group's scope",
-			},
-		},
-		Helm: helmEvidence,
-	}
-	summary := helmSummary(operation, binding.Name, body.Reason, body.Revision)
-	content := agenthelm.LandingContent{
-		Operation: operation,
-		Revision:  body.Revision,
-		Values:    body.Values,
-		Digest:    plan.Digest,
-	}
+	content := agenthelm.LandingContent{Operation: operation, Revision: body.Revision, Values: body.Values}
 	if operation != agenthelm.OperationRollback {
 		content.Revision = 0
 	}
-	changeName, err := agentapi.RequestName(constants.RequestIDPrefixChange, string(session.UID), body.IdempotencyKey)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
+	if operation == agenthelm.OperationRollback && (body.Revision <= 0 || body.Revision == current.Version) {
+		fail(c, 400, "invalid rollback revision")
 		return
 	}
-	contentRef, err := storeHelmLandingContent(c.Request.Context(), session, changeName, content)
-	if err != nil {
-		helmSetAuditPlan(c, session, group, tool, "deny", "refused", plan, review.Findings)
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return
-	}
-	evidence.ChangeRef = contentRef
-	proposeNonSandboxChange(c, session, proposeRequestBody{
-		Summary:        summary,
-		IdempotencyKey: body.IdempotencyKey,
-		Source:         appv1.ChangeSourceHelm,
-		Targets:        targets,
-		Evidence:       evidence,
-	}, appv1.ChangeSourceHelm)
-	if c.Writer.Status() >= http.StatusBadRequest {
-		discardHelmLandingContent(c.Request.Context(), contentRef)
-		helmSetAuditPlan(c, session, group, tool, "deny", "refused", plan, review.Findings)
-		return
-	}
-	helmSetAuditPlan(c, session, group, tool, "allow", "submitted", plan, review.Findings)
-}
-
-func helmSummary(operation agenthelm.Operation, releaseName, reason string, revision int) string {
-	summary := fmt.Sprintf("Helm %s of release %s", operation, releaseName)
-	if operation == agenthelm.OperationRollback && revision > 0 {
-		summary = fmt.Sprintf("Helm rollback of release %s to revision %d", releaseName, revision)
-	}
-	if reason != "" {
-		summary += ": " + reason
-	}
-	const maxSummary = 200
-	runes := []rune(summary)
-	if len(runes) > maxSummary {
-		return string(runes[:maxSummary])
-	}
-	return summary
+	executeSessionHelm(c, session, group, bindings, binding, loader, content, body.IdempotencyKey)
 }
 
 func helmToolForOperation(operation agenthelm.Operation) string {
@@ -816,135 +703,6 @@ func helmSessionStatePtr(session appv1.AgentSession) *agenthelm.SessionState {
 // helmEvidenceOf converts the reviewed plan into the API's evidence shape. The
 // change targets are the objects the change touches, with their operation;
 // Current and Desired carry the whole object sets the two revisions own.
-func helmEvidenceOf(plan *agenthelm.Plan, binding agenthelm.ReleaseBinding) ([]appv1.ChangeTarget, *appv1.HelmEvidence) {
-	targets := make([]appv1.ChangeTarget, 0, len(plan.Changes)+len(plan.HookChanges))
-	added := make([]appv1.ChangeTarget, 0)
-	modified := make([]appv1.ChangeTarget, 0)
-	removed := make([]appv1.ChangeTarget, 0)
-	hooks := make([]appv1.ChangeTarget, 0)
-	seen := make(map[string]bool)
-
-	add := func(target appv1.ChangeTarget, into *[]appv1.ChangeTarget) {
-		key := target.APIVersion + "\x00" + target.Kind + "\x00" + target.Namespace + "\x00" + target.Name + "\x00" + string(target.Operation)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		*into = append(*into, target)
-	}
-	changeTarget := func(ref agenthelm.ResourceRef, operation appv1.ChangeTargetOperation) appv1.ChangeTarget {
-		return appv1.ChangeTarget{
-			Cluster:    binding.Cluster,
-			APIVersion: ref.APIVersion,
-			Kind:       ref.Kind,
-			Namespace:  ref.Namespace,
-			Name:       ref.Name,
-			UID:        ref.UID,
-			Operation:  operation,
-		}
-	}
-	for _, change := range plan.Changes {
-		switch change.Type {
-		case agenthelm.ChangeAdded:
-			target := changeTarget(change.Ref, appv1.ChangeTargetCreate)
-			add(target, &added)
-			add(target, &targets)
-		case agenthelm.ChangeModified:
-			target := changeTarget(change.Ref, appv1.ChangeTargetUpdate)
-			add(target, &modified)
-			add(target, &targets)
-		case agenthelm.ChangeDeleted:
-			target := changeTarget(change.Ref, appv1.ChangeTargetDelete)
-			add(target, &removed)
-			add(target, &targets)
-		}
-	}
-	for _, change := range plan.HookChanges {
-		target := changeTarget(change.Ref, appv1.ChangeTargetUpdate)
-		switch change.Type {
-		case agenthelm.ChangeAdded:
-			target.Operation = appv1.ChangeTargetCreate
-		case agenthelm.ChangeDeleted:
-			target.Operation = appv1.ChangeTargetDelete
-		}
-		add(target, &hooks)
-		add(target, &targets)
-	}
-	// A hook can run on every upgrade even when its manifest did not change,
-	// so the evidence names every hook either revision mentions, not only the
-	// ones the diff happened to mark.
-	for _, ref := range plan.HooksBefore {
-		target := changeTarget(ref, appv1.ChangeTargetUpdate)
-		add(target, &hooks)
-		add(target, &targets)
-	}
-	for _, ref := range plan.HooksAfter {
-		target := changeTarget(ref, appv1.ChangeTargetUpdate)
-		add(target, &hooks)
-		add(target, &targets)
-	}
-
-	releaseBinding := &appv1.HelmReleaseBinding{
-		Cluster:      binding.Cluster,
-		Namespace:    binding.Namespace,
-		Name:         binding.Name,
-		UID:          binding.ReleaseUID,
-		ChartVersion: binding.ChartVersion,
-		Revision:     binding.Version,
-		Resources:    make([]appv1.TargetObject, 0, len(binding.Resources)),
-	}
-	for _, resource := range binding.Resources {
-		releaseBinding.Resources = append(releaseBinding.Resources, appv1.TargetObject{
-			Namespace:  resource.Namespace,
-			UID:        resource.UID,
-			APIVersion: resource.APIVersion,
-			Kind:       resource.Kind,
-			Name:       resource.Name,
-		})
-	}
-	return targets, &appv1.HelmEvidence{
-		Release:  releaseBinding,
-		Current:  helmChangeTargets(binding, plan.Before, ""),
-		Desired:  helmChangeTargets(binding, plan.After, ""),
-		Added:    added,
-		Modified: modified,
-		Removed:  removed,
-		Hooks:    hooks,
-		Digest:   plan.Digest,
-	}
-}
-
-func helmChangeTargets(binding agenthelm.ReleaseBinding, refs []agenthelm.ResourceRef, operation appv1.ChangeTargetOperation) []appv1.ChangeTarget {
-	out := make([]appv1.ChangeTarget, 0, len(refs))
-	seen := make(map[string]bool, len(refs))
-	for _, ref := range refs {
-		key := ref.Key()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, appv1.ChangeTarget{
-			Cluster:    binding.Cluster,
-			APIVersion: ref.APIVersion,
-			Kind:       ref.Kind,
-			Namespace:  ref.Namespace,
-			Name:       ref.Name,
-			UID:        ref.UID,
-			Operation:  operation,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Kind != out[j].Kind {
-			return out[i].Kind < out[j].Kind
-		}
-		if out[i].Namespace != out[j].Namespace {
-			return out[i].Namespace < out[j].Namespace
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
-}
-
 func helmSetReleaseAudit(c *gin.Context, session appv1.AgentSession, group *appv1.ResourceGroup, tool, decision, result string, release *agenthelm.Release) {
 	helmSetAudit(c, session, group, tool, decision, result, "")
 	if release == nil {
@@ -1010,4 +768,339 @@ func helmSetAuditPlan(c *gin.Context, session appv1.AgentSession, group *appv1.R
 		}
 	}
 	auditutils.SetChain(c, chain)
+}
+
+func helmDecision(c *gin.Context, session appv1.AgentSession, group *appv1.ResourceGroup, binding agenthelm.ReleaseBinding, operation agenthelm.Operation) (modification.ApprovalDecision, error) {
+	policies, err := loadModificationPolicies(c.Request.Context())
+	if err != nil {
+		return modification.ApprovalDecision{}, err
+	}
+	ns, err := memberScope(c.Request.Context(), binding.Cluster, binding.Namespace)
+	if err != nil {
+		return modification.ApprovalDecision{}, err
+	}
+	resolution := modification.ResolvePolicies(policies, modification.PolicyMatch{Owner: session.Spec.Owner.User, SessionUID: string(session.UID), Tenant: ns.Tenant, Project: ns.Project})
+	targetRef := modification.ApprovalTarget{Cluster: binding.Cluster, Namespace: binding.Namespace, Name: binding.Name, APIVersion: "helm.sh/v3", Kind: "HelmRelease"}
+	op := appv1.ApprovalOperation(operation)
+	return modification.DecideApproval(modification.ApprovalConstraints{Session: effectiveSessionApproval(&session), GroupLimits: group.Spec.OperationLimits, Default: resolution.InheritedAction(targetRef, op)}, targetRef, op), nil
+}
+
+// Keep the request's reviewed plan and executable values in the original call.
+type helmCall struct {
+	Key, Digest string
+	Identities  []string
+	Changes     []appv1.ModificationFieldChange
+}
+
+func helmLive(ctx context.Context, cluster string, ref agenthelm.ResourceRef) (*unstructured.Unstructured, error) {
+	cli, err := platformMemberClient(cluster)
+	if err != nil {
+		return nil, err
+	}
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(ref.GroupVersionKind())
+	err = cli.Get(ctx, clientKey(ref.Namespace, ref.Name), obj)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if obj.GetDeletionTimestamp() != nil {
+		return nil, fmt.Errorf("resource is being deleted")
+	}
+	return obj, nil
+}
+
+// Release metadata needs one authorized member. Content requires read access to every member.
+func helmVisible(ctx context.Context, s appv1.AgentSession, g *appv1.ResourceGroup, r *agenthelm.Release, full bool) bool {
+	for _, ref := range r.AllResourceRefs() {
+		obj, err := helmLive(ctx, g.Spec.Cluster, ref)
+		allowed := false
+		if err == nil && obj != nil && ref.Kind != "Secret" {
+			i := ModificationImpact{Cluster: g.Spec.Cluster, APIVersion: ref.APIVersion, Kind: ref.Kind, Name: ref.Name, Namespace: ref.Namespace, UID: string(obj.GetUID()), Object: obj}
+			if groupScopeRefusal(g, i) == "" {
+				ops := []string{"get"}
+				if !full {
+					ops = append(ops, "update", "delete", "list", "create", "scale", "set_image", "restart", "logs", "exec")
+				}
+				for _, op := range ops {
+					ok, added := scope.SessionOperationAllowed(s.Spec.Permissions, i.Cluster, ref.GroupKind().Group, i.Kind, i.Namespace, i.Name, i.UID, op)
+					if !ok || (!added && sessionSelectionRefusal(&s, i) != "") {
+						continue
+					}
+					if added && !permission.CanDelegateSessionObject(ctx, s.Spec.Owner.User, i.Cluster, i.Namespace, ref.GroupVersionKind(), i.Name, op) {
+						continue
+					}
+					mapper, e := memberMapperOf(i.Cluster)
+					if e != nil {
+						continue
+					}
+					m, e := mapper.RESTMapping(ref.GroupKind(), ref.GroupVersionKind().Version)
+					if e != nil {
+						continue
+					}
+					verb, sub := op, ""
+					switch op {
+					case "scale", "set_image", "restart":
+						if !workloadKind(i.APIVersion, i.Kind) {
+							continue
+						}
+						verb = "patch"
+					case "logs", "exec":
+						if i.Kind != "Pod" {
+							continue
+						}
+						verb, sub = "get", "log"
+						if op == "exec" {
+							verb, sub = "create", "exec"
+						}
+					}
+					allowed, e = authorizeModificationRBAC(ctx, i.Cluster, s.Spec.Owner.User, verb, m.Resource.Group, m.Resource.Version, m.Resource.Resource, sub, i.Namespace)
+					if e == nil && allowed {
+						break
+					}
+					allowed = false
+				}
+			}
+		}
+		if allowed != full {
+			return allowed
+		}
+	}
+	return full && len(r.Objects) > 0
+}
+
+// Decode rendered numbers as Kubernetes integers before comparing with live objects.
+func helmDesired(m agenthelm.Manifest) (*unstructured.Unstructured, error) {
+	raw, err := json.Marshal(m.Object)
+	if err != nil {
+		return nil, err
+	}
+	target := &unstructured.Unstructured{}
+	if err = target.UnmarshalJSON(raw); err != nil {
+		return nil, err
+	}
+	target.SetNamespace(m.Ref.Namespace)
+	return target, nil
+}
+func helmImpacts(ctx context.Context, in agenthelm.ReviewInput) ([]ModificationImpact, error) {
+	cluster := in.Binding.Cluster
+	var impacts []ModificationImpact
+	changed := map[string]bool{}
+	for _, v := range in.Plan.Changes {
+		changed[v.Ref.Key()] = true
+	}
+	desired := map[string]bool{}
+	add := func(ref agenthelm.ResourceRef, obj *unstructured.Unstructured, op appv1.ApprovalOperation) {
+		impacts = append(impacts, ModificationImpact{Cluster: cluster, Tool: appv1.ToolResourceDelete, APIVersion: ref.APIVersion, Kind: ref.Kind, Namespace: ref.Namespace, Name: ref.Name, Operation: op, Exists: true, UID: string(obj.GetUID()), Object: obj})
+	}
+	if in.Target != nil {
+		for _, m := range in.Target.Objects {
+			ref := m.Ref
+			desired[ref.Key()] = true
+			live, err := helmLive(ctx, cluster, ref)
+			if err != nil {
+				return nil, err
+			}
+			target, err := helmDesired(m)
+			if err != nil {
+				return nil, err
+			}
+			if live != nil && !changed[ref.Key()] && equality.Semantic.DeepDerivative(target.Object, live.Object) {
+				continue
+			}
+			impacts = append(impacts, ModificationImpactsForApply(live, target)...)
+		}
+	}
+	for _, m := range in.Current.Objects {
+		if desired[m.Ref.Key()] {
+			continue
+		}
+		obj, err := helmLive(ctx, cluster, m.Ref)
+		if err != nil {
+			return nil, err
+		}
+		if obj != nil && obj.GetAnnotations()["helm.sh/resource-policy"] != "keep" {
+			add(m.Ref, obj, appv1.ApprovalOperationDelete)
+		}
+	}
+	hooks := in.Current.Hooks
+	if in.Target != nil {
+		hooks = in.Target.Hooks
+	}
+	event := string(in.Operation)
+	if event == "uninstall" {
+		event = "delete"
+	}
+	for _, h := range hooks {
+		for _, e := range h.Events {
+			if e != "pre-"+event && e != "post-"+event {
+				continue
+			}
+			obj := (&unstructured.Unstructured{Object: h.Object}).DeepCopy()
+			obj.SetNamespace(h.Ref.Namespace)
+			impacts = append(impacts, ModificationImpactsForApply(nil, obj)...)
+			live, err := helmLive(ctx, cluster, h.Ref)
+			if err != nil {
+				return nil, err
+			}
+			if live != nil {
+				obj = live
+			}
+			add(h.Ref, obj, appv1.ApprovalOperationDelete)
+			break
+		}
+	}
+	for n := range impacts {
+		i := &impacts[n]
+		i.Cluster = cluster
+		if i.Namespace != in.Binding.Namespace || i.Kind == "Secret" {
+			return nil, fmt.Errorf("unsupported Helm target")
+		}
+	}
+	return impacts, nil
+}
+
+func helmAuthorize(ctx context.Context, s *appv1.AgentSession, in agenthelm.ReviewInput) (*SessionModificationDecision, helmCall, error) {
+	call := helmCall{Digest: in.Plan.Digest}
+	if !agenthelm.ReviewChange(in).Allowed {
+		return nil, call, fmt.Errorf("Helm plan outside group policy")
+	}
+	impacts, err := helmImpacts(ctx, in)
+	if err != nil {
+		return nil, call, err
+	}
+	decision, err := DecideSessionModification(ctx, s, impacts...)
+	if err != nil {
+		return nil, call, err
+	}
+	if !decision.Allowed() && decision.Action != appv1.ApprovalActionManual {
+		return nil, call, fmt.Errorf("Helm refused: %s", decision.Reason)
+	}
+	for _, i := range impacts {
+		ok, err := authorizeModificationImpactRBAC(ctx, i.Cluster, s.Spec.Owner.User, i, i.Tool)
+		if err != nil || !ok {
+			return nil, call, fmt.Errorf("resource permission denied for %s/%s", i.Kind, i.Name)
+		}
+		call.Identities = append(call.Identities, i.UID)
+		call.Changes = append(call.Changes, appv1.ModificationFieldChange{Field: i.Kind + "/" + i.Name, From: i.APIVersion, To: string(i.Operation)})
+	}
+	return decision, call, nil
+}
+
+func executeSessionHelm(c *gin.Context, s appv1.AgentSession, g *appv1.ResourceGroup, bindings []agenthelm.ReleaseBinding, b agenthelm.ReleaseBinding, loader agenthelm.Loader, content agenthelm.LandingContent, key string) {
+	ctx := c.Request.Context()
+	tool := helmToolForOperation(content.Operation)
+	input, err := helmReviewInput(ctx, s, g, bindings, b, content, loader)
+	if err != nil {
+		fail(c, helmErrorStatus(err), "%s", err)
+		return
+	}
+	d, call, err := helmAuthorize(ctx, &s, input)
+	if err != nil {
+		refuseDirectWrite(c, err.Error())
+		return
+	}
+	// Never relax a legacy explicit Release prohibition.
+	legacy, err := helmDecision(c, s, g, b, content.Operation)
+	if err != nil {
+		directDecisionError(c, err)
+		return
+	}
+	if legacy.Action == appv1.ApprovalActionChangeRequest || legacy.Action == appv1.ApprovalActionChange || legacy.Rule != nil && legacy.Action == appv1.ApprovalActionDeny {
+		refuseDirectWrite(c, legacy.Reason)
+		return
+	}
+	call.Key = key
+	name, err := agentapi.RequestName(constants.RequestIDPrefixModification, string(s.UID), key)
+	if err != nil {
+		fail(c, 400, "%s", err)
+		return
+	}
+	cli, err := pivot()
+	if err != nil {
+		fail(c, 500, "%s", err)
+		return
+	}
+	// Reserve the caller's key once, across both approval modes. Never store Values.
+	hash, err := agentapi.ArgsDigest(call)
+	if err != nil {
+		fail(c, 400, "%s", err)
+		return
+	}
+	pin := newHelmLandingSecret(s, name, []byte(hash))
+	pin.Namespace = s.Namespace
+	pin.OwnerReferences = []metav1.OwnerReference{{APIVersion: appv1.GroupVersion.String(), Kind: "AgentSession", Name: s.Name, UID: s.UID}}
+	if err = cli.Direct().Create(ctx, pin); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			fail(c, 409, "Helm request already submitted; check its result before retrying")
+		} else {
+			fail(c, 500, "%s", err)
+		}
+		return
+	}
+	input.ApprovalRef = name
+	if !d.Allowed() {
+		i := ModificationImpact{Cluster: b.Cluster, Tool: appv1.ToolName(tool), APIVersion: "helm.sh/v3", Kind: "HelmRelease", Namespace: b.Namespace, Name: b.Name, UID: input.Current.StorageUID}
+		req, e := waitForCall(c, &s, i, strconv.Itoa(input.Current.Version), call, d)
+		if e != nil {
+			writeModificationError(c, e)
+			return
+		}
+		defer finishCall(c, req)
+		input.ApprovalRef = string(req.UID)
+	}
+	input.Approved = true
+	if !revalidateAgentSession(c, s) {
+		return
+	}
+	executor := agenthelm.Executor{Executor: s.Spec.Owner.User, ApprovedDigest: call.Digest, Runner: helmRunnerFor(ctx)}
+	executor.Recheck = func(ctx context.Context, _ agenthelm.ReviewInput) (agenthelm.ReviewInput, error) {
+		var live appv1.AgentSession
+		if e := cli.Direct().Get(ctx, clientKey(s.Namespace, s.Name), &live); e != nil || live.UID != s.UID || live.Generation != s.Generation || live.DeletionTimestamp != nil {
+			return agenthelm.ReviewInput{}, fmt.Errorf("session changed")
+		}
+		group, e := GroupOfSession(ctx, &live)
+		if e != nil || group.UID != g.UID || group.Generation != g.Generation {
+			return agenthelm.ReviewInput{}, fmt.Errorf("group changed")
+		}
+		next, e := helmReviewInput(ctx, live, group, bindings, b, content, loader)
+		if e != nil {
+			return next, e
+		}
+		now, fresh, e := helmAuthorize(ctx, &live, next)
+		if e != nil {
+			return next, e
+		}
+		guard, e := helmDecision(c, live, group, b, content.Operation)
+		if e != nil || guard.Action == appv1.ApprovalActionChangeRequest || guard.Action == appv1.ApprovalActionChange || guard.Rule != nil && guard.Action == appv1.ApprovalActionDeny {
+			return next, fmt.Errorf("Helm policy changed")
+		}
+		if fresh.Digest != call.Digest || !reflect.DeepEqual(call.Identities, fresh.Identities) || !reflect.DeepEqual(call.Changes, fresh.Changes) || d.Allowed() && !now.Allowed() {
+			return next, fmt.Errorf("Helm plan or authorization changed")
+		}
+		next.Approved = true
+		next.ApprovalRef = input.ApprovalRef
+		return next, ctx.Err()
+	}
+	if err = executor.Execute(ctx, input); err != nil {
+		helmSetAuditPlan(c, s, g, tool, "deny", "failed", input.Plan, nil)
+		fail(c, helmErrorStatus(err), "%s", err)
+		return
+	}
+	out := helmLandingOutcome{Release: b.Ref(), Operation: content.Operation}
+	after, err := loader.Get(ctx, b.Name, 0)
+	if content.Operation == agenthelm.OperationUninstall {
+		out.ResultVerified = errors.Is(err, agenthelm.ErrReleaseNotFound)
+	} else if err == nil && after.Version > input.Current.Version {
+		out.ResultVerified = true
+		out.ResultRevision = after.Version
+	}
+	if err = helmWriteBackGroup(ctx, s.Spec.GroupRef, out); err != nil {
+		fail(c, 409, "Helm executed; verify binding before retry: %s", err)
+		return
+	}
+	helmSetAuditPlan(c, s, g, tool, "allow", "applied", input.Plan, nil)
+	succeed(c, gin.H{"phase": "Applied", "revision": out.ResultRevision, "name": b.Name})
 }

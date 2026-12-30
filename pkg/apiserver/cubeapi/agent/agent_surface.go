@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,9 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
+	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/response"
@@ -265,6 +268,23 @@ func describeSession(c *gin.Context) {
 	if !ok {
 		return
 	}
+	tools := session.Spec.Tools
+	if sc, _ := session.EffectiveScope(); sc.Kind == appv1.SessionScopeKindResourceGroup && !session.IsVerificationSession() && session.Spec.AgentEnvGateway == nil && slices.Contains(session.Spec.Capabilities, appv1.SessionCapabilityEnvironment) {
+		group, err := environmentGroupOf(c.Request.Context(), &session)
+		if err != nil {
+			fail(c, http.StatusForbidden, "environment group unavailable")
+			return
+		}
+		tools = nil
+		for _, name := range session.Spec.Tools {
+			if name != appv1.ToolAgentEnvironment && !scope.IsEnvironmentTool(string(name)) {
+				tools = append(tools, name)
+			}
+		}
+		for _, tool := range mcp.EnvironmentToolsForSession(&session, group) {
+			tools = append(tools, appv1.ToolName(tool.Name))
+		}
+	}
 	succeed(c, gin.H{
 		"session": gin.H{
 			"uid":                     string(session.UID),
@@ -276,7 +296,7 @@ func describeSession(c *gin.Context) {
 			"groupName":               session.Spec.GroupRef.Name,
 			"owner":                   session.Spec.Owner.User,
 			"sandboxEnabled":          session.WantsSandbox(),
-			"tools":                   session.Spec.Tools,
+			"tools":                   tools,
 			"scope":                   session.Spec.Scope,
 			"selection":               session.Spec.Selection,
 			"capabilities":            session.Spec.Capabilities,
@@ -485,6 +505,10 @@ func describeGroup(c *gin.Context) {
 		return
 	}
 
+	if session.WantsSandbox() {
+		succeed(c, gin.H{"group": group.Name, "groupNamespace": group.Namespace, "cluster": group.Spec.Cluster, "environment": group.Status.Environment})
+		return
+	}
 	succeed(c, gin.H{
 		"group":          group.Name,
 		"groupNamespace": group.Namespace,

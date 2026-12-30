@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 )
@@ -93,15 +94,26 @@ func IsRequestTool(name appv1.ToolName) bool {
 
 // directTarget is the exact target identity one direct tool accepts. create
 // marks an operation that creates the target object itself, so its identity is
-// pinned to the namespace UID and absence instead of a live object.
+// pinned to the namespace UID and absence instead of a live object. generic
+// marks a tool that names its own legal GVK on the target instead of one fixed
+// kind.
 type directTarget struct {
 	apiVersion string
 	kind       string
 	create     bool
+	generic    bool
 }
 
+func IsHelmWrite(t appv1.ToolName) bool {
+	return t == appv1.ToolHelmUpgrade || t == appv1.ToolHelmRollback || t == appv1.ToolHelmUninstall
+}
 func directTargetOf(tool appv1.ToolName) (directTarget, bool) {
+	if IsHelmWrite(tool) {
+		return directTarget{apiVersion: "helm.sh/v3", kind: "HelmRelease"}, true
+	}
 	switch tool {
+	case appv1.ToolResourceApply, appv1.ToolResourceDelete:
+		return directTarget{generic: true}, true
 	case appv1.ToolPodExec:
 		return directTarget{apiVersion: "v1", kind: "Pod"}, true
 	case appv1.ToolShellExec,
@@ -159,8 +171,9 @@ func directTargetOf(tool appv1.ToolName) (directTarget, bool) {
 
 // IsDirectTool reports whether a name is one of the direct operation tools.
 // These tools bypass the request-only catalogue and target exactly one v1 Pod,
-// one app.kubecube.io/v1 AgentEnvironment, or one agentenv.kubecube.io/v1
-// ApplicationEnvironment, ProjectRepo, ApplicationBlueprint or PipelineRun.
+// one app.kubecube.io/v1 AgentEnvironment, one agentenv.kubecube.io/v1
+// ApplicationEnvironment, ProjectRepo, ApplicationBlueprint or PipelineRun, or
+// — for resource apply and delete — one named object of its own legal GVK.
 func IsDirectTool(tool appv1.ToolName) bool {
 	_, ok := directTargetOf(tool)
 	return ok
@@ -290,11 +303,14 @@ func validateDirectOperation(target appv1.ModificationTarget, op appv1.Modificat
 	if target.Namespace == "" || target.Name == "" {
 		return fmt.Errorf("the target must name a namespace and an object")
 	}
-	if target.APIVersion != targetSpec.apiVersion || target.Kind != targetSpec.kind {
-		return fmt.Errorf("the tool %q must target %s %s, not %s %s", op.Tool, targetSpec.apiVersion, targetSpec.kind, target.APIVersion, target.Kind)
-	}
 	if op.Replicas != nil || op.Container != "" || op.Image != "" {
 		return fmt.Errorf("%s takes no replicas, container or image", op.Tool)
+	}
+	if targetSpec.generic {
+		return validateGenericTarget(target, op.Tool)
+	}
+	if target.APIVersion != targetSpec.apiVersion || target.Kind != targetSpec.kind {
+		return fmt.Errorf("the tool %q must target %s %s, not %s %s", op.Tool, targetSpec.apiVersion, targetSpec.kind, target.APIVersion, target.Kind)
 	}
 	if targetSpec.create {
 		return validateCreationPin(target)
@@ -303,6 +319,37 @@ func validateDirectOperation(target appv1.ModificationTarget, op appv1.Modificat
 		return fmt.Errorf("a direct operation cannot target an absent object")
 	}
 	return nil
+}
+
+// validateGenericTarget checks the GVK a resource apply or delete names itself.
+// The target must be one named, namespaced object of a legal GVK; a Secret is
+// never an agent write, and only an apply may name an absent object.
+func validateGenericTarget(target appv1.ModificationTarget, tool appv1.ToolName) error {
+	gv, err := schema.ParseGroupVersion(target.APIVersion)
+	if err != nil {
+		return fmt.Errorf("the target apiVersion %q is not a valid group/version", target.APIVersion)
+	}
+	if gv.Version == "" {
+		return fmt.Errorf("the target apiVersion must name a version")
+	}
+	// A kind name is a single qualified word; a path-like value such as
+	// "foo/Bar" is never a kind.
+	if target.Kind == "" || strings.Contains(target.Kind, "/") || len(validation.IsQualifiedName(target.Kind)) != 0 {
+		return fmt.Errorf("the target kind %q is not a legal kind name", target.Kind)
+	}
+	if target.Kind == "Secret" {
+		return fmt.Errorf("a Secret is never writable through the agent surface")
+	}
+	absent := strings.HasPrefix(target.UID, CreationNamespacePrefix) || target.ResourceVersion == CreationResourceVersion
+	if !absent {
+		return nil
+	}
+	// Only an apply may name an absent object, and it pins the namespace UID
+	// and an absent name; a delete never does.
+	if tool == appv1.ToolResourceDelete {
+		return fmt.Errorf("a delete cannot target an absent object")
+	}
+	return validateCreationPin(target)
 }
 
 // ResourceForKind returns the apps/v1 resource for a target kind.
@@ -596,4 +643,19 @@ func validAnnotationKey(key string) bool {
 
 func escapePointer(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "~", "~0"), "/", "~1")
+}
+
+// HelmImpactTarget decodes the server-generated per-object authorization list.
+func HelmImpactTarget(release appv1.ModificationTarget, c appv1.ModificationFieldChange) (appv1.ModificationTarget, error) {
+	kind, name, ok := strings.Cut(c.Field, "/")
+	_, err := schema.ParseGroupVersion(c.From)
+	switch appv1.ApprovalOperation(c.To) {
+	case appv1.ApprovalOperationCreate, appv1.ApprovalOperationUpdate, appv1.ApprovalOperationDelete, appv1.ApprovalOperationScale, appv1.ApprovalOperationSetImage, appv1.ApprovalOperationRestart:
+	default:
+		ok = false
+	}
+	if !ok || kind == "" || len(validation.IsDNS1123Subdomain(name)) != 0 || err != nil || c.From == "" {
+		return appv1.ModificationTarget{}, fmt.Errorf("invalid Helm resource or action")
+	}
+	return appv1.ModificationTarget{Cluster: release.Cluster, Namespace: release.Namespace, APIVersion: c.From, Kind: kind, Name: name}, nil
 }

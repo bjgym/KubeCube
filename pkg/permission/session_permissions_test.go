@@ -310,3 +310,40 @@ func TestSessionPermissionApplyToolDiscoveryUsesCreateOrUpdate(t *testing.T) {
 		t.Fatalf("apply tool with neither create nor update = %+v, want it hidden", decision)
 	}
 }
+
+func TestMatrixResourceWrites(t *testing.T) {
+	ctx := context.Background()
+	target := Target{Cluster: "pivot", Namespace: "space", GVK: schema.GroupVersionKind{Version: "v1", Kind: "Service"}, Name: "web", UID: "uid"}
+	s := Set{Scoped: true, Scope: permscope.Session{Kind: permscope.KindProject, Ref: permscope.Ref{Cluster: "pivot", Name: "shop", UID: "group", Namespace: "space"}}, Namespaces: []string{"space"}, Capabilities: []permscope.Capability{permscope.CapabilityKubernetes}}
+	check := func(op appv1.PermissionOperation, allow bool) {
+		t.Helper()
+		if d := s.DecideOperation(ctx, op, target); d.Allowed != allow {
+			t.Fatalf("%s: got %+v; want allowed=%t", op, d, allow)
+		}
+	}
+	check(appv1.OperationDelete, false)
+	s.Permissions = &appv1.SessionPermissions{Operations: sessionKindTableForTest(appv1.SessionKindPermission{Kind: "Service", Operations: []string{"create", "update", "delete"}})}
+	for _, k := range []permscope.Kind{permscope.KindTenant, permscope.KindProject} {
+		s.Scope.Kind = k
+		check(appv1.OperationApply, true)
+		check(appv1.OperationDelete, true)
+		target.Namespace = "outside"
+		check(appv1.OperationDelete, false)
+		target.Namespace = "space"
+	}
+	s.Grants = []Grant{{Effect: appv1.PermissionEffectDeny, Scope: Scope{Namespaces: []string{"space"}}, Operations: []appv1.PermissionOperation{appv1.OperationDelete}}}
+	check(appv1.OperationDelete, false)
+	s.Grants = nil
+	s.Scope.Kind = permscope.KindResourceGroup
+	check(appv1.OperationDelete, false)
+	s.Members = fixedMembership{members: []Target{target}}
+	check(appv1.OperationDelete, true)
+	target.UID = ""
+	check(appv1.OperationApply, false)
+	target.Labels = map[string]string{"kubecube.io/resource-group": "group"}
+	check(appv1.OperationApply, true)
+	s.OperationLimits = []appv1.OperationLimit{{Operation: "create", Action: appv1.ApprovalActionManual}}
+	if d := s.DecideOperation(ctx, appv1.OperationApply, target); d.Outcome != OutcomeApprovalRequired {
+		t.Fatalf("group ceiling missing: %+v", d)
+	}
+}

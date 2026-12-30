@@ -86,22 +86,39 @@ func ValidateGatewaySpec(spec *appv1.AgentSessionSpec) error {
 // with more than one is not a fixed identity. Callers compare the anchor to
 // detect a change or removal that requires a rebuild rather than a patch.
 func FixedEnvironment(selection *appv1.SessionSelection) (appv1.TargetObject, bool) {
-	if selection == nil || selection.Mode != appv1.SessionSelectionModeExplicit {
+	anchor, err := selectedEnvironment(selection)
+	if err != nil || anchor == nil {
 		return appv1.TargetObject{}, false
 	}
-	var anchor appv1.TargetObject
-	found := false
-	for _, resource := range selection.Resources {
-		if resource.Kind != "AgentEnvironment" {
+	return *anchor, true
+}
+
+// SelectedEnvironment distinguishes an absent anchor from an invalid pin.
+func SelectedEnvironment(selection *appv1.SessionSelection) (*appv1.TargetObject, error) {
+	anchor, err := selectedEnvironment(selection)
+	if anchor != nil && (anchor.APIVersion != appv1.GroupVersion.String() || anchor.Name == "" || anchor.Namespace == "" || anchor.UID == "") {
+		return nil, fmt.Errorf("select one pinned environment")
+	}
+	return anchor, err
+}
+
+// Keep the UID immutable even on older selections without an API version.
+func selectedEnvironment(selection *appv1.SessionSelection) (*appv1.TargetObject, error) {
+	if selection == nil || selection.Mode != appv1.SessionSelectionModeExplicit {
+		return nil, nil
+	}
+	var anchor *appv1.TargetObject
+	for i := range selection.Resources {
+		r := &selection.Resources[i]
+		if r.Kind != "AgentEnvironment" || (r.APIVersion != "" && !strings.HasPrefix(r.APIVersion, appv1.GroupVersion.Group+"/")) {
 			continue
 		}
-		if found {
-			return appv1.TargetObject{}, false
+		if anchor != nil {
+			return nil, fmt.Errorf("select one pinned environment")
 		}
-		anchor = resource
-		found = true
+		anchor = r
 	}
-	return anchor, found
+	return anchor, nil
 }
 
 // ValidateFixedEnvironmentUpdate keeps an issued session bound to its original anchor.

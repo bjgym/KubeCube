@@ -31,6 +31,7 @@ package agent
 
 import (
 	"context"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"strings"
 	"testing"
 
@@ -377,5 +378,24 @@ func TestHelmLandingContentStoreIsIdempotentAndRefusesAnotherSubmission(t *testi
 	}
 	if strings.Contains(conflictErr.Error(), helmContentTestSecretValue) {
 		t.Errorf("the conflict repeated a credential-bearing value")
+	}
+}
+
+func TestHelmUnchangedServiceIsNotAnUpdate(t *testing.T) {
+	m := agenthelm.Manifest{Ref: agenthelm.ResourceRef{Namespace: "test"}, Object: map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "web"}, "spec": map[string]any{"ports": []any{map[string]any{"port": float64(80)}}}}}
+	target, err := helmDesired(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := target.DeepCopy()
+	port := live.Object["spec"].(map[string]any)["ports"].([]any)[0].(map[string]any)
+	port["port"] = int64(80)
+	port["protocol"] = "TCP"
+	if !equality.Semantic.DeepDerivative(target.Object, live.Object) {
+		t.Fatal("unchanged port required a write")
+	}
+	port["port"] = int64(81)
+	if equality.Semantic.DeepDerivative(target.Object, live.Object) {
+		t.Fatal("port drift was ignored")
 	}
 }

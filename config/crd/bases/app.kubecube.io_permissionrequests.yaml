@@ -340,6 +340,12 @@ spec:
                     - staging
                     - dev
                     type: string
+                  finalApprovers:
+                    description: FinalApprovers freezes the eligible sandbox reviewers
+                      at submission.
+                    items:
+                      type: string
+                    type: array
                   kind:
                     description: Kind is ChangeRequest, ModificationRequest or PermissionRequest.
                     enum:

@@ -264,8 +264,14 @@ func (p Platform) Do(ctx context.Context, method, path string, body, out interfa
 		timeout, limit = environmentPlatformTimeout, maxEnvironmentAnswerBytes
 	}
 	// Direct calls wait for the decision before starting their execution timeout.
+	// Resource apply and delete share the object path with a read, so the method
+	// is the only thing that tells a mutation apart from it.
 	endpoint, _, _ := strings.Cut(path, "?")
-	if method == http.MethodPost && (strings.HasSuffix(endpoint, "/exec") || modification.IsDirectTool(appv1.ToolName(strings.TrimPrefix(endpoint, agentapi.Prefix+environmentToolPathPrefix)))) {
+	resourceWrite := (method == http.MethodPost || method == http.MethodDelete) &&
+		strings.HasPrefix(endpoint, agentapi.Prefix+"/resources/")
+	helmWrite := method == http.MethodPost && strings.HasPrefix(endpoint, agentapi.Prefix+"/helm/releases/") && (strings.HasSuffix(endpoint, "/changes/upgrade") || strings.HasSuffix(endpoint, "/changes/rollback") || strings.HasSuffix(endpoint, "/changes/uninstall"))
+	if helmWrite || resourceWrite || (method == http.MethodPost && (strings.HasSuffix(endpoint, "/exec") ||
+		modification.IsDirectTool(appv1.ToolName(strings.TrimPrefix(endpoint, agentapi.Prefix+environmentToolPathPrefix))))) {
 		timeout = modification.MaxDecisionTimeout + 11*time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)

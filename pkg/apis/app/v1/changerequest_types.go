@@ -84,6 +84,10 @@ const (
 // cluster as well as the object identity because a change may cross namespaces
 // and a Helm release may own cluster-scoped objects.
 type ChangeTarget struct {
+	// ResourceVersion pins the destination at proposal time.
+	// +optional
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+
 	Cluster    string `json:"cluster"`
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`

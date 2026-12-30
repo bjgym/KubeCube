@@ -32,7 +32,6 @@ package agent
 import (
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -43,10 +42,8 @@ import (
 	"sigs.k8s.io/yaml"
 
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
-	hotplugv1 "github.com/kubecube-io/kubecube/pkg/apis/hotplug/v1"
-	"github.com/kubecube-io/kubecube/pkg/clients"
+	"github.com/kubecube-io/kubecube/pkg/apiserver/cubeapi/helm"
 	"github.com/kubecube-io/kubecube/pkg/permission"
-	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
 // renderRequest is what render_member takes: one member and the values to
@@ -119,46 +116,33 @@ func renderMember(c *gin.Context) {
 	})
 }
 
-// listChartVersions answers which versions of a chart this platform knows about.
-//
-// KubeCube does not keep a chart repository index: what it installs is a fixed
-// bundle, and the versions it records are the installed components, not the
-// versions a repository offers. The contract still asks the question, so the
-// answer is honest about what this platform can know: no versions, and a note
-// saying why, rather than invented ones.
 func listChartVersions(c *gin.Context) {
+	session, ok := requireAgentSession(c)
+	if !ok {
+		return
+	}
+	group, err := GroupOfSession(c.Request.Context(), &session)
+	if err != nil {
+		fail(c, http.StatusForbidden, "resource group unavailable")
+		return
+	}
+	ns, err := helmGroupNamespace(group)
+	if err != nil {
+		fail(c, http.StatusForbidden, "invalid group namespace")
+		return
+	}
+	scope, err := memberScope(c.Request.Context(), group.Spec.Cluster, ns)
+	if err != nil || scope.Project == "" {
+		fail(c, http.StatusForbidden, "project scope required")
+		return
+	}
 	chart := c.Param("chart")
-	if chart == "" {
-		fail(c, http.StatusBadRequest, "chart is required")
+	versions, err := helm.ChartVersions(c.Request.Context(), scope.Tenant, scope.Project, chart)
+	if err != nil {
+		fail(c, http.StatusBadGateway, "cannot read the authorized chart catalog")
 		return
 	}
-
-	client := clients.Interface().Kubernetes(constants.LocalCluster).Direct()
-	hotplugs := &hotplugv1.HotplugList{}
-	if err := client.List(c.Request.Context(), hotplugs); err != nil {
-		fail(c, http.StatusInternalServerError, "reading the platform's installed components: %s", err.Error())
-		return
-	}
-
-	installed := make([]string, 0)
-	for _, hotplug := range hotplugs.Items {
-		for _, component := range hotplug.Spec.Component {
-			if component.Name == chart {
-				installed = append(installed, fmt.Sprintf("%s/%s", hotplug.Name, component.Name))
-			}
-		}
-	}
-	sort.Strings(installed)
-
-	succeed(c, gin.H{
-		"chart":     chart,
-		"versions":  []string{},
-		"installed": installed,
-		"notes": []string{
-			"this platform does not keep a chart repository index; the version a repository offers is not something it can answer",
-			"installed names the platform components that carry this chart name, if any, and their version is whatever the installed bundle shipped",
-		},
-	})
+	succeed(c, gin.H{"chart": chart, "versions": versions})
 }
 
 // splitMember reads `namespace/kind/name`. An apiVersion belongs in the values,

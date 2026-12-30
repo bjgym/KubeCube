@@ -68,7 +68,7 @@ func (s *Server) discovery(session Session, raw json.RawMessage) map[string]any 
 			} else {
 				reason = "Selected for this session. The platform still checks the target and live permissions."
 				if tool.Tier == TierOperation {
-					reason += " Direct writes and commands require a matching direct execution grant. Request tools follow approval policy."
+					reason += " Resource writes follow session permissions and approval policy. Pod exec requires a direct execution grant."
 				}
 			}
 		}
@@ -94,15 +94,7 @@ func destructionSchema(s Session) map[string]any {
 }
 
 func proposalExamples() []any {
-	examples := []any{map[string]any{"source": "Sandbox", "changeSet": "<recorded change set>", "summary": "Update workload", "idempotencyKey": "<unique key>"}}
-	for _, source := range []string{"Helm", "Session", "Manual"} {
-		examples = append(examples, map[string]any{
-			"source": source, "summary": "Update workload", "idempotencyKey": "<unique key>",
-			"targets":  []any{map[string]any{"cluster": "example", "apiVersion": "apps/v1", "kind": "Deployment", "namespace": "example", "name": "web", "uid": "<current UID>", "operation": "update"}},
-			"evidence": map[string]any{"source": source, "digest": "<validation digest>", "dryRun": "not-run", "policy": "not-run"},
-		})
-	}
-	return examples
+	return []any{map[string]any{"changeSet": "<validated sandbox change set>", "summary": "Update workload", "idempotencyKey": "<unique key>"}}
 }
 
 type guidance struct {

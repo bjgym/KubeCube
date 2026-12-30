@@ -212,6 +212,7 @@ func TestScopedSessionSandboxDecoupling(t *testing.T) {
 		appv1.ToolGetResource, appv1.ToolSandboxApply)
 	enabled := true
 	session.Spec.Sandbox.Enabled = &enabled
+	session.Spec.Selection = envSelection("selected")
 	session.Status.SandboxNamespaceUID = "sandbox-uid-1"
 	session.Status.SandboxExpiresAt = &sandboxExpiry
 
@@ -321,47 +322,14 @@ func TestEnvironmentToolsAreClassified(t *testing.T) {
 // propose_change carries the non-sandbox path the platform's changes handler
 // reads: source, complete targets and validation evidence (including Helm
 // desired/hooks), while changeSet stays optional for those sources.
-func TestProposeChangeSchemaCoversNonSandboxPaths(t *testing.T) {
-	tool := mustTool(t, "propose_change")
-	properties, ok := tool.InputSchema["properties"].(map[string]interface{})
-	if !ok {
-		t.Fatal("propose_change has no properties")
-	}
-	for _, field := range []string{"source", "targets", "evidence"} {
-		if _, ok := properties[field]; !ok {
-			t.Errorf("propose_change is missing %q", field)
-		}
-	}
-	required, _ := tool.InputSchema["required"].([]string)
-	for _, field := range required {
-		if field == "changeSet" {
-			t.Error("changeSet is required even for a non-sandbox change")
-		}
-	}
-	targets, _ := properties["targets"].(map[string]interface{})
-	items, _ := targets["items"].(map[string]interface{})
-	itemProps, _ := items["properties"].(map[string]interface{})
-	for _, field := range []string{"cluster", "apiVersion", "kind", "namespace", "name", "uid", "operation"} {
-		if _, ok := itemProps[field]; !ok {
-			t.Errorf("change target is missing %q", field)
-		}
-	}
-	evidence, _ := properties["evidence"].(map[string]interface{})
-	evidenceProps, _ := evidence["properties"].(map[string]interface{})
-	for _, field := range []string{"source", "digest", "changeRef", "checks", "helm"} {
-		if _, ok := evidenceProps[field]; !ok {
-			t.Errorf("change evidence is missing %q", field)
-		}
-	}
-	helm, _ := evidenceProps["helm"].(map[string]interface{})
-	helmProps, _ := helm["properties"].(map[string]interface{})
-	for _, field := range []string{"release", "current", "desired", "added", "modified", "removed", "hooks"} {
-		if _, ok := helmProps[field]; !ok {
-			t.Errorf("Helm change evidence is missing %q", field)
-		}
+func TestProposeChangeSchemaOnlySandbox(t *testing.T) {
+	props := mustTool(t, "propose_change").InputSchema["properties"].(map[string]interface{})
+	if len(props) != 3 || props["changeSet"] == nil || props["summary"] == nil || props["idempotencyKey"] == nil {
+		t.Fatalf("unexpected fields: %v", props)
 	}
 }
 
+// Sandbox tools expire independently of read-only selection.
 // Acceptance 18: a namespace-grain readonly workspace keeps its existing
 // restriction: the grain read tools are reachable and every sandbox, write and
 // request tool remains refused.

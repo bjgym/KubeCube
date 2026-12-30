@@ -120,10 +120,14 @@ func TestSavedPreviewIncludesDisabledOperations(t *testing.T) {
 	var view effectivePermissionsView
 	for _, request := range [][]appv1.SessionKindPermission{nil, ops} {
 		seen := map[string]int{}
-		for _, row := range view.permissionRows(s, nil, request) {
+		rows, _ := view.permissionRowsWithVersions(s, nil, request)
+		for _, row := range rows {
 			for _, op := range row.Operations {
 				seen[row.Kind+"/"+op]++
 			}
+		}
+		if seen["AgentEnvironment/update"] != 0 {
+			t.Fatal("environment update is an approval action, not a runtime tool")
 		}
 		for _, key := range []string{"ProjectRepo/list", "ProjectRepo/update", "AgentEnvironment/shell_exec", "AgentEnvironment/file_read"} {
 			if seen[key] != 1 {
@@ -139,7 +143,7 @@ func TestGroupPreviewDoesNotReinjectRequestedTypes(t *testing.T) {
 	s.Spec.Permissions = &appv1.SessionPermissions{Operations: &ops}
 	requested := []appv1.SessionKindPermission{{Kind: "ConfigMap", Operations: []string{"create"}}}
 	var view effectivePermissionsView
-	rows := view.permissionRows(s, &appv1.ResourceGroup{}, requested)
+	rows, _ := view.permissionRowsWithVersions(s, &appv1.ResourceGroup{}, requested)
 	seen := map[string]bool{}
 	for _, row := range rows {
 		for _, op := range row.Operations {
@@ -159,7 +163,7 @@ func TestPreviewDiscoveryMissingIsTruncated(t *testing.T) {
 	s.Spec.Owner.User = "alice"
 	s.Spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes}
 	var view effectivePermissionsView
-	view.permissionRows(s, &appv1.ResourceGroup{}, nil)
+	view.permissionRowsWithVersions(s, &appv1.ResourceGroup{}, nil)
 	if !view.Truncated {
 		t.Fatal("missing member discovery did not mark the preview truncated")
 	}
@@ -281,6 +285,7 @@ func (r previewTestResolver) DecideOperation(_ context.Context, _ appv1.Permissi
 func TestExplicitPodExecKeepsResolverFlowOutcome(t *testing.T) {
 	for _, outcome := range []permission.Outcome{
 		permission.OutcomePermissionRequired,
+		permission.OutcomeApprovalRequired,
 		permission.OutcomeDenied,
 		permission.OutcomeChangeRequired,
 	} {
@@ -294,7 +299,8 @@ func TestExplicitPodExecKeepsResolverFlowOutcome(t *testing.T) {
 				Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
 				APIVersion: "v1", Kind: "Pod",
 			}
-			if !view.applyPodExecPermission(context.Background(), resolver, target, &row) {
+			pt, _ := view.permissionTargetFor(context.Background(), target, nil)
+			if applyPreviewDecision(resolver.DecideOperation(context.Background(), appv1.OperationExec, pt), &row) != (outcome != permission.OutcomeApprovalRequired) {
 				t.Fatal("non-allowed pod exec decision did not settle the preview row")
 			}
 			if row.Outcome != string(outcome) || row.Reason != "from resolver" {
@@ -314,7 +320,8 @@ func TestExplicitPodExecAllowedContinuesToApproval(t *testing.T) {
 		Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
 		APIVersion: "v1", Kind: "Pod",
 	}
-	if view.applyPodExecPermission(context.Background(), resolver, target, &row) {
+	pt, _ := view.permissionTargetFor(context.Background(), target, nil)
+	if applyPreviewDecision(resolver.DecideOperation(context.Background(), appv1.OperationExec, pt), &row) {
 		t.Fatalf("allowed pod exec stopped before approval: %+v", row)
 	}
 }
@@ -338,7 +345,8 @@ func TestExplicitPodExecReusesEvaluatedTargetLabels(t *testing.T) {
 		Cluster: "member", Namespace: "space", Name: "pod", UID: "pod-uid",
 		APIVersion: "v1", Kind: "Pod",
 	}
-	if !view.applyPodExecPermission(context.Background(), resolver, target, &row) {
+	pt, _ := view.permissionTargetFor(context.Background(), target, nil)
+	if !applyPreviewDecision(resolver.DecideOperation(context.Background(), appv1.OperationExec, pt), &row) {
 		t.Fatal("pod exec decision was not applied")
 	}
 	if !sawLabels {

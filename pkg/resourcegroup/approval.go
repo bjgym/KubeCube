@@ -144,6 +144,18 @@ func ValidateChangeApprovalPolicy(policy *appv1.ChangeApprovalPolicy) error {
 	if policy.Name != appv1.ChangeApprovalPolicyName {
 		return fmt.Errorf("the change approval policy is a singleton named %q", appv1.ChangeApprovalPolicyName)
 	}
+	for env, users := range policy.Spec.FinalApprovers {
+		if env != appv1.EnvironmentDev && env != appv1.EnvironmentStaging && env != appv1.EnvironmentProd {
+			return fmt.Errorf("unknown environment %s", env)
+		}
+		seen := map[string]bool{}
+		for _, u := range users {
+			if u == "" || seen[u] {
+				return fmt.Errorf("invalid or duplicate approver in %s", env)
+			}
+			seen[u] = true
+		}
+	}
 	for environment, count := range policy.Spec.RequiredApprovers {
 		switch environment {
 		case appv1.EnvironmentDev, appv1.EnvironmentStaging, appv1.EnvironmentProd:
@@ -402,6 +414,23 @@ func EvidenceOfChange(evidence appv1.Evidence, targets []appv1.ChangeTarget) Evi
 	}
 }
 
+// SandboxReviewer uses the immutable decision snapshot, not today's policy.
+func SandboxReviewer(c *appv1.ChangeRequest, user string) bool {
+	if user == "" || c.Status.Requester == "" || c.Status.ApprovalSnapshot == nil {
+		return false
+	}
+	users := c.Status.ApprovalSnapshot.FinalApprovers
+	if len(users) == 0 {
+		return user == c.Status.Requester
+	}
+	for _, u := range users {
+		if user == u {
+			return true
+		}
+	}
+	return false
+}
+
 // ReviewChangeRequest answers whether one ChangeRequest may be accepted. It
 // uses the immutable snapshot when the request carries one, so editing the
 // platform change policy after submission cannot move the bar for a request
@@ -409,6 +438,12 @@ func EvidenceOfChange(evidence appv1.Evidence, targets []appv1.ChangeTarget) Evi
 func ReviewChangeRequest(change *appv1.ChangeRequest) Verdict {
 	if change == nil {
 		return Verdict{Reason: "no change request was given"}
+	}
+	if change.Spec.Source == appv1.ChangeSourceSandbox {
+		if len(change.Status.Approvals) != 1 || !SandboxReviewer(change, change.Status.Approvals[0].User) {
+			return Verdict{Reason: "waiting for the designated reviewer"}
+		}
+		return ValidateEvidence(EvidenceOfChange(change.Spec.Evidence, change.Spec.Targets))
 	}
 	environment := change.Spec.Environment
 	if change.Status.ApprovalSnapshot != nil && change.Status.ApprovalSnapshot.Environment != "" {

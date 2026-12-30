@@ -37,8 +37,10 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -116,7 +118,11 @@ func proposeSetup(t *testing.T, evidence changeSetEvidence) (*appv1.AgentSession
 	t.Helper()
 
 	session := sandboxSession()
-	startPlatform(t, []client.Object{prodGroup(), session}, nil)
+	startPlatform(t, []client.Object{prodGroup(), session}, []client.Object{sandboxNamespaceObject()})
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
+	withMemberMapper(t, mapper)
+	withMemberReads(t, newFakeDynamic())
 	member := sandboxMemberClient(t, changeSetObject(t, evidence))
 	withSandboxClients(t, member, member)
 	return session, member
@@ -191,8 +197,8 @@ func TestProposeCreatesAChangeRequest(t *testing.T) {
 	if err := clientOfPivot().Get(context.Background(), key, change); err != nil {
 		t.Fatalf("the change request was not created: %v", err)
 	}
-	if change.Status.RequiredApprovers != 2 {
-		t.Errorf("requiredApprovers = %d, want the production two", change.Status.RequiredApprovers)
+	if change.Status.RequiredApprovers != 1 {
+		t.Errorf("requiredApprovers = %d, want one final decision", change.Status.RequiredApprovers)
 	}
 	if change.Status.Requester != testUser {
 		t.Errorf("requester = %q, want the session's owner %q", change.Status.Requester, testUser)
@@ -702,5 +708,54 @@ func TestChangeListApprovalHints(t *testing.T) {
 	change.Status.Phase = appv1.ChangeRequestPhaseAccepted
 	if awaitingApproval(change, "reviewer") {
 		t.Fatal("an accepted request cannot take a vote")
+	}
+}
+
+func TestSandboxFinalDecision(t *testing.T) {
+	c := changeRequestObject("owner")
+	c.Spec.Source = appv1.ChangeSourceSandbox
+	c.Status.ApprovalSnapshot = &appv1.ApprovalSnapshot{RequiredApprovers: 1}
+	if !awaitingApproval(c, "owner") || awaitingApproval(c, "other") {
+		t.Fatal("missing owner fallback")
+	}
+	c.Status.ApprovalSnapshot.FinalApprovers = []string{"alice", "bob"}
+	if awaitingApproval(c, "owner") || !awaitingApproval(c, "alice") || !awaitingApproval(c, "bob") {
+		t.Fatal("wrong final reviewers")
+	}
+	c.Status.Approvals = []appv1.ApprovalRecord{{User: "bob"}}
+	if awaitingApproval(c, "alice") {
+		t.Fatal("second decision must not be accepted")
+	}
+}
+
+func TestSandboxDestinationWritesOnlyApprovedTargets(t *testing.T) {
+	s, member := proposeSetup(t, validEvidence())
+	objects := newFakeDynamic()
+	withMemberReads(t, objects)
+	ctx := context.Background()
+	r, err := loadChangeSet(ctx, member, s.Status.SandboxNamespace, "change-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := prodGroup()
+	targets, err := sandboxDestination(ctx, s, g, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Namespace != g.Namespace {
+		t.Fatalf("targets: %+v", targets)
+	}
+	configs := objects.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).Namespace(g.Namespace)
+	if _, err := configs.Get(ctx, "smoke", metav1.GetOptions{}); err == nil {
+		t.Fatal("submission wrote formal resource")
+	}
+	if _, err := sandboxDestination(ctx, s, g, r, targets); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configs.Get(ctx, "smoke", metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sandboxDestination(ctx, s, g, r, targets); err == nil {
+		t.Fatal("create became an unapproved update")
 	}
 }

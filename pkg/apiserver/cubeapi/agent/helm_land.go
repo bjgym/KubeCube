@@ -127,6 +127,16 @@ func helmLandChange(c *gin.Context, change *appv1.ChangeRequest, user string) (h
 		fail(c, helmErrorStatus(err), "%s", err.Error())
 		return outcome, false
 	}
+	decision, err := helmDecision(c, session, group, binding, content.Operation)
+	if err != nil {
+		directDecisionError(c, err)
+		return outcome, false
+	}
+	snap := change.Status.ApprovalSnapshot
+	if !helmToolListed(session, helmToolForOperation(content.Operation)) || decision.Action == appv1.ApprovalActionDeny || snap == nil || (decision.Action == appv1.ApprovalActionManual && snap.RequiredApprovers < 1) || (decision.Action == appv1.ApprovalActionChangeRequest && snap.PolicyRef != nil && snap.PolicyRef.UID == change.Spec.SessionRef.UID) {
+		fail(c, http.StatusForbidden, "current session policy does not authorize this Helm change")
+		return outcome, false
+	}
 	outcome.ContentName = contentRef.Name
 	outcome.ContentUID = contentRef.UID
 	outcome.Operation = content.Operation
@@ -398,6 +408,18 @@ func helmReleaseRefOfChange(change *appv1.ChangeRequest) (agenthelm.ReleaseRef, 
 // from the approved content. It is the one function the first review and the
 // pre-execution re-check share, so the two cannot disagree about what runs.
 func helmLandingReviewInput(ctx context.Context, change *appv1.ChangeRequest, session appv1.AgentSession, group *appv1.ResourceGroup, bindings []agenthelm.ReleaseBinding, binding agenthelm.ReleaseBinding, content agenthelm.LandingContent, loader agenthelm.Loader) (agenthelm.ReviewInput, error) {
+	input, err := helmReviewInput(ctx, session, group, bindings, binding, content, loader)
+	if err != nil {
+		return input, err
+	}
+	if !helmSessionAllowsRelease(session, input.Current) || input.Target != nil && !helmSessionAllowsRelease(session, input.Target) {
+		return input, fmt.Errorf("legacy change outside session selection")
+	}
+	input.Approved = true
+	input.ApprovalRef = string(change.UID)
+	return input, nil
+}
+func helmReviewInput(ctx context.Context, session appv1.AgentSession, group *appv1.ResourceGroup, bindings []agenthelm.ReleaseBinding, binding agenthelm.ReleaseBinding, content agenthelm.LandingContent, loader agenthelm.Loader) (agenthelm.ReviewInput, error) {
 	current, err := loader.Get(ctx, binding.Name, 0)
 	if err != nil {
 		if errors.Is(err, agenthelm.ErrReleaseNotFound) {
@@ -440,17 +462,15 @@ func helmLandingReviewInput(ctx context.Context, change *appv1.ChangeRequest, se
 		return agenthelm.ReviewInput{}, err
 	}
 	return agenthelm.ReviewInput{
-		Operation:   content.Operation,
-		Binding:     binding,
-		Policy:      helmPolicyOf(group, binding, session),
-		Bindings:    bindings,
-		Current:     current,
-		Target:      target,
-		Plan:        plan,
-		Session:     helmSessionStatePtr(session),
-		Now:         time.Now(),
-		Approved:    true,
-		ApprovalRef: string(change.UID),
+		Operation: content.Operation,
+		Binding:   binding,
+		Policy:    helmPolicyOf(group, binding, session),
+		Bindings:  bindings,
+		Current:   current,
+		Target:    target,
+		Plan:      plan,
+		Session:   helmSessionStatePtr(session),
+		Now:       time.Now(),
 	}, nil
 }
 

@@ -3,15 +3,15 @@
 # that can be found in the LICENSE file.
 
 # IMG remains an override for older single-component builds.
-IMAGE_CUBE ?= $(if $(IMG),$(IMG),docker-hub.gitee.work/gitee-test/cube:v1.8.9)
-IMAGE_WARDEN ?= $(if $(IMG),$(IMG),docker-hub.gitee.work/gitee-test/warden:v1.8.3)
+IMAGE_CUBE ?= $(if $(IMG),$(IMG),docker-hub.gitee.work/gitee-test/cube:v1.8.21-amd64)
+IMAGE_WARDEN ?= $(if $(IMG),$(IMG),docker-hub.gitee.work/gitee-test/warden:v1.8.4)
 IMAGE_WARDEN_INIT ?= $(if $(IMG),$(IMG),docker-hub.gitee.work/gitee-test/warden-init:v1.8.2)
 ifneq ($(strip $(IMG)),)
 ifneq ($(word 2,$(filter docker-build-%,$(MAKECMDGOALS))),)
 $(error Use IMAGE_CUBE, IMAGE_WARDEN and IMAGE_WARDEN_INIT for multiple components)
 endif
 endif
-IMAGE_MCP ?= docker-hub.gitee.work/gitee-test/mcp:v0.1.3
+IMAGE_MCP ?= docker-hub.gitee.work/gitee-test/mcp:v0.1.9-amd64
 MULTI_ARCH ?= true
 # Where the sibling installer and chart checkouts live, so the cube image can
 # carry the artefacts one onboarding command needs. A checkout that has them as

@@ -208,3 +208,13 @@ func TestMCPPermissionGateCoversGetAndList(t *testing.T) {
 		t.Fatal("pod_exec was allowed although Pod exec is disabled")
 	}
 }
+
+func TestHelmSwitches(t *testing.T) {
+	rows := []appv1.SessionKindPermission{{Group: "helm.sh", Kind: "HelmRelease", Operations: []string{"rollback"}}}
+	s := Session{Permissions: &appv1.SessionPermissions{Operations: &rows}}
+	for _, name := range []string{"helm_upgrade", "helm_rollback", "helm_uninstall", "list_chart_versions"} {
+		if (s.authorizeToolPermission(Tool{Name: name}) == nil) != (name != "list_chart_versions") {
+			t.Errorf("wrong matrix result for %s", name)
+		}
+	}
+}

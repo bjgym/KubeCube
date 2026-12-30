@@ -39,6 +39,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 	"net/http"
 	"reflect"
 
@@ -614,6 +615,9 @@ func ValidatePermissionRequestUpdate(old, current *appv1.PermissionRequest) erro
 // ValidateChangeRequest checks a change request at creation. The shape rules
 // are shared with updates; only creation may not start in a non-Pending phase.
 func ValidateChangeRequest(request *appv1.ChangeRequest) error {
+	if request.Spec.Source == appv1.ChangeSourceSession || request.Spec.Source == appv1.ChangeSourceManual {
+		return fmt.Errorf("a validated sandbox is required")
+	}
 	if err := validateChangeRequest(request); err != nil {
 		return err
 	}
@@ -794,6 +798,12 @@ func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
 		return nil
 
 	case old.Status.Phase == appv1.ChangeRequestPhasePending && current.Status.Phase == appv1.ChangeRequestPhaseAccepted:
+		if current.Spec.Source == appv1.ChangeSourceSandbox {
+			if verdict := resourcegroup.ReviewChangeRequest(current); !verdict.MayLand {
+				return fmt.Errorf("%s", verdict.Reason)
+			}
+			return nil
+		}
 		distinct := make(map[string]bool)
 		for _, approval := range current.Status.Approvals {
 			if approval.User != current.Status.Requester {

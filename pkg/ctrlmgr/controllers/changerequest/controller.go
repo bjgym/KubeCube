@@ -156,7 +156,7 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 	snapshot := status.ApprovalSnapshot
 	if snapshot == nil {
 		var err error
-		snapshot, err = r.approvalSnapshotFor(ctx, environment, change.Spec.Evidence.Digest)
+		snapshot, err = r.approvalSnapshotFor(ctx, environment, change.Spec.Evidence.Digest, change.Spec.Source)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -280,7 +280,7 @@ func (r *Reconciler) environmentOf(ctx context.Context, change *appv1.ChangeRequ
 // approvalSnapshotFor reads the platform ChangeApprovalPolicy singleton and
 // freezes the count for one environment. A missing policy keeps the designed
 // defaults, so the controller still works before the singleton is installed.
-func (r *Reconciler) approvalSnapshotFor(ctx context.Context, environment appv1.Environment, digest string) (*appv1.ApprovalSnapshot, error) {
+func (r *Reconciler) approvalSnapshotFor(ctx context.Context, environment appv1.Environment, digest string, source appv1.ChangeSource) (*appv1.ApprovalSnapshot, error) {
 	var policy *appv1.ChangeApprovalPolicy
 	object := &appv1.ChangeApprovalPolicy{}
 	key := types.NamespacedName{Namespace: env.CubeNamespace(), Name: appv1.ChangeApprovalPolicyName}
@@ -291,7 +291,14 @@ func (r *Reconciler) approvalSnapshotFor(ctx context.Context, environment appv1.
 	} else {
 		policy = object
 	}
-	return resourcegroup.ChangeApprovalSnapshot(policy, environment, digest, metav1.Now().Time), nil
+	snap := resourcegroup.ChangeApprovalSnapshot(policy, environment, digest, metav1.Now().Time)
+	if source == appv1.ChangeSourceSandbox {
+		snap.RequiredApprovers = 1
+		if policy != nil {
+			snap.FinalApprovers = policy.Spec.FinalApprovers[environment]
+		}
+	}
+	return snap, nil
 }
 
 // requesterOf reads the trusted owner of the session the change names. The

@@ -58,7 +58,6 @@ type change struct {
 	TargetRevision int           `json:"targetRevision,omitempty"`
 	Source         *hs.Selection `json:"source,omitempty"`
 	PreviousSource *hs.Selection `json:"previousSource,omitempty"`
-	Approval       bool          `json:"approval"`
 	Created        string        `json:"created"`
 	Updated        string        `json:"updated"`
 	Reviewer       string        `json:"reviewer,omitempty"`
@@ -70,7 +69,7 @@ type change struct {
 }
 
 // Only Change is public. Never send Input (which may include new secrets)
-// to the approval client. Drop it permanently when the change is terminal.
+// to the client. Drop it permanently when the change is terminal.
 type record struct {
 	Change change
 	Input  operation
@@ -80,7 +79,6 @@ type decision struct {
 	Digest  string `json:"digest"`
 	Confirm string `json:"confirm"`
 	Note    string `json:"note"`
-	Comment string `json:"comment"`
 }
 
 func (s *session) saveChange(r record, row *corev1.Secret) error {
@@ -187,10 +185,6 @@ func preview(s *session) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	approval, err := s.needsApproval(op.Action)
-	if err != nil {
-		return nil, err
-	}
 	plan, err := s.runtime.Plan(s.ctx, p.req)
 	if err != nil {
 		return nil, err
@@ -199,7 +193,7 @@ func preview(s *session) (interface{}, error) {
 		return nil, wh.ErrInvalid
 	}
 	at := now()
-	r.Change.Created, r.Change.Updated, r.Change.Plan, r.Change.Approval = at, at, &plan, approval
+	r.Change.Created, r.Change.Updated, r.Change.Plan = at, at, &plan
 	if err = s.saveChange(r, nil); err != nil {
 		return nil, err
 	}
@@ -211,23 +205,25 @@ func (s *session) unlock(c change) error {
 		return err
 	}
 	t.Active, t.ActiveRepo = "", ""
+	if t.UID == "" {
+		return s.store.remove(s.ctx, row)
+	}
 	return s.saveTrack(t, row)
 }
-func transition(s *session) (interface{}, error) {
+func submit(s *session) (interface{}, error) {
 	var d decision
 	if err := s.decode(&d); err != nil {
 		return nil, err
 	}
-	d.Note, d.Comment = strings.TrimSpace(d.Note), strings.TrimSpace(d.Comment)
-	if len(d.Note) > 4096 || len(d.Comment) > 4096 {
-		return nil, bad("变更说明或审核意见过长")
+	d.Note = strings.TrimSpace(d.Note)
+	if len(d.Note) > 4096 {
+		return nil, bad("变更说明过长")
 	}
 	r, row, err := s.loadChange(s.Param("id"))
 	if err != nil {
 		return nil, err
 	}
 	c := &r.Change
-	command := s.Param("command")
 	if c.Plan == nil || c.Plan.Digest == "" || r.Input.Name != c.Name || r.Input.Action != c.Action {
 		return nil, conflict("此记录不支持变更操作")
 	}
@@ -235,92 +231,36 @@ func transition(s *session) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	if command != "submit" && t.Active != c.ID {
-		return nil, conflict("该变更已结束或已失效")
-	}
 	c.Updated = now()
-	switch command {
-	case "approve", "reject":
-		if !s.rights.Approve || s.user == c.Requester {
-			return nil, denied()
-		}
-		if c.Status != "pending" || !c.Approval {
-			return nil, conflict("申请已处理，请刷新变更记录")
-		}
-		if command == "reject" && d.Comment == "" {
-			return nil, bad("请填写拒绝原因")
-		}
-		c.Reviewer, c.Comment, c.Status = s.user, d.Comment, "approved"
-		if command == "reject" {
-			c.Status = "rejected"
-			r.Input = operation{}
-		}
-		if err = s.saveChange(r, row); err != nil {
-			return nil, err
-		}
-		if command == "reject" {
-			if err = s.unlock(*c); err != nil {
-				return nil, err
-			}
-		}
-		return c, nil
-	case "submit":
-		if !s.rights.Write || s.user != c.Requester {
-			return nil, denied()
-		}
-		if c.Status != "preview" || expired(*c) || d.Digest != c.Plan.Digest {
-			return nil, conflict("预览已过期或已提交，请刷新变更记录")
-		}
-		if c.Action == "uninstall" && d.Confirm != c.Name {
-			return nil, bad("请输入完整的实例名称以确认卸载")
-		}
-		if t.Active != "" {
-			return nil, conflict("该实例已有进行中的变更")
-		}
-		required, err := s.needsApproval(c.Action)
-		if err != nil {
-			return nil, err
-		}
-		if required && !c.Approval {
-			return nil, conflict("审批规则已变更，请重新预览")
-		}
-		c.Note = d.Note
-		t.Active = c.ID
-		if c.Source != nil {
-			t.ActiveRepo = c.Source.Repo
-		}
-		if err = s.saveTrack(t, trackRow); err != nil {
-			return nil, err
-		}
-		if c.Approval {
-			c.Status = "pending"
-		}
-	case "execute":
-		if !s.rights.Write {
-			return nil, denied()
-		}
-		if c.Status != "approved" || !c.Approval || c.Reviewer == "" || c.Reviewer == c.Requester {
-			return nil, conflict("尚未通过独立审批或已执行")
-		}
-	default:
-		return nil, bad("不支持的变更操作")
+	if !s.rights.Write || s.user != c.Requester {
+		return nil, denied()
+	}
+	if c.Status != "preview" || expired(*c) || d.Digest != c.Plan.Digest {
+		return nil, conflict("预览已过期或已提交，请刷新变更记录")
+	}
+	if c.Action == "uninstall" && d.Confirm != c.Name {
+		return nil, bad("请输入完整的实例名称以确认卸载")
+	}
+	if t.Active != "" {
+		return nil, conflict("该实例已有进行中的变更")
+	}
+	c.Note = d.Note
+	t.Active = c.ID
+	if c.Source != nil {
+		t.ActiveRepo = c.Source.Repo
+	}
+	if err = s.saveTrack(t, trackRow); err != nil {
+		return nil, err
 	}
 	// Persist the claim across client disconnects. Once execution has started
 	// another API replica must never retry the same Helm operation.
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	s.ctx = ctx
-	if c.Status != "pending" {
-		c.Status, c.Executor = "executing", s.user
-	}
+	c.Status, c.Executor = "executing", s.user
 	if err = s.saveChange(r, row); err != nil {
-		if command == "submit" {
-			_ = s.unlock(*c)
-		}
+		_ = s.unlock(*c)
 		return nil, err
-	}
-	if c.Status == "pending" {
-		return c, nil
 	}
 	return s.execute(c.ID)
 }

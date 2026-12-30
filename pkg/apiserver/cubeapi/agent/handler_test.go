@@ -379,8 +379,11 @@ func (r *fakeResource) Update(_ context.Context, object *unstructured.Unstructur
 	return stored.DeepCopy(), nil
 }
 
-func (r *fakeResource) Create(context.Context, *unstructured.Unstructured, metav1.CreateOptions, ...string) (*unstructured.Unstructured, error) {
-	return nil, fmt.Errorf("the test fake does not create objects")
+func (r *fakeResource) Create(ctx context.Context, obj *unstructured.Unstructured, _ metav1.CreateOptions, _ ...string) (*unstructured.Unstructured, error) {
+	if r.dynamic.object(r.resource, r.namespace, obj.GetName()) != nil {
+		return nil, apierrors.NewAlreadyExists(r.resource.GroupResource(), obj.GetName())
+	}
+	return r.Update(ctx, obj, metav1.UpdateOptions{})
 }
 
 func (r *fakeResource) UpdateStatus(context.Context, *unstructured.Unstructured, metav1.UpdateOptions) (*unstructured.Unstructured, error) {

@@ -675,20 +675,26 @@ func isDefiniteMemberRefusal(err error) bool {
 // The original handler alone owns the arguments and executes the call. The
 // approval record binds their digest, without storing commands or file data.
 func approveCall(c *gin.Context, s *appv1.AgentSession, impact ModificationImpact, rv string, args any) (*appv1.ModificationRequest, bool) {
+	return approveImpacts(c, s, rv, args, false, impact)
+}
+
+// One resource write can affect more than one workload operation. Evaluate the
+// whole change both before waiting and after consent, but only issue one request.
+func approveImpacts(c *gin.Context, s *appv1.AgentSession, rv string, args any, requireManual bool, impacts ...ModificationImpact) (*appv1.ModificationRequest, bool) {
 	ctx := c.Request.Context()
-	d, err := directWriteApproval(ctx, s, impact)
+	d, err := DecideSessionModification(ctx, s, impacts...)
 	if err != nil {
 		directDecisionError(c, err)
 		return nil, false
 	}
-	if d.Allowed() {
+	if d.Allowed() && !requireManual {
 		return nil, true
 	}
-	if d.Action != appv1.ApprovalActionManual || !modification.IsDirectTool(impact.Tool) {
+	if (!d.Allowed() && d.Action != appv1.ApprovalActionManual) || len(impacts) == 0 || !modification.IsDirectTool(impacts[0].Tool) {
 		refuseDirectWrite(c, d.Reason)
 		return nil, false
 	}
-	req, err := waitForCall(c, s, impact, rv, args, d)
+	req, err := waitForCall(c, s, impacts[0], rv, args, d)
 	if err != nil {
 		writeModificationError(c, err)
 		return nil, false
@@ -705,7 +711,7 @@ func approveCall(c *gin.Context, s *appv1.AgentSession, impact ModificationImpac
 		return nil, false
 	}
 	allowed, err := requestTargetRBAC(ctx, req, s.Spec.Owner.User)
-	current, checkErr := directWriteApproval(ctx, live, impact)
+	current, checkErr := DecideSessionModification(ctx, live, impacts...)
 	if err != nil || !allowed || checkErr != nil || current == nil || (current.Action != appv1.ApprovalActionManual && !current.Allowed()) || ctx.Err() != nil {
 		refuseDirectWrite(c, "the operation is no longer authorized")
 		finishCall(c, req)
@@ -715,6 +721,7 @@ func approveCall(c *gin.Context, s *appv1.AgentSession, impact ModificationImpac
 }
 
 func waitForCall(c *gin.Context, s *appv1.AgentSession, i ModificationImpact, rv string, args any, d *SessionModificationDecision) (*appv1.ModificationRequest, error) {
+	helm, isHelm := args.(helmCall)
 	ctx := c.Request.Context()
 	cli, err := pivot()
 	if err != nil {
@@ -726,6 +733,13 @@ func waitForCall(c *gin.Context, s *appv1.AgentSession, i ModificationImpact, rv
 	if err != nil {
 		return nil, err
 	}
+	if i.Tool == appv1.ToolResourceApply && !i.Exists {
+		if ns.UID == "" || ns.DeletionTimestamp != nil {
+			return nil, modFail(409, "the creation namespace is unavailable")
+		}
+		target.UID = modification.CreationNamespacePrefix + string(ns.UID)
+		target.ResourceVersion = modification.CreationResourceVersion
+	}
 	boundary, err := scopeOfMemberNamespace(ns)
 	if err != nil {
 		return nil, err
@@ -736,12 +750,18 @@ func waitForCall(c *gin.Context, s *appv1.AgentSession, i ModificationImpact, rv
 		return nil, err
 	}
 	key := uuid.NewString()
+	if isHelm {
+		key = helm.Key
+	}
 	name, err := agentapi.RequestName(constants.RequestIDPrefixModification, string(s.UID), key)
 	if err != nil {
 		return nil, err
 	}
 	op := appv1.ModificationOperation{Tool: i.Tool, Version: modification.ToolVersion}
 	preview := appv1.ModificationPreview{Summary: fmt.Sprintf("%s %s %s/%s", i.Tool, i.Kind, i.Namespace, i.Name), Impact: hash}
+	if isHelm {
+		preview.Changes = helm.Changes
+	}
 	digest, err := modification.RequestDigest(name, target, op, preview, nil)
 	if err != nil {
 		return nil, err

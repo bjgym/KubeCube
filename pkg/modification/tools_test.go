@@ -412,10 +412,11 @@ func TestValidateStoredDirectTools(t *testing.T) {
 	env.APIVersion, env.Kind = "app.kubecube.io/v1", "AgentEnvironment"
 	for _, tool := range appv1.ToolNames() {
 		name := string(tool)
-		want := tool == appv1.ToolPodExec || tool == appv1.ToolShellExec || strings.HasPrefix(name, "file_") || strings.HasPrefix(name, "browser_") ||
+		want := tool == appv1.ToolHelmUpgrade || tool == appv1.ToolHelmRollback || tool == appv1.ToolHelmUninstall || tool == appv1.ToolPodExec || tool == appv1.ToolShellExec || strings.HasPrefix(name, "file_") || strings.HasPrefix(name, "browser_") ||
 			tool == appv1.ToolProcessStart || tool == appv1.ToolProcessStop ||
 			tool == appv1.ToolEnvReset || tool == appv1.ToolEnvDelete || tool == appv1.ToolEnvExpose ||
-			tool == appv1.ToolMiddlewareQuery || tool == appv1.ToolMiddlewareResetSeed || tool == appv1.ToolMiddlewareMount
+			tool == appv1.ToolMiddlewareQuery || tool == appv1.ToolMiddlewareResetSeed || tool == appv1.ToolMiddlewareMount ||
+			tool == appv1.ToolResourceApply || tool == appv1.ToolResourceDelete
 		if IsDirectTool(tool) != want {
 			t.Fatalf("direct tool classification: %q", tool)
 		}
@@ -423,8 +424,19 @@ func TestValidateStoredDirectTools(t *testing.T) {
 			continue
 		}
 		target, wrong := env, pod
+		if IsHelmWrite(tool) {
+			target.APIVersion, target.Kind = "helm.sh/v3", "HelmRelease"
+		}
 		if tool == appv1.ToolPodExec {
 			target, wrong = pod, env
+		}
+		if tool == appv1.ToolResourceApply || tool == appv1.ToolResourceDelete {
+			// A resource tool names its own legal GVK, so the wrong target for
+			// it is an object it must never touch.
+			resource := appv1.ModificationTarget{Cluster: "member-a", APIVersion: "apps/v1", Kind: "Deployment", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"}
+			secret := resource
+			secret.Kind = "Secret"
+			target, wrong = resource, secret
 		}
 		op := appv1.ModificationOperation{Tool: tool, Version: ToolVersion}
 		if err := ValidateStored(target, op, ""); err != nil {
@@ -457,6 +469,83 @@ func TestValidateStoredDirectTools(t *testing.T) {
 	pod.UID = CreationNamespacePrefix + "shop"
 	if ValidateStored(pod, op, "") == nil {
 		t.Error("accepted a creation placeholder")
+	}
+}
+
+func TestValidateStoredGenericResourceTools(t *testing.T) {
+	live := func(kind string) appv1.ModificationTarget {
+		return appv1.ModificationTarget{Cluster: "member-a", APIVersion: "apps/v1", Kind: kind, Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"}
+	}
+	absent := func(kind string) appv1.ModificationTarget {
+		target := live(kind)
+		target.UID, target.ResourceVersion = CreationNamespacePrefix+"shop-uid", CreationResourceVersion
+		return target
+	}
+	apply := appv1.ModificationOperation{Tool: appv1.ToolResourceApply, Version: ToolVersion}
+	del := appv1.ModificationOperation{Tool: appv1.ToolResourceDelete, Version: ToolVersion}
+
+	for _, target := range []appv1.ModificationTarget{
+		live("Deployment"),
+		live("ConfigMap"),
+		{Cluster: "member-a", APIVersion: "v1", Kind: "Service", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"},
+		absent("Deployment"),
+	} {
+		if err := ValidateStored(target, apply, ""); err != nil {
+			t.Errorf("apply refused %s %s: %v", target.APIVersion, target.Kind, err)
+		}
+	}
+	for _, target := range []appv1.ModificationTarget{live("Deployment"), live("ConfigMap")} {
+		if err := ValidateStored(target, del, ""); err != nil {
+			t.Errorf("delete refused %s %s: %v", target.APIVersion, target.Kind, err)
+		}
+	}
+	// A delete may never carry a creation pin: only an apply may name an
+	// absent object.
+	if err := ValidateStored(absent("Deployment"), del, ""); err == nil {
+		t.Error("delete accepted a creation pin")
+	}
+	// A creation pin must still bind the namespace UID and an absent name.
+	for _, change := range []func(*appv1.ModificationTarget){
+		func(target *appv1.ModificationTarget) { target.UID = CreationNamespacePrefix },
+		func(target *appv1.ModificationTarget) { target.UID = "uid-1" },
+		func(target *appv1.ModificationTarget) { target.Namespace = "shop/" },
+		func(target *appv1.ModificationTarget) { target.Name = "" },
+	} {
+		bad := absent("Deployment")
+		change(&bad)
+		if err := ValidateStored(bad, apply, ""); err == nil {
+			t.Errorf("apply accepted an unpinned creation: %+v", bad)
+		}
+	}
+	// Secret is never an agent write, and no unrelated argument is accepted.
+	secret := live("Secret")
+	if err := ValidateStored(secret, apply, ""); err == nil {
+		t.Error("apply accepted a Secret")
+	}
+	if err := ValidateStored(secret, del, ""); err == nil {
+		t.Error("delete accepted a Secret")
+	}
+	for _, bad := range []appv1.ModificationOperation{
+		{Tool: appv1.ToolResourceApply, Version: "v2"},
+		{Tool: appv1.ToolResourceApply, Version: ToolVersion, Image: "image"},
+		{Tool: appv1.ToolResourceDelete, Version: ToolVersion, Container: "app"},
+		{Tool: appv1.ToolResourceDelete, Version: ToolVersion, Replicas: replicas(1)},
+	} {
+		if ValidateStored(live("Deployment"), bad, "") == nil {
+			t.Errorf("accepted unrelated arguments: %+v", bad)
+		}
+	}
+	// The GVK itself must be legal: a version and a kind name are required.
+	for _, target := range []appv1.ModificationTarget{
+		{Cluster: "member-a", APIVersion: "apps/", Kind: "Deployment", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"},
+		{Cluster: "member-a", APIVersion: "apps/v1", Kind: "", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"},
+		{Cluster: "member-a", APIVersion: "apps/v1/v2", Kind: "Deployment", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"},
+		{Cluster: "member-a", APIVersion: "apps/v1", Kind: "foo/Bar", Namespace: "shop", Name: "web", UID: "uid-1", ResourceVersion: "42"},
+		{Cluster: "member-a", APIVersion: "apps/v1", Kind: "Deployment", Namespace: "", Name: "web", UID: "uid-1", ResourceVersion: "42"},
+	} {
+		if ValidateStored(target, apply, "") == nil {
+			t.Errorf("apply accepted an illegal GVK target: %+v", target)
+		}
 	}
 }
 

@@ -99,7 +99,7 @@ func (d ApprovalDecision) Allowed() bool {
 
 // DecideApproval applies the fixed priority order:
 //
-//	system forbid > parent forbid > group forbid > session forbid >
+//	system forbid > parent forbid > group forbid > session forbid > effective deny >
 //	group forced change > group forced manual > forced change > forced manual >
 //	resource+operation > resource > kind+operation > kind > session default >
 //	inherited administrator default > platform default (Manual)
@@ -110,7 +110,14 @@ func (d ApprovalDecision) Allowed() bool {
 // tie is resolved conservatively. An administrator's default action sits below
 // the session's own rules, so the session owner's explicit decision prevails
 // there; every prohibition above it stays absolute.
-func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, operation appv1.ApprovalOperation) ApprovalDecision {
+func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, operation appv1.ApprovalOperation) (decision ApprovalDecision) {
+	// Old non-Helm change policies keep requiring human consent.
+	defer func() {
+		if target.Kind != "HelmRelease" && (decision.Action == appv1.ApprovalActionChangeRequest || decision.Action == appv1.ApprovalActionChange) {
+			decision.Action = appv1.ApprovalActionManual
+			decision.Reason = "manual approval required"
+		}
+	}()
 	if constraints.SystemForbidden {
 		return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: "system", Reason: "the platform forbids this modification"}
 	}
@@ -139,6 +146,25 @@ func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, oper
 			groupManual = true
 		}
 	}
+	matched := sessionRuleMatches(constraints.Session, target, operation)
+	for i := range matched {
+		if matched[i].action == appv1.ApprovalActionDeny {
+			rule := matched[i].snapshot()
+			return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: rule.Source, Reason: "a matching approval rule forbids this modification", Rule: &rule}
+		}
+	}
+	fallback := appv1.ApprovalActionManual
+	source := "default"
+	if constraints.Session != nil && constraints.Session.DefaultAction != "" {
+		fallback = constraints.Session.DefaultAction
+		source = "session-default"
+	} else if constraints.Default != "" {
+		fallback = constraints.Default
+	}
+	if len(matched) == 0 && fallback == appv1.ApprovalActionDeny {
+		return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: source, Reason: "the approval default forbids this modification"}
+	}
+
 	if groupChange {
 		return ApprovalDecision{Action: appv1.ApprovalActionChangeRequest, Source: "group-limit", Reason: fmt.Sprintf("the group requires a change request for %s", operation)}
 	}
@@ -152,13 +178,6 @@ func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, oper
 		return ApprovalDecision{Action: appv1.ApprovalActionManual, Source: "forced", Reason: "the platform requires a person to approve this modification"}
 	}
 
-	matched := sessionRuleMatches(constraints.Session, target, operation)
-	for i := range matched {
-		if matched[i].action == appv1.ApprovalActionDeny {
-			rule := matched[i].snapshot()
-			return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: rule.Source, Reason: "a matching approval rule forbids this modification", Rule: &rule}
-		}
-	}
 	sort.SliceStable(matched, func(i, j int) bool {
 		if matched[i].specificity != matched[j].specificity {
 			return matched[i].specificity > matched[j].specificity
@@ -175,17 +194,6 @@ func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, oper
 		}
 	}
 
-	fallback := appv1.ApprovalActionManual
-	source := "default"
-	if constraints.Session != nil && constraints.Session.DefaultAction != "" {
-		fallback = constraints.Session.DefaultAction
-		source = "session-default"
-	} else if constraints.Default != "" {
-		fallback = constraints.Default
-	}
-	if fallback == appv1.ApprovalActionDeny {
-		return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: source, Reason: "the approval default forbids this modification"}
-	}
 	return ApprovalDecision{Action: fallback, Source: source, Reason: fmt.Sprintf("the approval default is %s", fallback)}
 }
 

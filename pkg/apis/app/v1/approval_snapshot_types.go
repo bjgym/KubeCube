@@ -72,6 +72,10 @@ type ApprovalRuleSnapshot struct {
 // rules that produced it, plus the digest of the content they were taken
 // against. Later policy edits are not retroactive.
 type ApprovalSnapshot struct {
+	// FinalApprovers freezes the eligible sandbox reviewers at submission.
+	// +optional
+	FinalApprovers []string `json:"finalApprovers,omitempty"`
+
 	// Kind is ChangeRequest, ModificationRequest or PermissionRequest.
 	Kind ApprovalSnapshotKind `json:"kind"`
 

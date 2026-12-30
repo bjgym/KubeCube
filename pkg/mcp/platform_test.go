@@ -39,6 +39,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kubecube-io/kubecube/pkg/modification"
 )
 
 func platformFor(t *testing.T, handler http.HandlerFunc) Platform {
@@ -495,6 +497,45 @@ func TestCallClampsTheAwaitTimeout(t *testing.T) {
 			}
 			if got := body["timeoutSeconds"]; got != tt.want {
 				t.Errorf("timeoutSeconds = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Resource apply and delete share the object path with a read, so they used to
+// miss the decision wait that pod exec kept. They now wait like pod exec.
+func TestDirectCallsWaitForADecisionLikePodExec(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		direct bool
+	}{
+		{name: "pod exec", method: http.MethodPost, path: "/api/v1/cube/agent/resources/demo/pods/web/exec?apiVersion=v1", direct: true},
+		{name: "resource apply", method: http.MethodPost, path: "/api/v1/cube/agent/resources/demo/deployments/web?apiVersion=apps/v1", direct: true},
+		{name: "resource delete", method: http.MethodDelete, path: "/api/v1/cube/agent/resources/demo/deployments/web?apiVersion=apps/v1", direct: true},
+		{name: "a read of the same object", method: http.MethodGet, path: "/api/v1/cube/agent/resources/demo/deployments/web?apiVersion=apps/v1"},
+		{name: "a role request", method: http.MethodPost, path: "/api/v1/cube/agent/permission-requests"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			platform := Platform{BaseURL: "http://platform.invalid", Client: &http.Client{Transport: agentEnvTransport(func(r *http.Request) (*http.Response, error) {
+				deadline, ok := r.Context().Deadline()
+				if !ok {
+					t.Fatal("the call carries no deadline")
+				}
+				wait := time.Until(deadline)
+				if tt.direct && wait < modification.MaxDecisionTimeout {
+					t.Errorf("wait = %v, want at least the decision window %v", wait, modification.MaxDecisionTimeout)
+				}
+				if !tt.direct && wait > time.Minute {
+					t.Errorf("wait = %v, want the ordinary call timeout", wait)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			})}}
+			ctx := WithToken(context.Background(), "session-token")
+			if err := platform.Do(ctx, tt.method, tt.path, nil, nil); err != nil {
+				t.Fatalf("Do: %v", err)
 			}
 		})
 	}

@@ -209,7 +209,7 @@ func TestEnvironmentOperationLimitReportsTheFlowItDemands(t *testing.T) {
 	}{
 		{"deny", appv1.ApprovalActionDeny, scope.OutcomeDenied},
 		{"manual", appv1.ApprovalActionManual, scope.OutcomeApprovalRequired},
-		{"change", appv1.ApprovalActionChangeRequest, scope.OutcomeChangeRequired},
+		{"change", appv1.ApprovalActionChangeRequest, scope.OutcomeApprovalRequired},
 		{"auto", appv1.ApprovalActionAuto, scope.OutcomeAllowed},
 	}
 
@@ -250,7 +250,7 @@ func TestEnvironmentOperationLimitReportsTheFlowItDemands(t *testing.T) {
 // no flow on this surface, is not offered. Manual still has the approval flow,
 // so its tools stay discoverable for the caller to enter it.
 func TestEnvironmentToolsForSessionHidesWhatTheCeilingWithholds(t *testing.T) {
-	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionDeny, appv1.ApprovalActionChangeRequest} {
+	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionDeny} {
 		group := environmentTestGroup()
 		group.Spec.OperationLimits = []appv1.OperationLimit{{
 			Operation: appv1.ApprovalOperationFileRead,
@@ -263,7 +263,7 @@ func TestEnvironmentToolsForSessionHidesWhatTheCeilingWithholds(t *testing.T) {
 		}
 	}
 
-	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionAuto, appv1.ApprovalActionManual} {
+	for _, action := range []appv1.ApprovalAction{appv1.ApprovalActionAuto, appv1.ApprovalActionManual, appv1.ApprovalActionChangeRequest} {
 		group := environmentTestGroup()
 		group.Spec.OperationLimits = []appv1.OperationLimit{{
 			Operation: appv1.ApprovalOperationFileRead,

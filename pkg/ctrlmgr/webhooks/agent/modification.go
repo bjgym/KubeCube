@@ -209,6 +209,18 @@ func validateModificationPreview(request *appv1.ModificationRequest) error {
 	preview := request.Spec.Preview
 	changes := preview.Changes
 	op := request.Spec.Operation
+	if modification.IsHelmWrite(op.Tool) {
+		t := request.Spec.Target
+		if request.Status.DefaultApproval != nil || len(changes) == 0 || preview.SnapshotRef != nil || preview.Impact != request.Spec.ArgsDigest || preview.Summary != fmt.Sprintf("%s %s %s/%s", op.Tool, t.Kind, t.Namespace, t.Name) {
+			return fmt.Errorf("invalid Helm review")
+		}
+		for _, entry := range changes {
+			if _, err := modification.HelmImpactTarget(t, entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if modification.IsDirectTool(op.Tool) {
 		t := request.Spec.Target
 		if request.Status.DefaultApproval != nil || len(changes) != 0 || preview.SnapshotRef != nil || preview.Impact != request.Spec.ArgsDigest || preview.Summary != fmt.Sprintf("%s %s %s/%s", op.Tool, t.Kind, t.Namespace, t.Name) {

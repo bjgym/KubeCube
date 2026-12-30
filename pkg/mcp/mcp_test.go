@@ -269,8 +269,7 @@ func TestCatalogueSchemasCarryTheContractsArguments(t *testing.T) {
 		{tool: "sandbox_rollback", required: []string{"changeSet"}},
 		{tool: "run_smoke_test", required: []string{"command", "idempotencyKey"}, optional: []string{"image"}},
 		{tool: "destroy_sandbox", required: []string{"confirmSessionUID"}, optional: []string{"cancel"}},
-		{tool: "propose_change", required: []string{"summary", "idempotencyKey"},
-			optional: []string{"changeSet", "source", "targets", "evidence"}},
+		{tool: "propose_change", required: []string{"summary", "changeSet", "idempotencyKey"}},
 		{tool: "request_scale_workload",
 			required: []string{"namespace", "apiVersion", "kind", "name", "reason", "idempotencyKey", "replicas"},
 			optional: []string{"requestedTimeout"}},
@@ -561,7 +560,7 @@ func TestAuthorize(t *testing.T) {
 			refused: true,
 		},
 		{
-			name: "a readonly session may submit a change",
+			name: "a readonly session cannot submit a change", refused: true,
 			session: Session{
 				UID: "sess-1", Mode: ModeReadOnly,
 				Tools: []string{"propose_change"}, ExpiresAt: time.Now().Add(time.Hour),

@@ -185,13 +185,11 @@ func BusinessTools(spec *appv1.AgentSessionSpec) []Tool {
 		if sel.Mode != appv1.SessionSelectionModeExplicit {
 			return nil
 		}
-		for _, r := range sel.Resources {
-			if r.Kind != "AgentEnvironment" {
-				continue
-			}
-			if access == "env" || r.APIVersion != appv1.GroupVersion.String() || r.Name == "" || r.UID == "" || r.Namespace == "" {
-				return nil
-			}
+		anchor, err := SelectedEnvironment(sel)
+		if err != nil {
+			return nil
+		}
+		if anchor != nil {
 			access = "env"
 		}
 	}

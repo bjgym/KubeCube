@@ -116,6 +116,14 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 			refuse(c)
 			return
 		}
+		if session.WantsSandbox() && c.Request.URL.Path != agentapi.SessionInfo() {
+			tool := ToolOf(c.Request.Method, c.Request.URL.Path)
+			selected := session.Spec.Selection != nil && session.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit && len(session.Spec.Selection.Resources) > 0
+			if !mcp.SandboxToolAllowed(tool, selected) || tool == appv1.ToolProposeChange && established.SandboxNamespaceUID != session.Status.SandboxNamespaceUID {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+		}
 		if established.HasVerificationTool() || resolved.HasVerificationTool() {
 			if !established.VerificationSession() || !resolved.VerificationSession() || !session.IsVerificationSession() ||
 				(c.FullPath() != agentapi.Prefix+"/environment/tools/:tool" && c.FullPath() != agentapi.Prefix+"/environment/tools") {

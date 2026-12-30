@@ -393,6 +393,22 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 		found = true
 	}
 
+	// An explicit resource write in the session matrix needs no second
+	// positive grant. The scope, selection and explicit denies above still apply.
+	if !found && !added && s.Scoped && s.Permissions != nil && s.Permissions.Operations != nil &&
+		(operation == appv1.OperationApply || operation == appv1.OperationDelete) {
+		found = true
+		if s.Scope.Kind == scope.KindResourceGroup {
+			ref := s.Scope.Ref
+			if operation == appv1.OperationApply && target.UID == "" {
+				found = target.Namespace == ref.Namespace && target.Labels[resourcegroup.Label] == ref.UID
+			} else {
+				found = s.Members != nil && s.Members.Contains(ctx, ref.UID, target)
+			}
+		}
+		best = Decision{Grant: "session-permissions", Reason: "the session matrix allows this resource write"}
+	}
+
 	if !found && target.BasicView && s.basicReadAllows(operation, target) &&
 		(Set{ReadPolicy: protection.ReadPolicy}).readPolicyAllows(operation) {
 		// Denies and object selection have already run. Keep the result subject
@@ -448,6 +464,10 @@ func (s Set) DecideOperation(ctx context.Context, operation appv1.PermissionOper
 		}
 	}
 	groupOutcome, groupReason := operationLimitOutcome(operation, s.OperationLimits, protection.OperationLimits)
+	if operation == appv1.OperationApply {
+		specific, reason := approvalOutcomeForOperation(appv1.ApprovalOperation(sessionOperation), s.OperationLimits, protection.OperationLimits)
+		groupOutcome, groupReason = stricterOutcome(groupOutcome, groupReason, specific, reason)
+	}
 	finalOutcome, finalReason := stricterOutcome(sessionOutcome, sessionReason, groupOutcome, groupReason)
 	if finalOutcome != OutcomeAllowed {
 		best.Allowed = false

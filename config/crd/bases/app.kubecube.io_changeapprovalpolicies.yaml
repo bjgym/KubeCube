@@ -58,6 +58,14 @@ spec:
               only: permission requests and modification requests keep their own independently
               fixed baselines, so changing this policy never moves their thresholds.'
             properties:
+              finalApprovers:
+                additionalProperties:
+                  items:
+                    type: string
+                  type: array
+                description: FinalApprovers lists the eligible sandbox reviewers per
+                  destination.
+                type: object
               requiredApprovers:
                 additionalProperties:
                   type: integer

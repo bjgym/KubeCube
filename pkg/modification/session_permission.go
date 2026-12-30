@@ -38,17 +38,6 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 )
 
-// SessionPermissionOperation returns the operation key a session permission
-// check uses for a modification tool. The generic apply is resolved into the
-// create or update operation the target's existence gives it.
-func SessionPermissionOperation(tool appv1.ToolName, exists bool) (string, bool) {
-	operation, ok := ApprovalOperationForTool(tool)
-	if !ok {
-		return "", false
-	}
-	return string(ResolveApplyOperation(operation, exists)), true
-}
-
 // SessionPermissionAllows checks the session's own operation table and exact
 // object rules for one modification target. It is the execution-side bridge
 // between a stored target and the shared scope predicate; the caller still

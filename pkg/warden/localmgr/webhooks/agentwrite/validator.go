@@ -27,21 +27,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-// Package agentwrite is the member cluster's last line for an agent session's
-// writes.
-//
-// The platform refuses writes outside a session's sandbox before they leave it,
-// and the sandbox's policy refuses what a sandbox may not hold. What is left for
-// the cluster itself to answer is the part only the object in hand can show:
-// whether this write is in the session's own sandbox at all, and whether it
-// would change an object's group membership. That is the promise the design
-// rests on, and this webhook is where it holds even if every layer above it was
-// bypassed.
-//
-// It takes no part in ordinary traffic. A request that does not carry the
-// agent's marker group is allowed straight through, so a cluster whose warden is
-// old, missing, or unreachable behaves exactly as before (the chart sets
-// failurePolicy: Ignore).
+// Package agentwrite enforces sandbox isolation and resource-group membership
+// for agent writes made with the session owner's member-cluster identity.
 package agentwrite
 
 import (
@@ -111,6 +98,26 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 		return admission.Errored(500, err)
 	}
 
+	request := resourcegroup.Request{
+		Verb: verbOf(req.Operation),
+		Ref: resourcegroup.Ref{
+			APIVersion: apiVersionOf(req.Kind.Group, req.Kind.Version),
+			Kind:       req.Kind.Kind,
+			Namespace:  req.Namespace,
+			Name:       name,
+		},
+	}
+
+	if uid, group, direct := strings.Cut(sessionUID, constants.AgentDirectMarker); direct {
+		if _, marked := namespace.Labels[resourcegroup.SandboxLabel]; marked || uid == "" {
+			return admission.Denied("a direct resource write requires a non-sandbox namespace and a session")
+		}
+		if err := resourcegroup.CheckMembershipChange(request.Ref, oldObject, newObject, group); err != nil {
+			return admission.Denied(err.Error())
+		}
+		return admission.Allowed("")
+	}
+
 	sandbox, err := resourcegroup.SandboxOf(namespace)
 	if err != nil {
 		// The two refusals are kept apart on purpose: "this is not a sandbox" is
@@ -121,16 +128,6 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 	if sandbox.SessionUID != sessionUID {
 		return admission.Denied(fmt.Sprintf("the namespace %q is the sandbox of session %s, and this request is session %s",
 			req.Namespace, sandbox.SessionUID, sessionUID))
-	}
-
-	request := resourcegroup.Request{
-		Verb: verbOf(req.Operation),
-		Ref: resourcegroup.Ref{
-			APIVersion: apiVersionOf(req.Kind.Group, req.Kind.Version),
-			Kind:       req.Kind.Kind,
-			Namespace:  req.Namespace,
-			Name:       name,
-		},
 	}
 
 	if err := (resourcegroup.Backstop{Sandbox: sandbox}).Decide(request, oldObject, newObject); err != nil {

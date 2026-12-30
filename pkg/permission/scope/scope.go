@@ -611,12 +611,7 @@ func OutcomeForOperationLimits(operation appv1.ApprovalOperation, limitSets ...[
 			switch limit.Action {
 			case appv1.ApprovalActionDeny:
 				return OutcomeDenied, fmt.Sprintf("the resource group forbids the operation %s", operation)
-			case appv1.ApprovalActionChangeRequest:
-				if outcome != OutcomeDenied {
-					outcome = OutcomeChangeRequired
-					reason = fmt.Sprintf("the resource group requires a change request for %s", operation)
-				}
-			case appv1.ApprovalActionManual:
+			case appv1.ApprovalActionChangeRequest, appv1.ApprovalActionChange, appv1.ApprovalActionManual:
 				if outcome != OutcomeDenied && outcome != OutcomeChangeRequired {
 					outcome = OutcomeApprovalRequired
 					reason = fmt.Sprintf("the resource group requires a person to approve %s", operation)

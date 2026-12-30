@@ -207,6 +207,10 @@ spec:
                               - update
                               - delete
                               type: string
+                            resourceVersion:
+                              description: ResourceVersion pins the destination at
+                                proposal time.
+                              type: string
                             uid:
                               description: UID is the current object identity for
                                 an update or delete. It is empty for a create.
@@ -244,6 +248,10 @@ spec:
                               - update
                               - delete
                               type: string
+                            resourceVersion:
+                              description: ResourceVersion pins the destination at
+                                proposal time.
+                              type: string
                             uid:
                               description: UID is the current object identity for
                                 an update or delete. It is empty for a create.
@@ -280,6 +288,10 @@ spec:
                               - create
                               - update
                               - delete
+                              type: string
+                            resourceVersion:
+                              description: ResourceVersion pins the destination at
+                                proposal time.
                               type: string
                             uid:
                               description: UID is the current object identity for
@@ -322,6 +334,10 @@ spec:
                               - update
                               - delete
                               type: string
+                            resourceVersion:
+                              description: ResourceVersion pins the destination at
+                                proposal time.
+                              type: string
                             uid:
                               description: UID is the current object identity for
                                 an update or delete. It is empty for a create.
@@ -357,6 +373,10 @@ spec:
                               - create
                               - update
                               - delete
+                              type: string
+                            resourceVersion:
+                              description: ResourceVersion pins the destination at
+                                proposal time.
                               type: string
                             uid:
                               description: UID is the current object identity for
@@ -454,6 +474,10 @@ spec:
                               - create
                               - update
                               - delete
+                              type: string
+                            resourceVersion:
+                              description: ResourceVersion pins the destination at
+                                proposal time.
                               type: string
                             uid:
                               description: UID is the current object identity for
@@ -620,6 +644,10 @@ spec:
                       - update
                       - delete
                       type: string
+                    resourceVersion:
+                      description: ResourceVersion pins the destination at proposal
+                        time.
+                      type: string
                     uid:
                       description: UID is the current object identity for an update
                         or delete. It is empty for a create.
@@ -672,6 +700,12 @@ spec:
                     - staging
                     - dev
                     type: string
+                  finalApprovers:
+                    description: FinalApprovers freezes the eligible sandbox reviewers
+                      at submission.
+                    items:
+                      type: string
+                    type: array
                   kind:
                     description: Kind is ChangeRequest, ModificationRequest or PermissionRequest.
                     enum:

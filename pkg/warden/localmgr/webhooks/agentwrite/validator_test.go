@@ -254,3 +254,36 @@ func TestWriteIntoAMissingNamespaceIsDenied(t *testing.T) {
 		t.Fatal("a write into a missing namespace was allowed")
 	}
 }
+
+func TestDirectResourceWrites(t *testing.T) {
+	v := newValidator(t, plainNamespace(), sandboxNamespace())
+	object := func(group string) map[string]interface{} {
+		return configMap(testOtherSpace, "smoke", map[string]string{resourcegroup.Label: group})
+	}
+	for _, tc := range []struct {
+		name, group   string
+		op            admissionv1.Operation
+		before, after map[string]interface{}
+		allowed       bool
+	}{
+		{"create", "", admissionv1.Create, nil, object(""), true},
+		{"bound group create", "a", admissionv1.Create, nil, object("a"), true},
+		{"wrong group", "a", admissionv1.Create, nil, object("b"), false},
+		{"arbitrary group", "", admissionv1.Create, nil, object("a"), false},
+		{"update", "", admissionv1.Update, object("a"), object("a"), true},
+		{"move", "", admissionv1.Update, object("a"), object("b"), false},
+		{"remove", "a", admissionv1.Update, object("a"), object(""), false},
+		{"delete", "a", admissionv1.Delete, object("a"), nil, true},
+	} {
+		req := request(t, tc.op, testOtherSpace, agentGroups(testSessionUID+":direct:"+tc.group), tc.before, tc.after)
+		if r := v.Handle(context.Background(), req); r.Allowed != tc.allowed {
+			t.Errorf("%s: allowed=%v, result=%v", tc.name, r.Allowed, r.Result)
+		}
+	}
+	for _, ns := range []string{testNamespace, "", "missing"} {
+		req := request(t, admissionv1.Create, ns, agentGroups(testSessionUID+":direct:"), nil, object(""))
+		if v.Handle(context.Background(), req).Allowed {
+			t.Errorf("direct write into %q allowed", ns)
+		}
+	}
+}

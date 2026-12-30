@@ -252,7 +252,7 @@ func TestOperationLimitsAreLiveCeilings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve change limit: %v", err)
 	}
-	if decision := resolver.DecideOperation(ctx, appv1.OperationApply, runtime); decision.Allowed || decision.Outcome != OutcomeChangeRequired {
+	if decision := resolver.DecideOperation(ctx, appv1.OperationApply, runtime); decision.Allowed || decision.Outcome != OutcomeApprovalRequired {
 		t.Errorf("apply under a ChangeRequest limit = %+v, want ChangeRequired", decision)
 	}
 
@@ -345,7 +345,7 @@ func TestEnvironmentWriteToolsNameTheSameFlowInPreviewAndCall(t *testing.T) {
 		outcome Outcome
 	}{
 		{"manual", appv1.ApprovalActionManual, OutcomeApprovalRequired},
-		{"change", appv1.ApprovalActionChangeRequest, OutcomeChangeRequired},
+		{"change", appv1.ApprovalActionChangeRequest, OutcomeApprovalRequired},
 		{"deny", appv1.ApprovalActionDeny, OutcomeDenied},
 		{"auto", appv1.ApprovalActionAuto, OutcomeAllowed},
 	} {

@@ -155,6 +155,32 @@ func TestDecideApprovalPriority(t *testing.T) {
 		}
 	})
 
+	t.Run("a deny cannot become an approval request", func(t *testing.T) {
+		for _, force := range []appv1.ApprovalAction{appv1.ApprovalActionManual, appv1.ApprovalActionChangeRequest} {
+			c := ApprovalConstraints{
+				GroupLimits: []appv1.OperationLimit{{Operation: operation, Action: force}},
+				Session: &appv1.SessionApproval{
+					DefaultAction: appv1.ApprovalActionDeny,
+					ResourceRules: []appv1.ResourceApprovalRule{{UID: payment.UID, Kind: payment.Kind, Action: appv1.ApprovalActionDeny}},
+				},
+			}
+			for _, resource := range []ApprovalTarget{payment, target} {
+				if got := DecideApproval(c, resource, operation); got.Action != appv1.ApprovalActionDeny || (resource.UID == payment.UID && got.Rule == nil) {
+					t.Errorf("%s under %s: expected deny with original source, got %+v", resource.Name, force, got)
+				}
+			}
+			c.Session.KindRules = []appv1.KindApprovalRule{{Kind: target.Kind, Action: appv1.ApprovalActionAuto}}
+			if got := DecideApproval(c, target, operation); got.Action != appv1.ApprovalActionManual {
+				t.Errorf("auto exception under %s: got %+v", force, got)
+			}
+			c.GroupLimits = nil
+			c.ForceManual = true
+			if got := DecideApproval(c, payment, operation); got.Action != appv1.ApprovalActionDeny {
+				t.Errorf("forced manual overrode resource deny: %+v", got)
+			}
+		}
+	})
+
 	t.Run("a group deny ceiling wins over session auto", func(t *testing.T) {
 		constraints := ApprovalConstraints{
 			GroupLimits: []appv1.OperationLimit{{Operation: appv1.ApprovalOperationDelete, Action: appv1.ApprovalActionDeny}},
@@ -177,8 +203,8 @@ func TestDecideApprovalPriority(t *testing.T) {
 				KindRules: []appv1.KindApprovalRule{{Kind: "Deployment", Action: appv1.ApprovalActionAuto}},
 			},
 		}
-		if got := DecideApproval(constraints, target, operation); got.Action != appv1.ApprovalActionChangeRequest {
-			t.Errorf("scale = %s, want ChangeRequest", got.Action)
+		if got := DecideApproval(constraints, target, operation); got.Action != appv1.ApprovalActionManual {
+			t.Errorf("scale = %s, want Manual", got.Action)
 		}
 	})
 

@@ -140,6 +140,9 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 
 	tools := make([]string, 0, len(recorded.Spec.Tools))
 	for _, tool := range recorded.Spec.Tools {
+		if recorded.WantsSandbox() && !SandboxToolAllowed(tool, recorded.Spec.Selection != nil && recorded.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit) {
+			continue
+		}
 		tools = append(tools, string(tool))
 	}
 

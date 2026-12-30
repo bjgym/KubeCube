@@ -96,7 +96,7 @@ func HelmTools() []Tool {
 			Name:        agenthelm.ToolInstall,
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Request a Helm install. This platform has no controlled chart source and currently refuses new installs. Use the existing deployment channel. A tool grant alone cannot enable installation.",
+			Description: "Request a Helm install. This tool does not support installing new releases. Use the existing deployment channel. A tool grant alone cannot enable installation.",
 			InputSchema: helmChangeSchema(map[string]interface{}{
 				"values": objectPropWithAnyFields("Values to install with."),
 			}),
@@ -105,7 +105,7 @@ func HelmTools() []Tool {
 			Name:        agenthelm.ToolUpgrade,
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Submit a Helm upgrade as a change request. Nothing is upgraded until a person accepts the change and the executor re-reviews it.",
+			Description: "Request a Helm upgrade under the current session policy. Check the returned phase before reporting execution.",
 			InputSchema: helmChangeSchema(map[string]interface{}{
 				"values": objectPropWithAnyFields("Values for the target revision."),
 			}),
@@ -114,7 +114,7 @@ func HelmTools() []Tool {
 			Name:        agenthelm.ToolRollback,
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Submit a Helm rollback as a change request. Nothing is rolled back until a person accepts the change and the executor re-reviews it.",
+			Description: "Request a Helm rollback under the current session policy. Check the returned phase before reporting execution.",
 			InputSchema: helmChangeSchema(map[string]interface{}{
 				"revision": integerProp("Revision to roll back to."),
 			}),
@@ -123,7 +123,7 @@ func HelmTools() []Tool {
 			Name:        agenthelm.ToolUninstall,
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Submit a Helm uninstall as a change request. Nothing is uninstalled until a person accepts the change and the executor re-reviews it.",
+			Description: "Request a Helm uninstall under the current session policy. Check the returned phase before reporting execution.",
 			InputSchema: helmChangeSchema(nil),
 		},
 	}

@@ -164,23 +164,12 @@ func gatewayGrant(c *gin.Context, session *appv1.AgentSession, tool string, raw 
 		Cluster: cluster, Namespaces: namespaces,
 	}
 	if gateway == nil && spec.Selection != nil && spec.Selection.Mode == appv1.SessionSelectionModeExplicit {
-		var anchor *appv1.TargetObject
-		for j := range spec.Selection.Resources {
-			obj := &spec.Selection.Resources[j]
-			if obj.Kind != "AgentEnvironment" {
-				continue
-			}
-			if anchor != nil || obj.UID == "" || obj.Namespace == "" || obj.APIVersion != appv1.GroupVersion.String() {
-				fail(c, 403, "select one pinned environment")
-				return claims, false
-			}
-			anchor = obj
+		anchor, err := mcp.SelectedEnvironment(spec.Selection)
+		if err != nil {
+			fail(c, 403, "%s", err.Error())
+			return claims, false
 		}
 		if anchor == nil {
-			// An explicit selection with only Kubernetes objects and no
-			// AgentEnvironment keeps the owner's user tools. It must not
-			// reach here for a malformed or ambiguous environment pin: the
-			// loop above already refused those instead of degrading them.
 			return claims, true
 		}
 		claims.GatewayScope, claims.EnvironmentID = "env", anchor.Name

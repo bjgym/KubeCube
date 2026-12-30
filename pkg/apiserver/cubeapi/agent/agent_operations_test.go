@@ -30,12 +30,17 @@ SOFTWARE.
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -95,7 +100,7 @@ func TestAgentSurfaceListFiltersThroughTheOperationDecision(t *testing.T) {
 // with the manifest finds effects the closed operation catalogue cannot
 // describe, so the shared predicate requires a change request and the write is
 // refused with the pinned target on the audit chain.
-func TestAgentSurfaceDirectApplyIsAChangeRequestAndDeleteExecutes(t *testing.T) {
+func TestAgentSurfaceExplicitDenyAndDirectDelete(t *testing.T) {
 	directOperationPlatform(t,
 		deploymentWithReplicas("web", 2, "web-uid", "42"),
 	)
@@ -109,6 +114,7 @@ func TestAgentSurfaceDirectApplyIsAChangeRequestAndDeleteExecutes(t *testing.T) 
 		Scope:      permission.Scope{Namespaces: []string{testNamespace}, Kinds: []schema.GroupVersionKind{{Group: "apps", Version: "v1", Kind: "Deployment"}}},
 	}}}
 	session := preApprovedSandboxSession("Deployment")
+	session.Spec.Approval.KindRules = append(session.Spec.Approval.KindRules, appv1.KindApprovalRule{Kind: "Deployment", Operations: []appv1.ApprovalOperation{appv1.ApprovalOperationUpdate}, Action: appv1.ApprovalActionDeny})
 	capture, chains := captureAuditChains()
 	router := newSurfaceRouter(session, resolver, capture)
 
@@ -117,9 +123,6 @@ func TestAgentSurfaceDirectApplyIsAChangeRequestAndDeleteExecutes(t *testing.T) 
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", body)
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("apply = %d, want 403: %s", recorder.Code, recorder.Body.String())
-	}
-	if !strings.Contains(recorder.Body.String(), "change request") {
-		t.Fatalf("apply refusal = %s, want the change-request requirement named", recorder.Body.String())
 	}
 	if len(*chains) != 1 || (*chains)[0].Target == nil || (*chains)[0].Target.Name != "web" ||
 		(*chains)[0].PermissionUID != "perm-allow-uid" || (*chains)[0].PermissionGrant != "deployment-admin" {
@@ -130,34 +133,6 @@ func TestAgentSurfaceDirectApplyIsAChangeRequestAndDeleteExecutes(t *testing.T) 
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", nil)
 	if deleted.Code != http.StatusOK {
 		t.Fatalf("delete = %d: %s", deleted.Code, deleted.Body.String())
-	}
-}
-
-// A session written before the three-level model has no approval policy of its
-// own. That is not a permissive shortcut: the platform default applies, so the
-// write is refused rather than executed.
-func TestLegacySessionHasNoAutomaticDirectWrite(t *testing.T) {
-	directOperationPlatform(t,
-		deploymentWithReplicas("web", 2, "web-uid", "42"),
-	)
-	allowDirectWrites(t, "delete", "patch")
-	resolver := permission.Set{Grants: []permission.Grant{{
-		Name:       "deployment-admin",
-		Effect:     appv1.PermissionEffectAllow,
-		Operations: []appv1.PermissionOperation{appv1.OperationDelete},
-		Execution:  appv1.ExecutionDirect,
-		Scope:      permission.Scope{Namespaces: []string{testNamespace}, Kinds: []schema.GroupVersionKind{{Group: "apps", Version: "v1", Kind: "Deployment"}}},
-	}}}
-	legacy := sandboxOperationSession(appv1.ToolResourceDelete)
-	router := newSurfaceRouter(legacy, resolver)
-
-	deleted := perform(router, http.MethodDelete,
-		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "", nil)
-	if deleted.Code != http.StatusForbidden {
-		t.Fatalf("legacy session delete = %d, want 403: %s", deleted.Code, deleted.Body.String())
-	}
-	if !strings.Contains(deleted.Body.String(), "approval") {
-		t.Fatalf("legacy refusal = %s, want the approval layer named", deleted.Body.String())
 	}
 }
 
@@ -248,7 +223,17 @@ func TestAgentSurfaceExecManualDecisionNeedsApprovedRequest(t *testing.T) {
 	recorder := perform(router, http.MethodPost,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Pod/web-0/exec?apiVersion=v1", "",
 		[]byte(`{"container":"app","command":["echo","ok"]}`))
-	if recorder.Code != http.StatusForbidden || !strings.Contains(recorder.Body.String(), "approved request") {
+	// The fake pivot does not implement status updates. The pending request
+	// must already exist, and failure to persist its status must stop exec.
+	cli, err := pivot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests appv1.ModificationRequestList
+	if err := cli.Direct().List(context.Background(), &requests); err != nil || len(requests.Items) != 1 || requests.Items[0].Spec.Operation.Tool != appv1.ToolPodExec {
+		t.Fatalf("expected one exec approval request: %v, %v", requests.Items, err)
+	}
+	if recorder.Code != http.StatusNotFound || !strings.Contains(recorder.Body.String(), "modification request") {
 		t.Fatalf("exec = %d: %s", recorder.Code, recorder.Body.String())
 	}
 	if executed {
@@ -334,11 +319,7 @@ func podWithIdentity(name, uid, resourceVersion string) *unstructured.Unstructur
 	return pod
 }
 
-// The direct-operation funnel attaches the matched authorization and the pinned
-// target for every operation whose authorization it resolves, whether the write
-// then executes or the approval layer refuses it. An apply whose manifest cannot
-// be compared completely is refused as a change request; the delete and the exec
-// beside it still execute, and all three calls carry their audit chain.
+// Each direct operation carries the matched grant and pinned target.
 func TestDirectOperationsAttachTheAuditChain(t *testing.T) {
 	directOperationPlatform(t,
 		deploymentWithReplicas("web", 2, "web-uid", "42"),
@@ -364,11 +345,8 @@ func TestDirectOperationsAttachTheAuditChain(t *testing.T) {
 	applied := perform(router, http.MethodPost,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "",
 		[]byte(`{"manifest":{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},"spec":{"replicas":3}}}`))
-	if applied.Code != http.StatusForbidden {
-		t.Fatalf("apply = %d, want 403: %s", applied.Code, applied.Body.String())
-	}
-	if !strings.Contains(applied.Body.String(), "change request") {
-		t.Fatalf("apply refusal = %s, want the change-request requirement named", applied.Body.String())
+	if applied.Code != http.StatusOK {
+		t.Fatalf("apply = %d: %s", applied.Code, applied.Body.String())
 	}
 	deleted := perform(router, http.MethodDelete,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/worker?apiVersion=apps%2Fv1", "", nil)
@@ -633,5 +611,162 @@ func TestListResourcesWithNoAllowedObjectRecordsTheDenyingGrant(t *testing.T) {
 	}
 	if chain.Target == nil || chain.Target.Kind != "Deployment" || chain.Target.Namespace != testNamespace || chain.Target.Name != "" {
 		t.Errorf("chain target = %+v, want the coarse list target", chain.Target)
+	}
+}
+
+// Exercise the same pending request, consent endpoint and member object as the
+// original call. The request must never persist the manifest.
+func TestResourceWriteApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		create, del bool
+		action      appv1.ApprovalAction
+		consent     string
+		wantWrite   bool
+	}{
+		{"create", true, false, appv1.ApprovalActionManual, "approve", true},
+		{"update", false, false, appv1.ApprovalActionManual, "approve", true},
+		{"delete", false, true, appv1.ApprovalActionManual, "approve", true},
+		{"inherited", false, true, "", "reject", false},
+		{"group manual", false, true, appv1.ApprovalActionAuto, "approve", true},
+		{"custom", false, false, appv1.ApprovalActionManual, "approve", true},
+		{"rejected", false, false, appv1.ApprovalActionManual, "reject", false},
+		{"replaced", false, true, appv1.ApprovalActionManual, "replace", false},
+		{"auto", false, false, appv1.ApprovalActionAuto, "", true},
+		{"denied", false, false, appv1.ApprovalActionDeny, "", false},
+		{"change", true, false, appv1.ApprovalActionChangeRequest, "approve", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := modTestSession()
+			s.Spec.Tools = []appv1.ToolName{appv1.ToolResourceApply, appv1.ToolResourceDelete}
+			if tc.action != "" {
+				s.Spec.Approval = &appv1.SessionApproval{DefaultAction: tc.action}
+			}
+			group := groupObject()
+			if tc.name == "group manual" {
+				group.Spec.OperationLimits = []appv1.OperationLimit{{Operation: appv1.ApprovalOperationDelete, Action: appv1.ApprovalActionManual}}
+			}
+			grant := &appv1.AgentPermission{ObjectMeta: metav1.ObjectMeta{Name: "writer", Namespace: testNamespace, UID: "writer-uid"}, Spec: appv1.AgentPermissionSpec{
+				Cluster: testCluster, Namespaces: []string{testNamespace}, SessionRef: &appv1.ObjectRef{UID: string(s.UID), Name: s.Name, Namespace: s.Namespace},
+				Operations: []appv1.PermissionOperation{appv1.OperationApply, appv1.OperationDelete}, Execution: appv1.ExecutionDirect, Effect: appv1.PermissionEffectAllow}}
+			ns := modTestNamespaceObject(testNamespace, modTestTenant, modTestProject, appv1.EnvironmentDev)
+			ns.UID = "namespace-uid"
+			startPlatform(t, []client.Object{s, grant, group, modTestUser(testUser, false), &appv1.ModificationRequest{ObjectMeta: metav1.ObjectMeta{Name: "register-status", Namespace: "kubecube-system"}}}, []client.Object{ns})
+			mapper := meta.NewDefaultRESTMapper(nil)
+			gvk := schema.GroupVersionKind{Kind: "Service", Version: "v1"}
+			if tc.name == "custom" {
+				gvk.Group = "example.org"
+				gvk.Kind = "Widget"
+			}
+			mapper.Add(gvk, meta.RESTScopeNamespace)
+			withMemberMapper(t, mapper)
+			obj := objectWithIdentity(unstructuredObject(gvk.GroupVersion().String(), gvk.Kind, testNamespace, "web", nil), "svc-uid", "42")
+			member := newFakeDynamic(obj)
+			if tc.create {
+				member = newFakeDynamic()
+			}
+			withMemberReads(t, member)
+			withGroupObjects(t, []*unstructured.Unstructured{obj})
+			allowDirectWrites(t, "patch", "create", "delete")
+			resolver, _, _, err := buildSessionResolver(context.Background(), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			router := newSurfaceRouter(s, resolver)
+			method := http.MethodPost
+			body := []byte(`{"manifest":{"spec":{"selector":{"app":"changed"}}}}`)
+			if tc.del {
+				method = http.MethodDelete
+				body = nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			call := httptest.NewRequest(method, agentapi.Prefix+"/resources/"+testNamespace+"/"+gvk.Kind+"/web?apiVersion="+gvk.GroupVersion().String(), bytes.NewReader(body)).WithContext(ctx)
+			w := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); router.ServeHTTP(w, call) }()
+			defer func() { cancel(); <-done }()
+			gvr, _ := meta.UnsafeGuessKindToResource(gvk)
+			var req *appv1.ModificationRequest
+			if tc.consent != "" {
+				for req == nil {
+					select {
+					case <-done:
+						t.Fatalf("returned before approval: %d %s", w.Code, w.Body)
+					case <-ctx.Done():
+						t.Fatal("missing modification request")
+					case <-time.After(10 * time.Millisecond):
+					}
+					for _, v := range listModifications(t, testUser) {
+						if v.Request.Status.Phase == appv1.ModificationRequestPhasePendingUser {
+							req = v.Request
+						}
+					}
+				}
+				if tc.create && req.Spec.Target.UID != "namespace:namespace-uid" {
+					t.Fatal("creation not pinned to namespace")
+				}
+				raw, err := json.Marshal(req)
+				if err != nil || bytes.Contains(raw, []byte("changed")) {
+					t.Fatal("raw manifest stored")
+				}
+				if tc.consent == "replace" {
+					member.object(gvr, testNamespace, "web").SetUID("replacement")
+				}
+				answer := "approve"
+				if tc.consent == "reject" {
+					answer = "reject"
+				}
+				r := perform(newManualRouter(), http.MethodPost, modificationPath(req.Name, "consent"), testUser, []byte(`{"decision":"`+answer+`"}`))
+				if r.Code != http.StatusOK {
+					t.Fatalf("consent: %d %s", r.Code, r.Body)
+				}
+			}
+			<-done
+			want := http.StatusForbidden
+			if tc.wantWrite {
+				want = http.StatusOK
+			}
+			if w.Code != want {
+				t.Fatalf("write: %d %s", w.Code, w.Body)
+			}
+			live := member.object(gvr, testNamespace, "web")
+			if (live == nil) != (tc.del && tc.wantWrite || tc.create && !tc.wantWrite) {
+				t.Fatalf("unexpected member state: %v", live)
+			}
+			if live != nil {
+				app, _, _ := unstructured.NestedString(live.Object, "spec", "selector", "app")
+				if (app == "changed") != tc.wantWrite {
+					t.Fatalf("selector: %q", app)
+				}
+			}
+			if req == nil && len(listModifications(t, testUser)) != 0 {
+				t.Fatal("unexpected modification request")
+			}
+			if req != nil && tc.wantWrite && getModification(t, s.Namespace, req.Name).Status.Phase != appv1.ModificationRequestPhaseApplied {
+				t.Fatal("request not marked applied")
+			}
+		})
+	}
+}
+
+func TestResourcePatchTypePreservesOtherManagers(t *testing.T) {
+	agent := metav1.ManagedFieldsEntry{Manager: resourceFieldManager, Operation: metav1.ManagedFieldsOperationUpdate}
+	other := metav1.ManagedFieldsEntry{Manager: "other", Operation: metav1.ManagedFieldsOperationUpdate}
+	for _, tc := range []struct {
+		owners []metav1.ManagedFieldsEntry
+		want   types.PatchType
+	}{
+		{nil, types.ApplyPatchType},
+		{[]metav1.ManagedFieldsEntry{agent}, types.MergePatchType},
+		{[]metav1.ManagedFieldsEntry{agent, other}, types.ApplyPatchType},
+		{[]metav1.ManagedFieldsEntry{other}, types.ApplyPatchType},
+		{[]metav1.ManagedFieldsEntry{{Manager: resourceFieldManager, Operation: metav1.ManagedFieldsOperationApply}}, types.ApplyPatchType},
+	} {
+		obj := &unstructured.Unstructured{}
+		obj.SetManagedFields(tc.owners)
+		if got := resourcePatchType(obj); got != tc.want {
+			t.Fatalf("owners %+v: got %s, want %s", tc.owners, got, tc.want)
+		}
 	}
 }

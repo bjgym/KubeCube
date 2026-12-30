@@ -258,6 +258,11 @@ func forwardEnvironmentCall(c *gin.Context, session *appv1.AgentSession, group *
 			claims.Namespaces = []string{t.Namespace}
 		}
 		impact := ModificationImpact{Operation: operation, Tool: appv1.ToolName(tool), Cluster: claims.Cluster, APIVersion: appv1.GroupVersion.String(), Kind: resourcegroup.AnchorKind, Namespace: t.Namespace, Name: t.Name, UID: t.AnchorUID, Exists: true}
+		if group != nil {
+			// Reuse the live anchor labels for the approval selection check.
+			impact.Object = &unstructured.Unstructured{}
+			impact.Object.SetLabels(t.Labels)
+		}
 		approved, ok := approveCall(c, session, impact, t.ResourceVersion, forwarded)
 		if !ok {
 			return

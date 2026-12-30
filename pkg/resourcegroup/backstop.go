@@ -107,20 +107,25 @@ func (b Backstop) Decide(req Request, old, new *unstructured.Unstructured) error
 		return fmt.Errorf("sandbox %s names no session, so nothing written in it can be attributed", b.Sandbox.Name)
 	}
 
-	// A delete carries no object, so there is nothing it could declare. It is
-	// also the one write that cannot put anything into a group: what a delete
-	// reaches here is a sandbox object, and a member of a group lives in the
-	// group's own namespace, which this rule refuses above.
+	return CheckMembershipChange(req.Ref, old, new, "")
+}
+
+// CheckMembershipChange preserves existing membership. Only a new object in
+// a group-scoped direct write may start with that group's own label.
+func CheckMembershipChange(ref Ref, old, new *unstructured.Unstructured, createGroup string) error {
 	if new == nil {
 		return nil
 	}
 
 	before := groupOf(old)
+	if old == nil {
+		before = createGroup
+	}
 	after := groupOf(new)
 
 	if before != after {
 		return fmt.Errorf("%s would %s, and a person declares membership rather than an agent",
-			req.Ref, describeMembershipChange(before, after))
+			ref, describeMembershipChange(before, after))
 	}
 
 	return nil

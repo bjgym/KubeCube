@@ -223,6 +223,17 @@ func computeEffectivePermissions(
 	resolver permission.Resolver,
 	objects []*unstructured.Unstructured,
 ) effectivePermissionsView {
+	if session.WantsSandbox() {
+		session = session.DeepCopy()
+		session.Spec.Approval = nil
+		tools := session.Spec.Tools
+		session.Spec.Tools = nil
+		for _, t := range tools {
+			if mcp.SandboxToolAllowed(t, session.Spec.Selection != nil && session.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit) {
+				session.Spec.Tools = append(session.Spec.Tools, t)
+			}
+		}
+	}
 	view := effectivePermissionsView{
 		Session:                 sessionSummaryOf(session),
 		Scope:                   session.Spec.Scope.DeepCopy(),
@@ -290,9 +301,7 @@ func computeEffectivePermissions(
 			Labels:          object.GetLabels(),
 			Annotations:     object.GetAnnotations(),
 		}
-		if target.GVK.Group == "" && target.GVK.Kind == "Pod" {
-			view.evaluatedTargets[previewTargetKey(target)] = target
-		}
+		view.evaluatedTargets[previewTargetKey(target)] = target
 		decisions := make([]effectiveOperationDecision, 0, len(operations))
 		reachable := false
 		for _, operation := range operations {
@@ -473,7 +482,7 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 		row := effectivePermissionPreview{Group: g, APIVersion: t.APIVersion, Kind: kind, Operation: raw, UID: t.UID, Name: t.Name, Outcome: "PermissionRequired"}
 		ok, _ := scope.SessionOperationAllowed(p, t.Cluster, g, kind, t.Namespace, t.Name, t.UID, raw)
 		op := appv1.ApprovalOperation(raw)
-		if cap, known := scope.EnvironmentCapabilityForTool(raw); known && kind == "AgentEnvironment" {
+		if cap, known := scope.EnvironmentCapabilityForTool(raw); known && g == appv1.GroupVersion.Group && kind == "AgentEnvironment" {
 			if mapped, found := scope.ApprovalOperationForEnvironmentCapability(cap); found {
 				op = mapped
 			} else if modification.IsDirectTool(appv1.ToolName(raw)) {
@@ -481,6 +490,9 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 			}
 		}
 		read := permission.IsReadOperation(appv1.PermissionOperation(raw))
+		if s.WantsSandbox() && (!read || s.Spec.Selection == nil || s.Spec.Selection.Mode != appv1.SessionSelectionModeExplicit) {
+			return
+		}
 		var requestTools []appv1.ToolName
 		hasTool, otherTool := false, false
 		for _, name := range view.Tools {
@@ -495,7 +507,7 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 				otherTool = true
 			}
 		}
-		native := g == "agentenv.kubecube.io" || g == appv1.GroupVersion.Group && kind == "AgentEnvironment"
+		native := g == "agentenv.kubecube.io" && (kind == "ProjectRepo" || kind == "PipelineRun" || kind == "ApplicationEnvironment" || kind == "ApplicationBlueprint") || g == appv1.GroupVersion.Group && kind == "AgentEnvironment"
 		helmRelease := g == "helm.sh" && kind == "HelmRelease"
 		if !ok {
 			row.Outcome, row.Action = "Denied", appv1.ApprovalActionDeny
@@ -503,44 +515,71 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 			row.Outcome, row.Reason = "Denied", "tool-unavailable"
 		} else if native && (read || scope.IsEnvironmentTool(raw) && !modification.IsDirectTool(appv1.ToolName(raw))) {
 			row.Reason = "target-required"
-		} else if helmRelease && (raw == "install" || raw == "upgrade" || raw == "rollback" || raw == "uninstall") {
-			if raw == "install" {
-				row.Outcome, row.Action, row.Reason = "Denied", appv1.ApprovalActionDeny, "helm-install-disabled"
-			} else if !hasTool {
-				row.Outcome, row.Reason = "Denied", "tool-unavailable"
-			} else {
-				row.Outcome, row.Action, row.Reason = "ChangeRequired", appv1.ApprovalActionChangeRequest, "the Helm change requires a change request"
-			}
-		} else if !hasTool && (read || toolForModificationOperation(op) != "") && kind != "AgentEnvironment" && g != "agentenv.kubecube.io" {
-			row.Outcome, row.Reason = "Denied", "tool-unavailable"
-		} else if g == "" && kind == "Pod" && raw == string(appv1.OperationExec) && t.UID != "" &&
-			view.applyPodExecPermission(ctx, resolver, t, &row) {
-			view.Permissions = append(view.Permissions, row)
-			return
-		} else if read && g != "agentenv.kubecube.io" && kind != "AgentEnvironment" {
+		} else if helmRelease && raw == "install" {
+			row.Outcome, row.Action, row.Reason = "Denied", appv1.ApprovalActionDeny, "helm-install-disabled"
+		} else if !hasTool && !native && !helmRelease && helmCapabilityListed(*s) && !s.WantsSandbox() && (raw == "get" || raw == "list" || raw == "create" || raw == "update" || raw == "delete" || raw == "set_image" || raw == "scale" || raw == "restart") {
 			row.Reason = "target-required"
-			if t.UID != "" {
-				gv, err := schema.ParseGroupVersion(t.APIVersion)
-				if err == nil {
-					target := permission.Target{Cluster: t.Cluster, Namespace: t.Namespace, Name: t.Name, UID: t.UID, GVK: gv.WithKind(kind), BasicView: basicView}
-					d := resolver.DecideOperation(ctx, appv1.PermissionOperation(raw), target)
-					row.Outcome, row.Reason = string(decisionOutcome(d)), d.Reason
+		} else if !hasTool && (helmRelease || read || toolForModificationOperation(op) != "") && !native {
+			row.Outcome, row.Reason = "Denied", "tool-unavailable"
+		} else {
+			// Only concrete Kubernetes targets can establish a grant and a group ceiling.
+			manual, checked := false, false
+			if !native && !helmRelease && (read || raw == "exec" || raw == "create" || raw == "update" || raw == "delete") {
+				operation := appv1.PermissionOperation(raw)
+				if raw == "update" || raw == "create" {
+					operation = appv1.OperationApply
+				}
+				if t.UID == "" {
+					row.Reason = "target-required"
+					if raw == "create" && len(selected) > 0 {
+						row.Outcome, row.Reason = "Denied", "outside explicit selection"
+					}
+					view.Permissions = append(view.Permissions, row)
+					return
+				}
+				target, found := view.permissionTargetFor(ctx, t, readAccess)
+				if !found {
+					row.Reason = "target-required"
+					view.Permissions = append(view.Permissions, row)
+					return
+				}
+				target.BasicView = basicView
+				if applyPreviewDecision(resolver.DecideOperation(ctx, operation, target), &row) || read {
+					view.Permissions = append(view.Permissions, row)
+					return
+				}
+				manual = row.Outcome == "ApprovalRequired"
+				// A workload update can also change scale, images or restart annotations.
+				checked = raw != "update" || !workloadKind(t.APIVersion, kind)
+			}
+			if helmRelease {
+				if raw == "chart_versions" {
+					row.Reason = "target-required"
+					view.Permissions = append(view.Permissions, row)
+					return
+				}
+				t.APIVersion = "helm.sh/v3"
+				if group != nil {
+					t.Namespace, _ = helmGroupNamespace(group)
 				}
 			}
-		} else {
 			resolution, exceptions, knownScope := resolveFor(t)
-			if t.UID == "" && needsTarget(t, op, exceptions) {
-				row.Reason = "target-required"
-			} else if !knownScope && scopedPolicies {
-				row.Reason = "target-required"
+			if t.UID == "" && needsTarget(t, op, exceptions) || !knownScope && scopedPolicies {
+				row.Outcome, row.Reason = "PermissionRequired", "target-required"
 			} else {
 				constraints.Default = resolution.InheritedAction(t, op)
 				constraints.SessionForbidden = previewSessionForbidden(requestTools, otherTool, resolution)
 				decision := modification.DecideApproval(constraints, t, op)
+				if manual && decision.Action == appv1.ApprovalActionAuto {
+					decision.Action, decision.Reason = appv1.ApprovalActionManual, row.Reason
+				}
 				row.Action, row.Reason = decision.Action, decision.Reason
 				switch decision.Action {
 				case appv1.ApprovalActionAuto:
 					row.Outcome = "Allowed"
+					if !checked {
+						row.Outcome, row.Action, row.Reason = "PermissionRequired", "", "target-required"
+					}
 				case appv1.ApprovalActionDeny:
 					row.Outcome = "Denied"
 				case appv1.ApprovalActionManual:
@@ -592,13 +631,6 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 	}
 }
 
-// The wizard sends candidate operations. Saved sessions also need disabled
-// operations, so rebuild the candidates from configured tools, not just grants.
-func (view *effectivePermissionsView) permissionRows(s *appv1.AgentSession, group *appv1.ResourceGroup, requested []appv1.SessionKindPermission) []appv1.SessionKindPermission {
-	rows, _ := view.permissionRowsWithVersions(s, group, requested)
-	return rows
-}
-
 // permissionRowsWithVersions returns the candidate rows together with the real
 // API version each discovered (or explicitly selected) type carries. Callers
 // use the map instead of guessing a version from the group name.
@@ -613,6 +645,12 @@ func (view *effectivePermissionsView) permissionRowsWithVersions(s *appv1.AgentS
 	add := func(g, k string, ops ...string) {
 		var names []string
 		for _, op := range ops {
+			if g == "helm.sh" && k == "HelmRelease" && op != "chart_versions" {
+				continue
+			}
+			if g == appv1.GroupVersion.Group && k == resourcegroup.AnchorKind && op == "update" {
+				continue
+			}
 			key := [3]string{g, k, op}
 			if seen[key] {
 				continue
@@ -662,12 +700,26 @@ func (view *effectivePermissionsView) permissionRowsWithVersions(s *appv1.AgentS
 		case appv1.SessionCapabilityKubernetes, appv1.SessionCapabilitySandbox:
 			kubernetes = true
 		case appv1.SessionCapabilityHelm:
-			add("helm.sh", "HelmRelease", "install", "upgrade", "rollback", "uninstall")
+			if group != nil && !s.WantsSandbox() {
+				for _, b := range group.Spec.HelmBindings {
+					for _, r := range b.Resources {
+						gv, err := schema.ParseGroupVersion(r.APIVersion)
+						if err != nil {
+							continue
+						}
+						versions[kindKey(gv.Group, r.Kind)] = r.APIVersion
+						add(gv.Group, r.Kind, verbs...)
+						if workloadKind(r.APIVersion, r.Kind) {
+							add(gv.Group, r.Kind, "scale", "set_image", "restart")
+						}
+					}
+				}
+			}
 		case appv1.SessionCapabilityEnvironment:
 			g, k := appv1.GroupVersion.Group, resourcegroup.AnchorKind
 			add(g, k, "get", "list")
 			if group == nil {
-				add(g, k, "create", "update")
+				add(g, k, "create")
 			}
 			for _, tool := range mcp.EnvironmentToolNames() {
 				if !strings.HasPrefix(tool, "verification_") {
@@ -858,40 +910,40 @@ func previewTargetKey(t permission.Target) string {
 	}, "\x00")
 }
 
-func (view *effectivePermissionsView) permissionTargetFor(t modification.ApprovalTarget) (permission.Target, bool) {
+func (view *effectivePermissionsView) permissionTargetFor(ctx context.Context, t modification.ApprovalTarget, access *memberAccess) (permission.Target, bool) {
 	gv, err := schema.ParseGroupVersion(t.APIVersion)
 	if err != nil {
 		return permission.Target{}, false
 	}
 	target := permission.Target{
 		Cluster: t.Cluster, Namespace: t.Namespace, Name: t.Name, UID: t.UID,
-		GVK: gv.WithKind("Pod"),
+		GVK: gv.WithKind(t.Kind),
 	}
 	if evaluated, ok := view.evaluatedTargets[previewTargetKey(target)]; ok {
 		return evaluated, true
 	}
+	if access == nil || access.dynamic == nil || t.Cluster != access.cluster || !slices.Contains(view.Namespaces, t.Namespace) {
+		return permission.Target{}, false
+	}
+	_, gvr, err := access.resolve(t.APIVersion, t.Kind)
+	if err != nil {
+		return permission.Target{}, false
+	}
+	obj, err := access.dynamic.Resource(gvr).Namespace(t.Namespace).Get(ctx, t.Name, metav1.GetOptions{})
+	if err != nil || string(obj.GetUID()) != t.UID || obj.GetDeletionTimestamp() != nil {
+		return permission.Target{}, false
+	}
+	target.Labels, target.Annotations, target.ResourceVersion = obj.GetLabels(), obj.GetAnnotations(), obj.GetResourceVersion()
+	view.evaluatedTargets[previewTargetKey(target)] = target
 	return target, true
 }
 
-// applyPodExecPermission keeps the resolver's own refusal or flow outcome for
-// an explicit Pod exec target. Only an allowed decision continues to the later
-// approval preview.
-func (view *effectivePermissionsView) applyPodExecPermission(
-	ctx context.Context,
-	resolver permission.Resolver,
-	t modification.ApprovalTarget,
-	row *effectivePermissionPreview,
-) bool {
-	target, ok := view.permissionTargetFor(t)
-	if !ok {
-		return false
-	}
-	decision := resolver.DecideOperation(ctx, appv1.OperationExec, target)
+// A manual ceiling still allows a stricter approval policy to refuse the call.
+func applyPreviewDecision(decision permission.Decision, row *effectivePermissionPreview) bool {
 	outcome := decisionOutcome(decision)
+	row.Outcome, row.Reason = string(outcome), decision.Reason
 	switch outcome {
 	case permission.OutcomePermissionRequired, permission.OutcomeDenied, permission.OutcomeChangeRequired:
-		row.Outcome = string(outcome)
-		row.Reason = decision.Reason
 		if outcome == permission.OutcomeDenied {
 			row.Action = appv1.ApprovalActionDeny
 		} else if outcome == permission.OutcomeChangeRequired {

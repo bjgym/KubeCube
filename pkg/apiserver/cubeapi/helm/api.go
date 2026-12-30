@@ -58,10 +58,9 @@ import (
 )
 
 type permissions struct {
-	Write   bool `json:"write"`
-	Admin   bool `json:"admin"`
-	Approve bool `json:"approve"`
-	Values  bool `json:"values"`
+	Write  bool `json:"write"`
+	Admin  bool `json:"admin"`
+	Values bool `json:"values"`
 }
 type runtime interface {
 	List(context.Context) ([]wh.Release, error)
@@ -76,7 +75,7 @@ type session struct {
 	store                                                        store
 	user, cluster, namespace, project, tenant, scope, projectUID string
 	rights                                                       permissions
-	restricted, production                                       bool
+	restricted                                                   bool
 	runtime                                                      runtime
 	resourceClient                                               func() (client.Client, error)
 }
@@ -126,14 +125,12 @@ func register(router *gin.Engine, open func(*gin.Context, bool) (*session, error
 	route("POST", "/preview", preview)
 	route("GET", "/changes", changes)
 	route("GET", "/changes/:id", getChange)
-	route("POST", "/changes/:id/:command", transition)
+	route("POST", "/changes/:id/submit", submit)
 	route("GET", "/admin/repositories", repositories)
 	route("POST", "/admin/repositories/test", testRepository)
 	route("PUT", "/admin/repositories/:name", putRepository)
 	route("POST", "/admin/repositories/:name/sync", syncRepository)
 	route("DELETE", "/admin/repositories/:name", deleteRepository)
-	route("GET", "/admin/policy", readPolicy)
-	route("PUT", "/admin/policy", putPolicy)
 }
 
 func (s *session) decode(out interface{}) error {
@@ -205,7 +202,6 @@ func openSession(c *gin.Context, admin bool) (*session, error) {
 	if !s.rights.Admin && !membership.UserBelongsToTenant(account, s.tenant) && !membership.UserBelongsToProject(account, s.project) {
 		return nil, denied()
 	}
-	s.production = s.production || mc.RawCluster.Labels[constants.EnvironmentLabel] == "prod"
 	s.scope = hash(s.cluster, string(mc.RawCluster.UID), string(ns.UID), s.projectUID, s.namespace)
 	s.rights.Values = !s.restricted && (s.rights.Admin || s.allows("list", "secrets", "", "") && s.allows("get", "secrets", "", ""))
 	userConfig := wh.UserConfig(mc.Config, s.user)
@@ -221,7 +217,6 @@ func openSession(c *gin.Context, admin bool) (*session, error) {
 		return s, err
 	}
 	s.rights.Write = s.rights.Values && (s.rights.Admin || (s.allows("create", "secrets", "", "") && s.allows("update", "secrets", "", "") && s.allows("create", "deployments", "apps", "")))
-	s.rights.Approve = s.rights.Values && (s.rights.Admin || s.allows("update", "changerequests", "app.kubecube.io", "approvals"))
 	s.runtime, err = wh.New(userConfig, s.namespace)
 	return s, err
 }
@@ -239,11 +234,22 @@ func (s *session) verifySpace(ns *corev1.Namespace) error {
 	if ownership.Inconsistency(ns.Labels) != "" || !valid(s.project) || !valid(s.tenant) || s.project != project || tenant != s.tenant {
 		return denied()
 	}
+	return s.verifyProject(tenant, project)
+}
+func (s *session) verifyProject(tenant, project string) error {
 	p := &tenantv1.Project{}
 	if err := s.store.Get(s.ctx, client.ObjectKey{Name: project}, p); err != nil || p.DeletionTimestamp != nil || p.UID == "" || p.Labels[constants.TenantLabel] != tenant {
 		return denied()
 	}
 	s.projectUID = string(p.UID)
-	s.production = ns.Labels[constants.EnvironmentLabel] == "prod" || p.Labels[constants.EnvironmentLabel] == "prod"
 	return nil
+}
+
+// ChartVersions searches only repositories granted to the current project UID.
+func ChartVersions(ctx context.Context, tenant, project, chart string) ([]string, error) {
+	s := &session{ctx: ctx, store: store{clients.Interface().Kubernetes(constants.LocalCluster).Direct(), env.CubeNamespace()}, project: project}
+	if err := s.verifyProject(tenant, project); err != nil {
+		return nil, err
+	}
+	return s.chartVersions(chart)
 }

@@ -34,7 +34,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"path"
 	"sort"
 	"strings"
 
@@ -313,48 +312,36 @@ func resolve(s *session) (interface{}, error) {
 	return out, nil
 }
 
-type policy struct {
-	RequireApproval     bool     `json:"requireApproval"`
-	ProtectedNamespaces []string `json:"protectedNamespaces"`
-}
-
-func (s *session) policy() (policy, error) {
-	p := policy{ProtectedNamespaces: []string{"prod", "production", "*-prod"}}
-	_, err := s.store.load(s.ctx, "policy", "default", &p)
-	return p, err
-}
-func readPolicy(s *session) (interface{}, error) { return s.policy() }
-func putPolicy(s *session) (interface{}, error) {
-	var p policy
-	if err := s.decode(&p); err != nil {
-		return nil, err
-	}
-	if p.ProtectedNamespaces == nil || len(p.ProtectedNamespaces) > 200 {
-		return nil, bad("请提供受保护的空间列表")
-	}
-	for _, pattern := range p.ProtectedNamespaces {
-		if !valid(strings.ReplaceAll(pattern, "*", "a")) {
-			return nil, bad("空间规则只支持名称与 * 通配符")
-		}
-	}
-	row, err := s.store.load(s.ctx, "policy", "default", nil)
+func (s *session) chartVersions(chart string) ([]string, error) {
+	rows, err := s.store.list(s.ctx, "repo", "")
 	if err != nil {
 		return nil, err
 	}
-	return p, s.store.save(s.ctx, "policy", "default", "", row, p, nil)
-}
-func (s *session) needsApproval(action string) (bool, error) {
-	if s.production || action == "uninstall" {
-		return true, nil
-	}
-	p, err := s.policy()
-	if err != nil {
-		return false, err
-	}
-	for _, v := range p.ProtectedNamespaces {
-		if ok, _ := path.Match(v, s.namespace); ok {
-			return true, nil
+	versions := []string{}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		var repo savedRepo
+		if err = json.Unmarshal(row.Data["record"], &repo); err != nil {
+			return nil, err
+		}
+		if !s.granted(repo) {
+			continue
+		}
+		r, a, err := s.source(repo.Name)
+		if err != nil {
+			return nil, err
+		}
+		catalog, err := hs.Browse(s.ctx, r.Repository, a, hs.Selection{Repo: r.Name, Chart: chart})
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range catalog.Charts {
+			if entry.Name == chart && entry.Version != "" && !seen[entry.Version] {
+				versions = append(versions, entry.Version)
+				seen[entry.Version] = true
+			}
 		}
 	}
-	return p.RequireApproval, nil
+	sort.Strings(versions)
+	return versions, nil
 }

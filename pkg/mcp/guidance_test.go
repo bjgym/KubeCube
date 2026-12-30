@@ -287,7 +287,7 @@ func TestGuidedToolResults(t *testing.T) {
 	if len(info.Next) != 0 || !strings.Contains(info.Summary, consoleSessions) {
 		t.Fatal(info)
 	}
-	if len(proposalExamples()) != 4 {
+	if len(proposalExamples()) != 1 {
 		t.Fatal("missing source-specific example")
 	}
 }

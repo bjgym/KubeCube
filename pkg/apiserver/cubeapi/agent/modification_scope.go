@@ -293,10 +293,31 @@ func authorityForRequest(ctx context.Context, user *userv1.User, request *appv1.
 
 func requestTargetRBAC(ctx context.Context, request *appv1.ModificationRequest, caller string) (bool, error) {
 	t := request.Spec.Target
+	if modification.IsHelmWrite(request.Spec.Operation.Tool) {
+		for _, entry := range request.Spec.Preview.Changes {
+			target, err := modification.HelmImpactTarget(t, entry)
+			if err != nil {
+				return false, err
+			}
+			ok, err := authorizeModificationImpactRBAC(ctx, t.Cluster, caller, ModificationImpact{Operation: appv1.ApprovalOperation(entry.To), APIVersion: target.APIVersion, Kind: target.Kind, Namespace: t.Namespace, Name: target.Name}, appv1.ToolResourceApply)
+			if !ok || err != nil {
+				return false, err
+			}
+		}
+		return len(request.Spec.Preview.Changes) > 0, nil
+	}
 	if modification.IsDirectTool(request.Spec.Operation.Tool) {
 		op := appv1.ApprovalOperationExec
 		if request.Spec.Operation.Tool != appv1.ToolPodExec {
 			op = appv1.ApprovalOperationUpdate
+		}
+		// An apply creates only the object it pins as absent; otherwise it
+		// patches the live object. A delete is a conditional delete.
+		switch {
+		case request.Spec.Operation.Tool == appv1.ToolResourceDelete:
+			op = appv1.ApprovalOperationDelete
+		case request.Spec.Operation.Tool == appv1.ToolResourceApply && t.ResourceVersion == modification.CreationResourceVersion:
+			op = appv1.ApprovalOperationCreate
 		}
 		return authorizeModificationImpactRBAC(ctx, t.Cluster, caller, ModificationImpact{Operation: op, APIVersion: t.APIVersion, Kind: t.Kind, Namespace: t.Namespace, Name: t.Name, Exists: true}, request.Spec.Operation.Tool)
 	}

@@ -106,6 +106,8 @@ const (
 	// admission webhook reads it, and the RBAC that lets the request through is
 	// the owner's own.
 	AgentGroupPrefix = "kubecube:agent:"
+	// Direct resource writes append this marker and the bound group UID, if any.
+	AgentDirectMarker = ":direct:"
 
 	// RequestIDPrefixPermission, RequestIDPrefixChange, RequestIDPrefixSmoke and
 	// RequestIDPrefixModification begin the names of the four kinds of request

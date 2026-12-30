@@ -213,6 +213,8 @@ func (s Session) authorizeToolPermission(tool Tool) error {
 		return s.requirePermission(tool.Name, []string{op}, group, kind, "", "", "")
 	}
 	switch tool.Name {
+	case string(appv1.ToolListChartVersions):
+		return s.requirePermission(tool.Name, []string{"chart_versions"}, "helm.sh", "HelmRelease", "", "", "")
 	case string(appv1.ToolPodExec):
 		return s.requirePermission(tool.Name, []string{string(appv1.ApprovalOperationExec)}, "", "Pod", "", "", "")
 	case string(appv1.ToolGetLogs):

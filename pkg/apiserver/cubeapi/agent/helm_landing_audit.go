@@ -371,10 +371,13 @@ func helmWriteBackBinding(ctx context.Context, change *appv1.ChangeRequest, outc
 	if change == nil || change.Spec.Source != appv1.ChangeSourceHelm {
 		return nil
 	}
+	return helmWriteBackGroup(ctx, change.Spec.GroupRef, outcome)
+}
+func helmWriteBackGroup(ctx context.Context, groupRef appv1.GroupRef, outcome helmLandingOutcome) error {
 	if !outcome.ResultVerified {
 		return fmt.Errorf("the Helm landing result was not verified, so the group binding was left unchanged")
 	}
-	groupRef := change.Spec.GroupRef
+
 	if groupRef.Name == "" || groupRef.Namespace == "" || groupRef.UID == "" || groupRef.Cluster == "" {
 		return fmt.Errorf("the change names no complete resource group reference for binding writeback")
 	}

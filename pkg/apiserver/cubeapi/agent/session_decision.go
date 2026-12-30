@@ -30,8 +30,6 @@ SOFTWARE.
 package agent
 
 import (
-	"context"
-	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -41,65 +39,8 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/permission"
 )
 
-// sessionUsesApprovalModel reports whether a session carries any of the
-// three-level model's fields. A session written before the model existed carries
-// none of them; it is still subject to the administrator guardrails and the
-// platform default, and it has no permissive shortcut of its own.
-func sessionUsesApprovalModel(session *appv1.AgentSession) bool {
-	if session == nil {
-		return false
-	}
-	return session.Spec.Permissions != nil ||
-		session.Spec.Scope != nil ||
-		session.Spec.Selection != nil ||
-		len(session.Spec.Capabilities) > 0 ||
-		session.Spec.Approval != nil
-}
-
-// directWriteDecision applies the one approval predicate shared by the direct
-// writers and the modification-request submissions. It never executes; it
-// only reports whether every impact may proceed now. A nil decision is never
-// permissive.
-func directWriteDecision(ctx context.Context, session *appv1.AgentSession, impacts ...ModificationImpact) (bool, string, error) {
-	decision, err := directWriteApproval(ctx, session, impacts...)
-	if err != nil {
-		return false, "", err
-	}
-	if decision == nil {
-		return false, "the write's approval could not be resolved", nil
-	}
-	if decision.Allowed() {
-		return true, "", nil
-	}
-	reason := decision.Reason
-	if reason == "" {
-		switch decision.Action {
-		case appv1.ApprovalActionManual:
-			reason = "this write requires a person's approval before it may execute"
-		case appv1.ApprovalActionChangeRequest:
-			reason = "this write requires a change request before it may execute"
-		case appv1.ApprovalActionDeny:
-			reason = "this write is forbidden"
-		default:
-			reason = "this write is not approved for direct execution"
-		}
-	}
-	return false, reason, nil
-}
-
-// directWriteApproval returns the approval decision itself, for a caller that
-// must report which flow an operation belongs in. Every session goes through
-// the shared predicate: a session without a three-level policy still has the
-// administrator guardrails and the platform default, whose answer is Manual.
-func directWriteApproval(ctx context.Context, session *appv1.AgentSession, impacts ...ModificationImpact) (*SessionModificationDecision, error) {
-	if session == nil {
-		return nil, fmt.Errorf("no session was given")
-	}
-	return DecideSessionModification(ctx, session, impacts...)
-}
-
 // directImpact builds the approval impact of a direct operation on one object.
-func directImpact(cluster, operation string, tool appv1.ToolName, target permission.Target, object *unstructured.Unstructured, exists, incomplete bool) ModificationImpact {
+func directImpact(cluster, operation string, tool appv1.ToolName, target permission.Target, object *unstructured.Unstructured) ModificationImpact {
 	return ModificationImpact{
 		Operation:  appv1.ApprovalOperation(operation),
 		Tool:       tool,
@@ -109,26 +50,8 @@ func directImpact(cluster, operation string, tool appv1.ToolName, target permiss
 		Namespace:  target.Namespace,
 		Name:       target.Name,
 		UID:        target.UID,
-		Exists:     exists,
-		Incomplete: incomplete,
+		Exists:     true,
 		Object:     object,
-	}
-}
-
-// approvalOutcome maps the shared approval action to the unified decision
-// outcome a preview or a simulation answers with.
-func approvalOutcome(action appv1.ApprovalAction) permission.Outcome {
-	switch action {
-	case appv1.ApprovalActionAuto:
-		return permission.OutcomeAllowed
-	case appv1.ApprovalActionManual:
-		return permission.OutcomeApprovalRequired
-	case appv1.ApprovalActionChangeRequest:
-		return permission.OutcomeChangeRequired
-	case appv1.ApprovalActionDeny:
-		return permission.OutcomeDenied
-	default:
-		return permission.OutcomeDenied
 	}
 }
 

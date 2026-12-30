@@ -51,9 +51,10 @@ func TestSessionPermissionOperationResolvesApplyAndRequestTools(t *testing.T) {
 		{appv1.ToolRequestCreateDeployment, false, string(appv1.ApprovalOperationCreate)},
 	}
 	for _, tc := range cases {
-		got, ok := SessionPermissionOperation(tc.tool, tc.exists)
+		op, ok := ApprovalOperationForTool(tc.tool)
+		got := string(ResolveApplyOperation(op, tc.exists))
 		if !ok || got != tc.want {
-			t.Errorf("SessionPermissionOperation(%q, %v) = %q, %v; want %q", tc.tool, tc.exists, got, ok, tc.want)
+			t.Errorf("resolved operation for (%q, %v) = %q, %v; want %q", tc.tool, tc.exists, got, ok, tc.want)
 		}
 	}
 }

@@ -205,10 +205,16 @@ func PreviewTools(record *appv1.AgentSession, group *appv1.ResourceGroup, config
 		tools = EnvironmentToolsForSession(record, group)
 	}
 	for _, t := range tools {
+		if record.WantsSandbox() {
+			continue
+		}
 		out = append(out, t.Name)
 	}
 	for _, t := range Catalogue() {
 		if scope.IsEnvironmentTool(t.Name) {
+			continue
+		}
+		if record.WantsSandbox() && !SandboxToolAllowed(appv1.ToolName(t.Name), record.Spec.Selection != nil && record.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit) {
 			continue
 		}
 		if s.authorizeToolPermission(t) == nil && s.authorizeGrant(t) == nil {
@@ -218,9 +224,21 @@ func PreviewTools(record *appv1.AgentSession, group *appv1.ResourceGroup, config
 	return out
 }
 
+// SandboxToolAllowed applies equally to discovery and the authenticated API.
+func SandboxToolAllowed(name appv1.ToolName, selected bool) bool {
+	switch name {
+	case appv1.ToolDescribeGroup, appv1.ToolGetRequest, appv1.ToolAwaitRequest, appv1.ToolListRequests, appv1.ToolCancelRequest,
+		appv1.ToolValidateChange, appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest, appv1.ToolDestroySandbox, appv1.ToolProposeChange:
+		return true
+	case appv1.ToolListGroupResources, appv1.ToolGetResource, appv1.ToolListResources, appv1.ToolGetEvents, appv1.ToolGetLogs, appv1.ToolRenderMember:
+		return selected
+	}
+	return false
+}
+
 func (s Session) authorizeGrant(tool Tool) error {
 	name := appv1.ToolName(tool.Name)
-	needsSandbox := tool.Tier == TierSandboxWrite || name == appv1.ToolValidateChange ||
+	needsSandbox := name == appv1.ToolProposeChange || tool.Tier == TierSandboxWrite || name == appv1.ToolValidateChange ||
 		(name == appv1.ToolRequestDeleteWorkload && !s.Scoped)
 	switch {
 	case (s.HasVerificationTool() || appv1.IsVerificationTool(appv1.ToolName(tool.Name))) && (!s.VerificationSession() || !appv1.IsVerificationTool(appv1.ToolName(tool.Name))):

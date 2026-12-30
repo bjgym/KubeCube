@@ -38,6 +38,7 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
+	"github.com/kubecube-io/kubecube/pkg/modification"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
@@ -794,7 +795,7 @@ func EnvironmentToolsForSession(session *appv1.AgentSession, group *appv1.Resour
 			continue
 		}
 		capability, ok := EnvironmentCapabilityForTool(tool.Name)
-		if !ok || !sessionAllowsEnvironmentTool(session, tool.Name) {
+		if !ok {
 			continue
 		}
 		if group == nil && capability == appv1.EnvironmentCapabilityVerifyReadonlySource || group != nil && !allowed[capability] {
@@ -831,6 +832,9 @@ func environmentOperationLimitOutcome(group *appv1.ResourceGroup, tool string) (
 		return scope.OutcomeAllowed, ""
 	}
 	operation, ok := scope.ApprovalOperationForEnvironmentCapability(capability)
+	if !ok && modification.IsDirectTool(appv1.ToolName(tool)) {
+		operation, ok = appv1.ApprovalOperationUpdate, true
+	}
 	if !ok {
 		return scope.OutcomeAllowed, ""
 	}

@@ -426,7 +426,7 @@ func errorResult(err error) map[string]interface{} {
 	payload := map[string]interface{}{"code": code, "message": message}
 	switch code {
 	case http.StatusForbidden:
-		payload["nextStep"] = "Check selected tools, scope and capabilities in the session wizard. Direct changes also require the matching direct execution grant. A request tool submits for policy review."
+		payload["nextStep"] = "Check selected tools, scope and capabilities in the session wizard. Check the target operation in session permissions. Pod exec requires a direct execution grant. A request tool submits for policy review."
 	case http.StatusTooManyRequests:
 		payload["nextStep"] = "Wait retryAfterSeconds when provided, release any concurrent await, then retry with the original idempotency key."
 	case http.StatusUnauthorized:

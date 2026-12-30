@@ -288,7 +288,7 @@ func Catalogue() []Tool {
 			Name:        "resource_apply",
 			Class:       ClassOperation,
 			Tier:        TierOperation,
-			Description: "Apply one object with server-side apply. This is a direct operation: it needs an authorization naming the apply operation on the target and the direct execution mode.",
+			Description: "Create or update one object using the corresponding session permission and approval policy.",
 			InputSchema: schema(map[string]interface{}{
 				"namespace":  stringProp("Namespace of the object."),
 				"apiVersion": stringProp("API version of the object, for example apps/v1 or example.com/v1."),
@@ -301,7 +301,7 @@ func Catalogue() []Tool {
 			Name:        "resource_delete",
 			Class:       ClassOperation,
 			Tier:        TierOperation,
-			Description: "Delete one object. This is a direct operation: it needs an authorization naming the delete operation on the target and the direct execution mode.",
+			Description: "Delete one object using the session delete permission and approval policy.",
 			InputSchema: schema(map[string]interface{}{
 				"namespace":  stringProp("Namespace of the object."),
 				"apiVersion": stringProp("API version of the object."),
@@ -365,24 +365,12 @@ func Catalogue() []Tool {
 			Name:        "propose_change",
 			Class:       ClassSubmit,
 			Tier:        TierSubmit,
-			Description: "Hand a validated change to a human. The platform never lands it itself. Sandbox requires changeSet. Helm, Session and Manual require complete targets and validation evidence. Check the receipt before external execution.",
+			Description: "Submit a verified sandbox change set for final approval.",
 			InputSchema: schema(map[string]interface{}{
-				"summary":   stringProp("What the change does, for the person reviewing it."),
-				"changeSet": stringProp("The sandbox change set the evidence was gathered for, as returned by sandbox_apply. Sandbox proposals need it; non-sandbox proposals use targets and evidence instead."),
-				"idempotencyKey": stringProp(
-					"The caller's key for this submission, so a retry is answered with the same request."),
-				"source": map[string]interface{}{
-					"type":        "string",
-					"description": "Where the change comes from: Sandbox, Helm, Session or Manual. An omitted source is inferred by the platform from changeSet and evidence.",
-					"enum":        []string{"Sandbox", "Helm", "Session", "Manual"},
-				},
-				"targets": map[string]interface{}{
-					"type":        "array",
-					"description": "The complete object set a non-sandbox change touches.",
-					"items":       changeTargetSchema(),
-				},
-				"evidence": evidenceSchema(),
-			}, []string{"summary", "idempotencyKey"}),
+				"summary":        stringProp("Summary for the reviewer."),
+				"changeSet":      stringProp("Validated sandbox change set."),
+				"idempotencyKey": stringProp("Stable submission key."),
+			}, []string{"summary", "changeSet", "idempotencyKey"}),
 		},
 		{
 			Name:        "request_scale_workload",

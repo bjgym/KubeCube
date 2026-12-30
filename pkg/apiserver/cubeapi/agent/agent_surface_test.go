@@ -378,28 +378,13 @@ func TestAgentSurfaceDescribesGroupCarriesConditions(t *testing.T) {
 // The chart-version tool answers what this platform can know rather than
 // inventing repository data: no versions, an empty installed list, and a note
 // saying why.
-func TestAgentSurfaceListChartVersionsAnswersWithoutARepository(t *testing.T) {
+func TestAgentSurfaceListChartVersionsRequiresProject(t *testing.T) {
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	router := newSurfaceRouter(readySession(), stubResolver{decision: permission.Decision{Allowed: true}})
 
 	recorder := perform(router, http.MethodGet, agentapi.Prefix+"/charts/foo/versions", "", nil)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("GET chart versions = %d, want 200: %s", recorder.Code, recorder.Body.String())
-	}
-	var answer struct {
-		Chart    string   `json:"chart"`
-		Versions []string `json:"versions"`
-		Notes    []string `json:"notes"`
-	}
-	decodeInto(t, recorder, &answer)
-	if answer.Chart != "foo" {
-		t.Errorf("the answer names the chart %q, want foo", answer.Chart)
-	}
-	if len(answer.Versions) != 0 {
-		t.Errorf("the answer invented versions %v", answer.Versions)
-	}
-	if len(answer.Notes) == 0 {
-		t.Error("the answer does not say why it has no versions")
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("chart catalog without project scope = %d", recorder.Code)
 	}
 }
 
