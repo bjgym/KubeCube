@@ -31,6 +31,7 @@ package agent
 
 import (
 	"context"
+	replica "github.com/kubecube-io/kubecube/pkg/sandbox"
 	"slices"
 	"sort"
 	"strings"
@@ -125,6 +126,7 @@ type effectiveGroupPolicy struct {
 // the handlers use, so a preview cannot promise something an execution will
 // refuse.
 type effectivePermissionsView struct {
+	Replicas                []replica.Replica             `json:"replicas,omitempty"`
 	Preview                 bool                          `json:"preview,omitempty"`
 	Session                 sessionSummary                `json:"session"`
 	Scope                   *appv1.SessionScope           `json:"scope,omitempty"`
@@ -229,7 +231,7 @@ func computeEffectivePermissions(
 		tools := session.Spec.Tools
 		session.Spec.Tools = nil
 		for _, t := range tools {
-			if mcp.SandboxToolAllowed(t, session.Spec.Selection != nil && session.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit) {
+			if mcp.SandboxToolAllowed(t, mcp.SandboxExternalRead(&session.Spec)) {
 				session.Spec.Tools = append(session.Spec.Tools, t)
 			}
 		}
@@ -300,6 +302,9 @@ func computeEffectivePermissions(
 			ResourceVersion: object.GetResourceVersion(),
 			Labels:          object.GetLabels(),
 			Annotations:     object.GetAnnotations(),
+		}
+		if session.WantsSandbox() && !selectedExternal(session, target) {
+			continue
 		}
 		view.evaluatedTargets[previewTargetKey(target)] = target
 		decisions := make([]effectiveOperationDecision, 0, len(operations))
@@ -490,7 +495,7 @@ func (view *effectivePermissionsView) previewOperations(ctx context.Context, s *
 			}
 		}
 		read := permission.IsReadOperation(appv1.PermissionOperation(raw))
-		if s.WantsSandbox() && (!read || s.Spec.Selection == nil || s.Spec.Selection.Mode != appv1.SessionSelectionModeExplicit) {
+		if s.WantsSandbox() && (!read || !mcp.SandboxExternalRead(&s.Spec)) {
 			return
 		}
 		var requestTools []appv1.ToolName

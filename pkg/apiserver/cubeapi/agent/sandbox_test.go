@@ -488,6 +488,10 @@ func TestSmokeTestAnswersWithAReceipt(t *testing.T) {
 	if err := member.Get(context.Background(), types.NamespacedName{Namespace: testSandboxNamespace, Name: jobName}, job); err != nil {
 		t.Fatalf("the smoke test job %q was not created: %v", jobName, err)
 	}
+	sc := job.Spec.Template.Spec.SecurityContext
+	if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser == nil || *sc.RunAsUser <= 0 || sc.RunAsGroup == nil || *sc.RunAsGroup <= 0 {
+		t.Fatal("smoke jobs must run as an explicit non-root user and group")
+	}
 
 	stored := &appv1.AgentSession{}
 	if err := clientOfPivot().Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: "sess-1"}, stored); err != nil {

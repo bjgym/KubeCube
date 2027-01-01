@@ -178,7 +178,8 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 		return ctrl.Result{}, r.expire(ctx, session)
 	}
 	if session.Status.SandboxExpiresAt != nil && !now.Before(session.Status.SandboxExpiresAt.Time) {
-		return r.expireSandbox(ctx, session, now)
+		session.Status.ExpiresAt = session.Status.SandboxExpiresAt
+		return ctrl.Result{}, r.expire(ctx, session)
 	}
 
 	// A namespace-grain session may only be a readonly one carrying the grain
@@ -197,8 +198,7 @@ func (r *Reconciler) observe(ctx context.Context, session *appv1.AgentSession) (
 	return r.makeReady(ctx, session, now)
 }
 
-// makeReady records the deadline for a readonly session or a session whose
-// sandbox has already ended.
+// makeReady records the deadline for an ordinary session.
 func (r *Reconciler) makeReady(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
 	scope, _ := session.EffectiveScope()
 	var group *appv1.ResourceGroup
@@ -524,50 +524,6 @@ func (r *Reconciler) holdScopeUnsupported(ctx context.Context, session *appv1.Ag
 	return ctrl.Result{}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
 }
 
-// expireSandbox destroys the sandbox at its own TTL and leaves the session
-// usable for reads until the session's independent expiry. The past
-// SandboxExpiresAt stays recorded so the next reconcile does not recreate it.
-func (r *Reconciler) expireSandbox(ctx context.Context, session *appv1.AgentSession, now time.Time) (ctrl.Result, error) {
-	status := session.Status
-	if status.SandboxNamespace != "" {
-		if err := r.destroySandbox(ctx, session); err != nil {
-			return ctrl.Result{}, err
-		}
-		status.SandboxNamespace = ""
-		status.SandboxNamespaceUID = ""
-		message := "the sandbox reached its own TTL; the session remains usable for reads until its separate expiry"
-		if status.SandboxExpiresAt != nil && status.ExpiresAt != nil {
-			message = fmt.Sprintf("the sandbox reached its expiry at %s; the session remains usable for reads until %s",
-				status.SandboxExpiresAt.UTC().Format(time.RFC3339), status.ExpiresAt.UTC().Format(time.RFC3339))
-		}
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-			Type:               SandboxExpiredCondition,
-			Status:             metav1.ConditionTrue,
-			Reason:             "SandboxTTLReached",
-			Message:            message,
-			ObservedGeneration: session.Generation,
-		})
-		status.ObservedGeneration = session.Generation
-	}
-	if status.Phase == appv1.SessionPhaseReady {
-		session.Status = status
-		return r.makeReady(ctx, session, now)
-	}
-	if session.Status.SandboxNamespace != "" {
-		if err := r.writeStatus(ctx, client.ObjectKeyFromObject(session), status); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if status.ExpiresAt != nil {
-		requeue := time.Until(status.ExpiresAt.Time)
-		if requeue < 0 {
-			requeue = 0
-		}
-		return ctrl.Result{RequeueAfter: requeue}, nil
-	}
-	return ctrl.Result{}, nil
-}
-
 func (r *Reconciler) writeStatus(ctx context.Context, key types.NamespacedName, status appv1.AgentSessionStatus) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		session := &appv1.AgentSession{}
@@ -646,7 +602,7 @@ func (r *Reconciler) permanentSessionsForGroup(ctx context.Context, group client
 func SetupWithManager(mgr ctrl.Manager, _ *options.Options) error {
 	r := &Reconciler{
 		Client:  mgr.GetClient(),
-		Sandbox: setupSandboxCluster(),
+		Sandbox: NewSandboxCluster(),
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).

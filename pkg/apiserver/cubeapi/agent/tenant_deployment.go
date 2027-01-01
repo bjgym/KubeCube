@@ -46,21 +46,11 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
-// modificationRequestSession reports whether a session may submit a
-// modification request. A sandbox session keeps that path; a non-sandbox
-// session must carry an explicit scope and the Kubernetes capability. A legacy
-// session without a scope keeps its old restriction and is never promoted.
+// Only ordinary scoped sessions can request a production modification.
+// Recheck at execution so a pending legacy request cannot bypass isolation.
 func modificationRequestSession(s *appv1.AgentSession) bool {
-	if s == nil {
-		return false
-	}
-	if s.WantsSandbox() {
-		return true
-	}
-	if s.Spec.Scope == nil {
-		return false
-	}
-	return sessionHasCapability(s.Spec.Capabilities, permscope.CapabilityKubernetes)
+	return s != nil && !s.WantsSandbox() && s.Spec.Scope != nil &&
+		sessionHasCapability(s.Spec.Capabilities, permscope.CapabilityKubernetes)
 }
 
 // checkModificationTargetScope rechecks the live target cluster and, for a

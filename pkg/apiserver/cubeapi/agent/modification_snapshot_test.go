@@ -435,7 +435,7 @@ func TestModificationSnapshotsForAllFourTools(t *testing.T) {
 }
 
 func TestModificationOversizedSnapshotIsOmittedWithoutFailingSubmission(t *testing.T) {
-	big := modTestDeploymentIn(modTestNamespace, "big", 2)
+	big := modTestGroupMemberDeployment(modTestNamespace, "big", 2, "big-uid")
 	big.Annotations = map[string]string{"huge": strings.Repeat("x", modification.MaxSnapshotBytes+4096)}
 	_, session := modTestPlatform(t, appv1.EnvironmentDev, nil, []client.Object{big})
 	allowModificationReads(t, "alice")

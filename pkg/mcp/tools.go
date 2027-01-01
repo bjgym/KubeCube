@@ -270,10 +270,14 @@ func Catalogue() []Tool {
 			Name:        "validate_change",
 			Class:       ClassResource,
 			Tier:        TierPropose,
-			Description: "Validate manifests in this session's live sandbox with a server-side dry run, policy check, quota estimate and diff.",
+			Description: "Inspect sandbox resources and formal changes with {}, or validate the exact smoke-tested selection for submission. Manifest dry runs alone do not authorize submission.",
 			InputSchema: schema(map[string]interface{}{
-				"manifests": arrayProp("The manifests to validate, as YAML documents."),
-			}, []string{"manifests"}),
+				"manifests": arrayProp("Manifests for a dry run only."),
+				"pod":       stringProp("Inspect recent logs of this sandbox pod. Use the current pod UID from the workspace."),
+				"uid":       stringProp("Pod UID required when reading sandbox logs."),
+				"container": stringProp("Container name for sandbox logs."),
+				"selection": arrayProp("Omit to inspect replicas and changes. After run_smoke_test, pass the exact same Kind/name keys to obtain the verified changeSet for propose_change."),
+			}, nil),
 		},
 		{
 			Name:        "list_chart_versions",
@@ -331,7 +335,9 @@ func Catalogue() []Tool {
 			Description: "Apply manifests into this session's sandbox. It never reaches a production group.",
 			InputSchema: schema(map[string]interface{}{
 				"manifests": arrayProp("The manifests to apply, as YAML documents."),
-			}, []string{"manifests"}),
+				"remove":    stringProp("Delete only this sandbox business object by Kind/name, instead of applying manifests."),
+				"uid":       stringProp("Current UID required with remove."),
+			}, nil),
 		},
 		{
 			Name:        "sandbox_rollback",
@@ -348,8 +354,9 @@ func Catalogue() []Tool {
 			Tier:        TierSandboxWrite,
 			Description: "Run a command in the sandbox as a Job and answer with a receipt for its result.",
 			InputSchema: schema(map[string]interface{}{
-				"image":   stringProp("Image to run the command in."),
-				"command": arrayProp("Command to run."),
+				"image":     stringProp("Image to run the command in."),
+				"selection": arrayProp("Explicit Kind/name keys from validate_change for this smoke test."),
+				"command":   arrayProp("Command to run."),
 				"idempotencyKey": stringProp(
 					"The caller's key for this submission, so a retry is answered with the same smoke test."),
 			}, []string{"command", "idempotencyKey"}),

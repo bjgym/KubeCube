@@ -158,6 +158,8 @@ func (h *Handler) AddApisTo(root *gin.Engine) {
 	r.POST("/agentsessions", h.createAgentSession)
 	r.POST("/agentsessions/preview", h.previewAgentSession)
 	r.PATCH("/agentsessions/:namespace/:name", h.patchAgentSession)
+	r.GET("/agentsessions/:namespace/:name/sandbox", h.sandboxConsole)
+	r.POST("/agentsessions/:namespace/:name/sandbox/:action", h.sandboxConsole)
 	r.GET("/agentsessions/:namespace/:name/effective-permissions", h.effectiveSessionPermissions)
 
 	// The authorization and approval family shares one route table. Permission

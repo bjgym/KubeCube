@@ -96,6 +96,18 @@ func (h *Handler) patchAgentSession(c *gin.Context) {
 		return
 	}
 
+	if session.WantsSandbox() != patched.WantsSandbox() {
+		fail(c, http.StatusConflict, "rebuild the session to change sandbox isolation")
+		return
+	}
+	if session.WantsSandbox() && user != session.Spec.Owner.User {
+		fail(c, http.StatusForbidden, "only the owner can edit sandbox access")
+		return
+	}
+	if err := mcp.ConfigureSandbox(&patched.Spec); err != nil {
+		fail(c, http.StatusBadRequest, "%s", err.Error())
+		return
+	}
 	if err := checkSessionPatchImmutability(session, patched); err != nil {
 		fail(c, http.StatusConflict, "%s", err.Error())
 		return

@@ -196,6 +196,10 @@ func sandboxTargetOf(c *gin.Context, tool appv1.ToolName) (*sandboxTarget, bool)
 		return nil, false
 	}
 
+	if session.Annotations[sandbox.ReplicaSelection] != "" && !sandbox.IsolationAvailable(cluster) {
+		fail(c, 403, "sandbox isolation unavailable")
+		return nil, false
+	}
 	subject, err := sandboxClientOf(cluster, owner, sessionUID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "%s", err.Error())
@@ -221,7 +225,7 @@ func sandboxTargetOf(c *gin.Context, tool appv1.ToolName) (*sandboxTarget, bool)
 			namespace, live.UID, session.Status.SandboxNamespaceUID)
 		return nil, false
 	}
-	if live.Labels[resourcegroup.SandboxLabel] != sessionUID {
+	if live.DeletionTimestamp != nil || live.Labels[resourcegroup.SandboxLabel] != sessionUID {
 		fail(c, http.StatusConflict, "the namespace %q is not this session's sandbox", namespace)
 		return nil, false
 	}
@@ -254,6 +258,11 @@ func sandboxToolListed(session appv1.AgentSession, tool appv1.ToolName) bool {
 
 // sandboxRequestBody is what the three manifest tools accept.
 type sandboxRequestBody struct {
+	Pod       string   `json:"pod,omitempty"`
+	Container string   `json:"container,omitempty"`
+	Remove    string   `json:"remove,omitempty"`
+	UID       string   `json:"uid,omitempty"`
+	Selection []string `json:"selection,omitempty"`
 	// Manifests are YAML or JSON documents. A tool may send them instead of
 	// naming a recorded change set.
 	Manifests []string `json:"manifests,omitempty"`
@@ -279,6 +288,14 @@ func validateSandboxChange(c *gin.Context) {
 	var body sandboxRequestBody
 	if err := decodeBody(c, &body); err != nil {
 		fail(c, http.StatusBadRequest, "the request could not be read: %s", err.Error())
+		return
+	}
+	if target.session.Annotations[sandbox.ReplicaSelection] != "" && len(body.Manifests) == 0 {
+		if body.Pod != "" || body.UID != "" || body.Container != "" {
+			readSandboxLogs(c, target, body)
+			return
+		}
+		validateBusinessChanges(c, target, body.Selection)
 		return
 	}
 	if body.ChangeSet == "" && len(body.Manifests) == 0 {
@@ -330,6 +347,9 @@ func validateSandboxChange(c *gin.Context) {
 		}
 	}
 
+	if target.session.Annotations[sandbox.ReplicaSelection] != "" && !policyAllows(c, target, objects) {
+		return
+	}
 	writer := sandboxWriterFor(target.client, sandboxPolicy(target.namespace, target.kinds))
 
 	policyResult := appv1.EvidencePassed
@@ -356,6 +376,10 @@ func validateSandboxChange(c *gin.Context) {
 		ValidatedAt: &metav1.Time{Time: time.Now().UTC()},
 	}
 
+	if target.session.Annotations[sandbox.ReplicaSelection] != "" {
+		record = nil
+		evidence.SmokeTest = appv1.EvidenceNotRun
+	}
 	if record != nil {
 		if err := recordEvidence(c.Request.Context(), target.client, record, evidence); err != nil {
 			fail(c, http.StatusInternalServerError, "recording the evidence: %s", err.Error())
@@ -390,6 +414,14 @@ func applySandboxChangeSet(c *gin.Context) {
 	var body sandboxRequestBody
 	if err := decodeBody(c, &body); err != nil {
 		fail(c, http.StatusBadRequest, "the request could not be read: %s", err.Error())
+		return
+	}
+	if body.Remove != "" || body.UID != "" {
+		if body.UID == "" || body.Remove == "" || len(body.Manifests) != 0 || target.session.Annotations[sandbox.ReplicaSelection] == "" {
+			fail(c, 400, "remove requires Kind/name and uid only")
+			return
+		}
+		removeSandboxResource(c, target, body)
 		return
 	}
 	if len(body.Manifests) == 0 {
@@ -524,6 +556,12 @@ func applyRecorded(c *gin.Context, target *sandboxTarget, objects []unstructured
 // is recorded: a refusal that changes nothing is cheaper to reason about than a
 // change set that exists because something was refused.
 func policyAllows(c *gin.Context, target *sandboxTarget, objects []unstructured.Unstructured) bool {
+	for i := range objects {
+		if err := sandbox.CheckBusiness(&objects[i], target.namespace); err != nil {
+			fail(c, http.StatusForbidden, "%s", err.Error())
+			return false
+		}
+	}
 	violations := sandboxPolicy(target.namespace, target.kinds).Check(objects)
 	if len(violations) == 0 {
 		return true
@@ -542,6 +580,13 @@ func policyAllows(c *gin.Context, target *sandboxTarget, objects []unstructured.
 func lockSandbox(c *gin.Context, target *sandboxTarget) (*sandboxLock, bool) {
 	lock, err := acquireSandboxLock(c.Request.Context(), target.client, target.namespace, string(target.session.UID))
 	if err == nil {
+		if target.session.Annotations[sandbox.ReplicaSelection] != "" {
+			if err := checkSandboxWriter(c, target); err != nil {
+				releaseSandboxLock(c, lock)
+				fail(c, 409, "%s", err.Error())
+				return nil, false
+			}
+		}
 		return lock, true
 	}
 	if err != errSandboxLocked {
@@ -858,19 +903,7 @@ func sandboxPolicy(namespace string, kinds permission.KindPolicy) sandbox.Policy
 
 // allowedRegistries reads the registry allowlist the deployment was configured
 // with.
-func allowedRegistries() []string {
-	raw := os.Getenv("MCP_SANDBOX_ALLOWED_REGISTRIES")
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	registries := make([]string, 0, 4)
-	for _, registry := range strings.Split(raw, ",") {
-		if trimmed := strings.TrimSpace(registry); trimmed != "" {
-			registries = append(registries, trimmed)
-		}
-	}
-	return registries
-}
+func allowedRegistries() []string { return sandbox.Registries() }
 
 // violationStrings renders policy violations for a response.
 func violationStrings(violations []sandbox.Violation) []string {
@@ -1010,6 +1043,7 @@ func runSandboxSmokeTest(c *gin.Context) {
 	}
 
 	var body struct {
+		Selection      []string `json:"selection,omitempty"`
 		Image          string   `json:"image,omitempty"`
 		Command        []string `json:"command"`
 		Container      string   `json:"container,omitempty"`
@@ -1051,6 +1085,51 @@ func runSandboxSmokeTest(c *gin.Context) {
 		return
 	}
 
+	var proof *validationRecord
+	if target.session.Annotations[sandbox.ReplicaSelection] != "" {
+		lock, ok := lockSandbox(c, target)
+		if !ok {
+			return
+		}
+		defer releaseSandboxLock(c, lock)
+		w, err := workspace(c.Request.Context(), target)
+		if err != nil {
+			fail(c, 409, "%s", err.Error())
+			return
+		}
+		if len(body.Selection) > 0 {
+			_, digest, err := w.Select(body.Selection)
+			if err != nil {
+				fail(c, 409, "%s", err.Error())
+				return
+			}
+			proof = &validationRecord{Keys: body.Selection, Digest: digest, CommandDigest: commandDigest, Job: jobName, Image: body.Image}
+		}
+		existing := &batchv1.Job{}
+		if err := target.platform.Get(c.Request.Context(), clientKey(target.namespace, jobName), existing); err == nil {
+			digest := ""
+			if proof != nil {
+				digest = proof.Digest
+			}
+			if existing.Annotations["kubecube.io/command-digest"] != commandDigest || existing.Annotations["kubecube.io/validated-digest"] != digest || existing.Labels[constants.LabelSessionUID] != string(target.session.UID) {
+				fail(c, 409, "smoke test key already used with different arguments")
+				return
+			}
+			// A replay never restores an expired proof or clears a newer one.
+			answer := receiptBody(smokeReceipt(target.session, requestName, "Pending"))
+			answer["jobName"] = jobName
+			succeedAccepted(c, answer)
+			return
+		} else if !apierrors.IsNotFound(err) {
+			fail(c, 409, "checking smoke test key: %s", err)
+			return
+		}
+		if err := saveProof(c.Request.Context(), target, &validationRecord{}); err != nil {
+			fail(c, 500, "%s", err.Error())
+			return
+		}
+	}
+	off, on := false, true
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      jobName,
@@ -1073,17 +1152,25 @@ func runSandboxSmokeTest(c *gin.Context) {
 					constants.LabelSessionUID: string(target.session.UID),
 				}},
 				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
+					AutomountServiceAccountToken: &off, EnableServiceLinks: &off,
+					// The default BusyBox image has no non-root USER. Give the
+					// smoke process a numeric identity under restricted Pod Security.
+					SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: &on, RunAsUser: int64Ptr(65532), RunAsGroup: int64Ptr(65532), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
+					RestartPolicy:   corev1.RestartPolicyNever,
 					Containers: []corev1.Container{{
-						Name:    "smoke",
-						Image:   body.Image,
-						Command: body.Command,
+						SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: &off, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
+						Name:            "smoke",
+						Image:           body.Image,
+						Command:         body.Command,
 					}},
 				},
 			},
 		},
 	}
 
+	if proof != nil {
+		job.Annotations["kubecube.io/validated-digest"] = proof.Digest
+	}
 	if err := target.client.Create(c.Request.Context(), job); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			fail(c, http.StatusInternalServerError, "creating the smoke test job: %s", err.Error())
@@ -1092,6 +1179,10 @@ func runSandboxSmokeTest(c *gin.Context) {
 		existing := &batchv1.Job{}
 		if err := target.client.Get(c.Request.Context(), types.NamespacedName{Namespace: target.namespace, Name: jobName}, existing); err != nil {
 			fail(c, http.StatusInternalServerError, "reading the existing smoke test job: %s", err.Error())
+			return
+		}
+		if proof != nil {
+			fail(c, 409, "start a fresh smoke test with a new key")
 			return
 		}
 		if !agentapi.SameSubmission(existing.Annotations["kubecube.io/command-digest"], commandDigest) {
@@ -1112,6 +1203,13 @@ func runSandboxSmokeTest(c *gin.Context) {
 		}
 	}
 
+	if proof != nil {
+		proof.UID = string(job.UID)
+		if err := saveProof(c.Request.Context(), target, proof); err != nil {
+			fail(c, 500, "%s", err.Error())
+			return
+		}
+	}
 	answer := receiptBody(smokeReceipt(target.session, requestName, "Pending"))
 	answer["jobName"] = jobName
 	succeedAccepted(c, answer)
@@ -1199,11 +1297,7 @@ func destroySandbox(c *gin.Context) {
 	}
 	defer releaseSandboxLock(c, lock)
 
-	if err := target.platform.Delete(c.Request.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: target.namespace}}); err != nil && !apierrors.IsNotFound(err) {
-		fail(c, http.StatusInternalServerError, "deleting the sandbox: %s", err.Error())
-		return
-	}
-
+	// The controller retries namespace cleanup after the token has been retired.
 	status := target.session.Status
 	status.Phase = appv1.SessionPhaseExpired
 	status.TokenJTI = ""
@@ -1219,6 +1313,11 @@ func destroySandbox(c *gin.Context) {
 		return
 	}
 
+	uid := types.UID(target.uid)
+	if err := target.platform.Delete(c.Request.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: target.namespace}}, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+		succeedAccepted(c, gin.H{"phase": appv1.SessionPhaseExpired, "message": "the session ended; cleanup will be retried"})
+		return
+	}
 	succeed(c, gin.H{
 		"phase":     appv1.SessionPhaseExpired,
 		"namespace": target.namespace,
@@ -1237,6 +1336,9 @@ func writeSessionStatus(ctx context.Context, session appv1.AgentSession, status 
 		key := types.NamespacedName{Namespace: session.Namespace, Name: session.Name}
 		if err := pivotClient.Direct().Get(ctx, key, current); err != nil {
 			return err
+		}
+		if current.UID != session.UID || current.Status.Phase != appv1.SessionPhaseReady {
+			return fmt.Errorf("session identity or phase changed")
 		}
 		current.Status = status
 		return pivotClient.Direct().Status().Update(ctx, current)

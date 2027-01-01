@@ -40,6 +40,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	replica "github.com/kubecube-io/kubecube/pkg/sandbox"
 	"net/http"
 	"reflect"
 
@@ -116,6 +117,14 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 
 	case KindAgentSession:
 		return decodeAndValidate(req, v.decoder, func() *appv1.AgentSession { return &appv1.AgentSession{} }, func(object *appv1.AgentSession) error {
+			if req.Operation == admissionv1.Create {
+				if object.WantsSandbox() && object.Annotations[replica.ReplicaSelection] == "" {
+					return fmt.Errorf("sandbox creation needs a replica selection")
+				}
+				if err := validateSandboxGrant(object); err != nil {
+					return err
+				}
+			}
 			return ValidateAgentSession(ctx, v.Client, object)
 		}, func(old, current *appv1.AgentSession) error {
 			return ValidateAgentSessionUpdate(ctx, v.Client, old, current)
@@ -142,6 +151,14 @@ func (v *Validator) Handle(ctx context.Context, req admission.Request) admission
 			// phase transition.
 			if req.Operation == admissionv1.Update {
 				return validateChangeRequest(object)
+			}
+			if object.Spec.Source == appv1.ChangeSourceSandbox || object.Spec.Source == "" {
+				if !replica.IsSealed(object) {
+					return fmt.Errorf("a new sandbox change requires sealed content")
+				}
+				if _, err := replica.ReadSnapshot(ctx, v.Client, object); err != nil {
+					return err
+				}
 			}
 			return ValidateChangeRequest(object)
 		}, func(old, current *appv1.ChangeRequest) error {
@@ -420,11 +437,22 @@ func ValidateAgentSession(ctx context.Context, client client.Client, session *ap
 
 // ValidateAgentSessionUpdate keeps the two facts that must not move.
 func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, current *appv1.AgentSession) error {
+	if !reflect.DeepEqual(old.Spec, current.Spec) {
+		if err := validateSandboxGrant(current); err != nil {
+			return err
+		}
+	}
 	if !reflect.DeepEqual(old.Spec.AgentEnvGateway, current.Spec.AgentEnvGateway) {
 		return fmt.Errorf("rebuild the session to change AgentEnv gateway access")
 	}
 	if err := mcp.ValidateGatewaySpec(&current.Spec); err != nil {
 		return err
+	}
+	if old.Annotations[replica.ReplicaSelection] != current.Annotations[replica.ReplicaSelection] {
+		return fmt.Errorf("the replica selection is fixed at creation")
+	}
+	if old.WantsSandbox() != current.WantsSandbox() {
+		return fmt.Errorf("sandbox isolation cannot change during a session")
 	}
 	if old.Spec.Owner.User != current.Spec.Owner.User {
 		return fmt.Errorf("a session's owner cannot change: it is the identity every action is attributed to")
@@ -441,6 +469,20 @@ func ValidateAgentSessionUpdate(ctx context.Context, client client.Client, old, 
 	}
 	if appv1.HasDeliveryTool(old.Spec.Tools) != appv1.HasDeliveryTool(current.Spec.Tools) || (appv1.HasDeliveryTool(current.Spec.Tools) && !current.IsDeliveryObserver()) {
 		return fmt.Errorf("a delivery observer requires an independent session")
+	}
+	return nil
+}
+
+func validateSandboxGrant(s *appv1.AgentSession) error {
+	if !s.WantsSandbox() {
+		return nil
+	}
+	spec := s.Spec.DeepCopy()
+	if err := mcp.ConfigureSandbox(spec); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(spec, &s.Spec) {
+		return fmt.Errorf("sandbox grants must match the selected external read scope")
 	}
 	return nil
 }
@@ -745,6 +787,17 @@ func checkApprovals(status appv1.ChangeRequestStatus) error {
 func ValidateChangeRequestUpdate(old, current *appv1.ChangeRequest) error {
 	if old == nil || current == nil {
 		return fmt.Errorf("a change request update needs both objects")
+	}
+	if replica.IsSealed(old) || replica.IsSealed(current) {
+		if !reflect.DeepEqual(old.Spec, current.Spec) {
+			return fmt.Errorf("sealed changes are immutable")
+		}
+		if len(old.Status.Approvals) > 0 && !reflect.DeepEqual(old.Status.Approvals, current.Status.Approvals) {
+			return fmt.Errorf("the final decision is immutable")
+		}
+		if len(current.Status.Approvals) > 1 {
+			return fmt.Errorf("only the first final decision is valid")
+		}
 	}
 	if old.Spec.ChangeSet.Digest != current.Spec.ChangeSet.Digest ||
 		old.Spec.SessionRef.UID != current.Spec.SessionRef.UID ||

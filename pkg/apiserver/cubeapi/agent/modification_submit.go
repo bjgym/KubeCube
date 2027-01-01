@@ -297,7 +297,7 @@ func submitModificationRequest(c *gin.Context, tool appv1.ToolName) {
 		return
 	}
 	if !modificationRequestSession(&session) {
-		fail(c, http.StatusForbidden, "this modification requires a sandbox session or an explicit scoped session with the Kubernetes capability")
+		fail(c, http.StatusForbidden, "this modification requires an ordinary scoped session with the Kubernetes capability")
 		return
 	}
 	if !sessionHasTool(session, tool) {

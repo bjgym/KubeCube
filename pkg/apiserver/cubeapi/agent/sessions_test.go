@@ -157,6 +157,7 @@ func TestDefaultSessionToolsRespectCapabilities(t *testing.T) {
 // Creating a session without an explicit allowlist resolves the default for
 // its sandbox setting, so the stored session reflects the same split.
 func TestCreateSessionDefaultToolsFollowSandbox(t *testing.T) {
+	t.Setenv("MCP_SANDBOX_ISOLATED_CLUSTERS", testCluster)
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	withAuthorize(t, allowAll)
 	router := newManualRouter()
@@ -198,6 +199,9 @@ func TestCreateSessionDefaultToolsFollowSandbox(t *testing.T) {
 				t.Fatal("group reference did not bind the session scope")
 			}
 			want := defaultScopedSessionTools(appv1.SessionScopeKindResourceGroup, nil)
+			if tt.sandbox {
+				want = []appv1.ToolName{appv1.ToolDescribeGroup, appv1.ToolGetRequest, appv1.ToolListRequests, appv1.ToolAwaitRequest, appv1.ToolCancelRequest, appv1.ToolValidateChange, appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest, appv1.ToolDestroySandbox, appv1.ToolProposeChange}
+			}
 			if len(answer.Session.Spec.Tools) != len(want) {
 				t.Fatalf("unexpected default tools: %v", answer.Session.Spec.Tools)
 			}

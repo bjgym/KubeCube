@@ -70,7 +70,7 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 	if established.UID != string(recorded.UID) {
 		return Session{}, fmt.Errorf("the token names session %s, not %s", established.UID, recorded.UID)
 	}
-	if recorded.Status.Phase != appv1.SessionPhaseReady {
+	if recorded.DeletionTimestamp != nil || recorded.Status.Phase != appv1.SessionPhaseReady {
 		return Session{}, fmt.Errorf("the session is %s", recorded.Status.Phase)
 	}
 	if recorded.Status.TokenJTI == "" || recorded.Status.TokenJTI != established.TokenJTI {
@@ -122,11 +122,13 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 				recorded.Spec.GroupRef.UID, established.GroupUID)
 		}
 	}
-	// The session may outlive its sandbox. A token whose sandbox is gone or
-	// replaced keeps its non-sandbox capabilities, while its sandbox authority
-	// is cleared rather than transferred to a new sandbox.
 	sandboxAuthorized := established.SandboxNamespaceUID != "" &&
 		recorded.Status.SandboxNamespaceUID == established.SandboxNamespaceUID
+	if recorded.WantsSandbox() || established.Mode == ModeSandbox || established.SandboxNamespaceUID != "" {
+		if !recorded.WantsSandbox() || !sandboxAuthorized || !time.Now().Before(earlierTime(established.SandboxExpiresAt, sandboxExpiryOf(recorded))) || !time.Now().Before(recorded.Status.ExpiresAt.Time) {
+			return Session{}, fmt.Errorf("sandbox access has ended or its identity changed")
+		}
+	}
 	// The owner is compared rather than trusted: the token's subject is the
 	// identity every action is attributed to — on a cluster-grain member it is
 	// also what the platform impersonates, while a namespace-grain request runs
@@ -140,7 +142,7 @@ func ResolveWith(recorded *appv1.AgentSession, established Session, facts scope.
 
 	tools := make([]string, 0, len(recorded.Spec.Tools))
 	for _, tool := range recorded.Spec.Tools {
-		if recorded.WantsSandbox() && !SandboxToolAllowed(tool, recorded.Spec.Selection != nil && recorded.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit) {
+		if recorded.WantsSandbox() && !SandboxToolAllowed(tool, SandboxExternalRead(&recorded.Spec)) {
 			continue
 		}
 		tools = append(tools, string(tool))

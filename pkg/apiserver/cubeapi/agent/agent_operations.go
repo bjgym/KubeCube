@@ -77,6 +77,10 @@ func operationSessionOf(c *gin.Context, operation appv1.PermissionOperation) (op
 	if !ok {
 		return operationSession{}, false
 	}
+	if session.WantsSandbox() && (operation == appv1.OperationExec || operation == appv1.OperationDelete || operation == appv1.OperationApply) {
+		fail(c, 403, "sandbox sessions cannot use direct operations")
+		return operationSession{}, false
+	}
 	tool, ok := toolForOperation(operation)
 	if !ok {
 		fail(c, http.StatusBadRequest, "the operation %q has no tool", operation)
@@ -259,6 +263,9 @@ func listResources(c *gin.Context) {
 			ResourceVersion: object.GetResourceVersion(),
 			Labels:          object.GetLabels(),
 			Annotations:     object.GetAnnotations(),
+		}
+		if os.session.WantsSandbox() && !selectedExternal(&os.session, target) {
+			continue
 		}
 		decision := resolver.DecideOperation(c.Request.Context(), operation, target)
 		if !decision.Allowed {

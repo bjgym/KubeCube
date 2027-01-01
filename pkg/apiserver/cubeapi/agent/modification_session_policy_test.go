@@ -86,7 +86,7 @@ func modTestGroupMemberDeployment(namespace, name string, replicas int32, uid st
 
 func modTestCreateSessionBody(t *testing.T, name string, approval *appv1.SessionApproval, includeApproval, recreate bool) []byte {
 	t.Helper()
-	spec := map[string]interface{}{"sandbox": map[string]bool{"enabled": true}, "groupRef": appv1.GroupRef{Name: testGroupName, Namespace: modTestNamespace, Cluster: testCluster, UID: testGroupUID}}
+	spec := map[string]interface{}{"sandbox": map[string]bool{"enabled": false}, "groupRef": appv1.GroupRef{Name: testGroupName, Namespace: modTestNamespace, Cluster: testCluster, UID: testGroupUID}}
 	if includeApproval {
 		spec["approval"] = approval
 	}

@@ -49,12 +49,14 @@ import (
 
 	"github.com/kubecube-io/kubecube/pkg/agentapi"
 	"github.com/kubecube-io/kubecube/pkg/agentgrain"
+	"github.com/kubecube-io/kubecube/pkg/agenthelm"
 	appv1 "github.com/kubecube-io/kubecube/pkg/apis/app/v1"
 	agentmw "github.com/kubecube-io/kubecube/pkg/apiserver/middlewares/agent"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/permission"
 	"github.com/kubecube-io/kubecube/pkg/permission/scope"
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
+	"github.com/kubecube-io/kubecube/pkg/sandbox"
 	"github.com/kubecube-io/kubecube/pkg/utils/errcode"
 	"github.com/kubecube-io/kubecube/pkg/utils/response"
 )
@@ -230,6 +232,36 @@ func listGroupResources(c *gin.Context) {
 	// before anything is returned: a group default never widens it.
 	inventory.Declared = filterRefsBySessionSelection(inventory.Declared, objects, session.Spec.Selection)
 	inventory.Derived = filterRefsBySessionSelection(inventory.Derived, objects, session.Spec.Selection)
+	if session.WantsSandbox() {
+		if session.Spec.Selection == nil {
+			fail(c, 403, "no external resources selected")
+			return
+		}
+		inventory.Conflicts = nil
+		exact := func(refs []resourcegroup.Ref) []resourcegroup.Ref {
+			var out []resourcegroup.Ref
+			for _, ref := range refs {
+				for _, obj := range objects {
+					if obj == nil || resourcegroup.RefOf(obj) != ref {
+						continue
+					}
+					impact := ModificationImpact{APIVersion: ref.APIVersion, Kind: ref.Kind, Namespace: obj.GetNamespace(), Name: ref.Name, UID: string(obj.GetUID())}
+					if groupScopeRefusal(group, impact) != "" {
+						continue
+					}
+					for _, target := range session.Spec.Selection.Resources {
+						if target.UID == impact.UID && target.Name == ref.Name && target.Kind == ref.Kind && targetObjectMatches(target, impact) && permission.CanDelegateSessionObject(c.Request.Context(), session.Spec.Owner.User, group.Spec.Cluster, impact.Namespace, obj.GroupVersionKind(), impact.Name, "get") {
+							out = append(out, ref)
+							break
+						}
+					}
+				}
+			}
+			return out
+		}
+		inventory.Declared = exact(inventory.Declared)
+		inventory.Derived = exact(inventory.Derived)
+	}
 
 	succeed(c, gin.H{
 		"group":     session.Spec.GroupRef.Name,
@@ -269,7 +301,7 @@ func describeSession(c *gin.Context) {
 		return
 	}
 	tools := session.Spec.Tools
-	if sc, _ := session.EffectiveScope(); sc.Kind == appv1.SessionScopeKindResourceGroup && !session.IsVerificationSession() && session.Spec.AgentEnvGateway == nil && slices.Contains(session.Spec.Capabilities, appv1.SessionCapabilityEnvironment) {
+	if sc, _ := session.EffectiveScope(); !session.WantsSandbox() && sc.Kind == appv1.SessionScopeKindResourceGroup && !session.IsVerificationSession() && session.Spec.AgentEnvGateway == nil && slices.Contains(session.Spec.Capabilities, appv1.SessionCapabilityEnvironment) {
 		group, err := environmentGroupOf(c.Request.Context(), &session)
 		if err != nil {
 			fail(c, http.StatusForbidden, "environment group unavailable")
@@ -688,6 +720,9 @@ func getResource(c *gin.Context) {
 		})
 		return
 	}
+	if session.WantsSandbox() {
+		redactExternal(object)
+	}
 	succeed(c, object.Object)
 }
 
@@ -711,6 +746,9 @@ func getEvents(c *gin.Context) {
 	}
 
 	selector := "involvedObject.name=" + target.Name + ",involvedObject.kind=" + gvk.Kind
+	if session.WantsSandbox() {
+		selector += ",involvedObject.uid=" + target.UID
+	}
 	events, err := access.dynamic.Resource(coreEvents()).Namespace(target.Namespace).List(c.Request.Context(), metav1.ListOptions{
 		FieldSelector: selector,
 	})
@@ -719,6 +757,22 @@ func getEvents(c *gin.Context) {
 		return
 	}
 
+	if session.WantsSandbox() {
+		items := events.Items[:0]
+		for _, event := range events.Items {
+			uid, _, _ := unstructured.NestedString(event.Object, "involvedObject", "uid")
+			if uid != target.UID {
+				continue
+			}
+			message, _, _ := unstructured.NestedString(event.Object, "message")
+			event.Object["message"] = redactLines(message)
+			delete(event.Object, "related")
+			event.SetAnnotations(nil)
+			event.SetManagedFields(nil)
+			items = append(items, event)
+		}
+		events.Items = items
+	}
 	succeed(c, gin.H{
 		"namespace": target.Namespace,
 		"kind":      gvk.Kind,
@@ -785,6 +839,14 @@ func getLogs(c *gin.Context) {
 	}
 
 	logText := string(logs)
+	if session.WantsSandbox() {
+		current, err := access.clientset.CoreV1().Pods(target.Namespace).Get(c.Request.Context(), target.Name, metav1.GetOptions{})
+		if err != nil || string(current.UID) != target.UID {
+			fail(c, 409, "Pod changed")
+			return
+		}
+		logText = redactLines(logText)
+	}
 	succeed(c, gin.H{
 		"namespace":     target.Namespace,
 		"pod":           target.Name,
@@ -905,6 +967,12 @@ func decide(c *gin.Context, tool appv1.ToolName, target permission.Target) bool 
 func readDecision(c *gin.Context, tool appv1.ToolName, target permission.Target) permission.Decision {
 	resolver := permission.ResolverFrom(c.Request.Context())
 	decision := resolver.Decide(c.Request.Context(), tool, target)
+	if session, ok := agentSessionOf(c); ok && session.WantsSandbox() {
+		if !selectedExternal(&session, target) {
+			decision = permission.Decision{Outcome: permission.OutcomeDenied, Reason: "outside selected external resources"}
+		}
+		decision.Hint = false
+	}
 	operation, _ := permission.OperationForTool(tool)
 	attachDecisionAudit(c, tool, operation, auditTargetOf(sessionClusterOf(c), target), decision)
 	if !decision.Allowed {
@@ -952,4 +1020,43 @@ func refuseScope(c *gin.Context, tool appv1.ToolName, decision permission.Decisi
 
 	c.JSON(http.StatusForbidden, info)
 	c.Abort()
+}
+
+// Supplemental grants and inherited selections never widen a sandbox read.
+func selectedExternal(s *appv1.AgentSession, t permission.Target) bool {
+	if s.Spec.Selection == nil || s.Spec.Selection.Mode != appv1.SessionSelectionModeExplicit || t.UID == "" || t.Namespace != s.Spec.GroupRef.Namespace || t.Cluster != s.Spec.GroupRef.Cluster {
+		return false
+	}
+	for _, obj := range s.Spec.Selection.Resources {
+		if obj.UID == t.UID && obj.Name == t.Name && obj.Kind == t.GVK.Kind && (obj.Namespace == "" || obj.Namespace == t.Namespace) && (obj.APIVersion == "" || obj.APIVersion == t.GVK.GroupVersion().String()) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactExternal(o *unstructured.Unstructured) {
+	o.SetAnnotations(nil)
+	o.SetManagedFields(nil)
+	if o.GetKind() == "ConfigMap" {
+		data, _, _ := unstructured.NestedStringMap(o.Object, "data")
+		for k, v := range data {
+			if !sandbox.SafeSetting(k, v) {
+				data[k] = agenthelm.RedactedValue
+			}
+		}
+		_ = unstructured.SetNestedStringMap(o.Object, data, "data")
+		delete(o.Object, "binaryData")
+	}
+	o.Object, _ = agenthelm.RedactObject(o.Object)
+}
+
+func redactLines(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if agenthelm.IsSensitiveKey(line) || strings.Contains(line, "://") && strings.Contains(line, "@") || strings.Contains(line, "-----BEGIN") {
+			lines[i] = agenthelm.RedactedValue
+		}
+	}
+	return strings.Join(lines, "\n")
 }

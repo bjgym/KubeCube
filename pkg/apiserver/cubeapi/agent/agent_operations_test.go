@@ -53,9 +53,9 @@ import (
 	auditdef "github.com/kubecube-io/kubecube/pkg/utils/audit"
 )
 
-func sandboxOperationSession(tools ...appv1.ToolName) *appv1.AgentSession {
+func ordinaryOperationSession(tools ...appv1.ToolName) *appv1.AgentSession {
 	session := readySession()
-	enabled := true
+	enabled := false
 	session.Spec.Sandbox.Enabled = &enabled
 	session.Spec.Tools = tools
 	return session
@@ -79,7 +79,7 @@ func TestAgentSurfaceListFiltersThroughTheOperationDecision(t *testing.T) {
 			Objects:    []appv1.TargetObject{{Namespace: testNamespace, APIVersion: "apps/v1", Kind: "Deployment", Name: "web"}},
 		},
 	}}}
-	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolListResources), resolver)
+	router := newSurfaceRouter(ordinaryOperationSession(appv1.ToolListResources), resolver)
 	recorder := perform(router, http.MethodGet,
 		agentapi.Resources()+"?namespace="+testNamespace+"&apiVersion=apps%2Fv1&kind=Deployment", "", nil)
 	if recorder.Code != http.StatusOK {
@@ -113,7 +113,7 @@ func TestAgentSurfaceExplicitDenyAndDirectDelete(t *testing.T) {
 		Execution:  appv1.ExecutionDirect,
 		Scope:      permission.Scope{Namespaces: []string{testNamespace}, Kinds: []schema.GroupVersionKind{{Group: "apps", Version: "v1", Kind: "Deployment"}}},
 	}}}
-	session := preApprovedSandboxSession("Deployment")
+	session := preApprovedOperationSession("Deployment")
 	session.Spec.Approval.KindRules = append(session.Spec.Approval.KindRules, appv1.KindApprovalRule{Kind: "Deployment", Operations: []appv1.ApprovalOperation{appv1.ApprovalOperationUpdate}, Action: appv1.ApprovalActionDeny})
 	capture, chains := captureAuditChains()
 	router := newSurfaceRouter(session, resolver, capture)
@@ -170,7 +170,7 @@ func TestAgentSurfaceExecConstraintsDoNotRequireGetYAML(t *testing.T) {
 			Timeout:    &metav1.Duration{Duration: 10_000_000_000},
 		}},
 	}}}
-	session := preApprovedSandboxSession("Pod")
+	session := preApprovedOperationSession("Pod")
 	router := newSurfaceRouter(session, resolver)
 
 	previous := runPodExec
@@ -210,7 +210,7 @@ func TestAgentSurfaceExecManualDecisionNeedsApprovedRequest(t *testing.T) {
 		Outcome: permission.OutcomeApprovalRequired,
 		Reason:  "the resource group requires a person to approve exec",
 	}}
-	router := newSurfaceRouter(preApprovedSandboxSession("Pod"), resolver)
+	router := newSurfaceRouter(preApprovedOperationSession("Pod"), resolver)
 
 	previous := runPodExec
 	executed := false
@@ -281,11 +281,11 @@ func directOperationPlatform(t *testing.T, memberObjects ...*unstructured.Unstru
 	withMemberReads(t, newFakeDynamic(memberObjects...))
 }
 
-// preApprovedSandboxSession is a sandbox session that states its own pre-approval
+// preApprovedOperationSession is an ordinary session that states its own pre-approval
 // for the named kinds. A session without such a rule has no permissive shortcut
 // and falls back to the platform default.
-func preApprovedSandboxSession(kinds ...string) *appv1.AgentSession {
-	session := sandboxOperationSession(appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec)
+func preApprovedOperationSession(kinds ...string) *appv1.AgentSession {
+	session := ordinaryOperationSession(appv1.ToolResourceApply, appv1.ToolResourceDelete, appv1.ToolPodExec)
 	rules := make([]appv1.KindApprovalRule, 0, len(kinds))
 	for _, kind := range kinds {
 		rules = append(rules, appv1.KindApprovalRule{Kind: kind, Action: appv1.ApprovalActionAuto})
@@ -340,7 +340,7 @@ func TestDirectOperationsAttachTheAuditChain(t *testing.T) {
 		GrantUID: "perm-allow-uid",
 	}}
 	capture, chains := captureAuditChains()
-	router := newSurfaceRouter(preApprovedSandboxSession("Deployment", "Pod"), resolver, capture)
+	router := newSurfaceRouter(preApprovedOperationSession("Deployment", "Pod"), resolver, capture)
 
 	applied := perform(router, http.MethodPost,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "",
@@ -413,7 +413,7 @@ func TestDeniedDirectOperationAttachesTheAuditChain(t *testing.T) {
 		Hint:     true,
 	}}
 	capture, chains := captureAuditChains()
-	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolResourceApply), resolver, capture)
+	router := newSurfaceRouter(ordinaryOperationSession(appv1.ToolResourceApply), resolver, capture)
 
 	recorder := perform(router, http.MethodPost,
 		agentapi.Prefix+"/resources/"+testNamespace+"/Deployment/web?apiVersion=apps%2Fv1", "",
@@ -537,7 +537,7 @@ func TestListResourcesAttachesTheMatchedGrant(t *testing.T) {
 		},
 	}}}
 	capture, chains := captureAuditChains()
-	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolListResources), resolver, capture)
+	router := newSurfaceRouter(ordinaryOperationSession(appv1.ToolListResources), resolver, capture)
 	recorder := perform(router, http.MethodGet,
 		agentapi.Resources()+"?namespace="+testNamespace+"&apiVersion=apps%2Fv1&kind=Deployment", "", nil)
 	if recorder.Code != http.StatusOK {
@@ -589,7 +589,7 @@ func TestListResourcesWithNoAllowedObjectRecordsTheDenyingGrant(t *testing.T) {
 		Scope:      permission.Scope{Namespaces: []string{testNamespace}},
 	}}}
 	capture, chains := captureAuditChains()
-	router := newSurfaceRouter(sandboxOperationSession(appv1.ToolListResources), resolver, capture)
+	router := newSurfaceRouter(ordinaryOperationSession(appv1.ToolListResources), resolver, capture)
 	recorder := perform(router, http.MethodGet,
 		agentapi.Resources()+"?namespace="+testNamespace+"&apiVersion=apps%2Fv1&kind=Deployment", "", nil)
 	if recorder.Code != http.StatusOK {
@@ -638,6 +638,7 @@ func TestResourceWriteApproval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := modTestSession()
+			s.Spec.Sandbox = appv1.SandboxSpec{}
 			s.Spec.Tools = []appv1.ToolName{appv1.ToolResourceApply, appv1.ToolResourceDelete}
 			if tc.action != "" {
 				s.Spec.Approval = &appv1.SessionApproval{DefaultAction: tc.action}

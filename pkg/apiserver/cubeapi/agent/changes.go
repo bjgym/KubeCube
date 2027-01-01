@@ -34,8 +34,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/sandbox"
 	"net/http"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -92,13 +94,8 @@ type proposeRequestBody struct {
 	Evidence *appv1.Evidence `json:"evidence,omitempty"`
 }
 
-// proposeChange creates the record a person reviews.
-//
-// The four checks before the write are the evidence binding (D14/N16): the
-// change set the caller names has to exist in the caller's sandbox, the evidence
-// stored on it has to name that same set and sandbox, and the manifests in it
-// have to target the sandbox. Approving a change whose evidence describes
-// something else is the failure this refusal exists to prevent.
+// A proposal is derived exclusively from verified edits. Its receipt is
+// returned after both the immutable snapshot and the request are durable.
 func proposeChange(c *gin.Context) {
 	session, ok := requireAgentSession(c)
 	if !ok {
@@ -118,6 +115,10 @@ func proposeChange(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "the request could not be read: %s", err.Error())
 		return
 	}
+	if strings.TrimSpace(body.Summary) == "" {
+		fail(c, 400, "a summary is required")
+		return
+	}
 	if body.IdempotencyKey == "" {
 		fail(c, http.StatusBadRequest, "a change needs an idempotency key")
 		return
@@ -131,152 +132,164 @@ func proposeChange(c *gin.Context) {
 		return
 	}
 
-	cluster := sessionScopeCluster(&session)
-	namespace := session.Status.SandboxNamespace
-	if cluster == "" || namespace == "" {
-		fail(c, http.StatusConflict, "the session has no sandbox, so there is no change set to propose")
+	if session.Annotations[sandbox.ReplicaSelection] == "" {
+		fail(c, http.StatusBadRequest, "this legacy sandbox has no replica baseline; rebuild the session before proposing changes")
 		return
 	}
-
+	ctx := c.Request.Context()
 	sessionUID := string(session.UID)
-	sandboxClient, err := sandboxClientOf(cluster, session.Spec.Owner.User, sessionUID)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return
-	}
-
-	record, err := loadChangeSet(c.Request.Context(), sandboxClient, namespace, body.ChangeSet)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			fail(c, http.StatusNotFound, "the change set %q was not found in the session's sandbox", body.ChangeSet)
-			return
-		}
-		fail(c, http.StatusInternalServerError, "reading the change set: %s", err.Error())
-		return
-	}
-
-	evidence, err := evidenceOfChangeSet(record)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
-		return
-	}
-	if reason := evidenceMismatch(record, evidence, session); reason != "" {
-		fail(c, http.StatusBadRequest, "the evidence does not describe this change: %s", reason)
-		return
-	}
-	if reason := targetsOutsideSandbox(record, namespace); reason != "" {
-		fail(c, http.StatusBadRequest, "the change set targets something outside the session's sandbox: %s", reason)
-		return
-	}
-
-	group, err := resourceGroupOf(c.Request.Context(), session.Spec.GroupRef.Namespace, session.Spec.GroupRef.Name)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "reading the session's group: %s", err.Error())
-		return
-	}
-	if group == nil || (session.Spec.GroupRef.UID != "" && string(group.UID) != session.Spec.GroupRef.UID) {
-		fail(c, http.StatusConflict, "the session's group is gone or has been replaced")
-		return
-	}
-
-	targets, err := sandboxDestination(c.Request.Context(), &session, group, record, nil)
-	if err != nil {
-		fail(c, http.StatusConflict, "%s", err.Error())
-		return
-	}
-	changePolicy, err := loadChangeApprovalPolicy(c.Request.Context())
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
-		return
-	}
-	snapshot := resourcegroup.ChangeApprovalSnapshot(changePolicy, group.Status.Environment, evidence.Digest, time.Now())
-	snapshot.RequiredApprovers = 1
-	if changePolicy != nil {
-		snapshot.FinalApprovers = changePolicy.Spec.FinalApprovers[group.Status.Environment]
-	}
-
 	name, err := agentapi.RequestName(constants.RequestIDPrefixChange, sessionUID, body.IdempotencyKey)
 	if err != nil {
-		fail(c, http.StatusBadRequest, "%s", err.Error())
+		fail(c, 400, "%s", err.Error())
 		return
 	}
-	argsDigest, err := agentapi.ArgsDigest(struct {
-		Summary   string `json:"summary"`
-		ChangeSet string `json:"changeSet"`
-		Digest    string `json:"digest"`
-	}{Summary: body.Summary, ChangeSet: body.ChangeSet, Digest: record.digest})
+	argsDigest, err := agentapi.ArgsDigest(body)
 	if err != nil {
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		fail(c, 400, "%s", err.Error())
 		return
 	}
-
-	change := &appv1.ChangeRequest{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: session.Namespace,
-			Labels:    map[string]string{constants.LabelSessionUID: sessionUID},
-		},
-		Spec: appv1.ChangeRequestSpec{
-			GroupRef:    session.Spec.GroupRef,
-			SessionRef:  appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: sessionUID},
-			Source:      appv1.ChangeSourceSandbox,
-			Environment: group.Status.Environment,
-			Targets:     targets,
-			Summary:     body.Summary,
-			ChangeSet: appv1.ChangeSet{
-				Namespace:    namespace,
-				ConfigMapRef: body.ChangeSet,
-				Digest:       evidence.Digest,
-				SandboxUID:   evidence.SandboxUID,
-			},
-			Evidence: appv1.Evidence{
-				Source:     appv1.ChangeSourceSandbox,
-				Digest:     evidence.Digest,
-				SandboxUID: evidence.SandboxUID,
-				DryRun:     evidence.DryRun,
-				Policy:     evidence.Policy,
-				Quota:      evidence.Quota,
-				SmokeTest:  evidence.SmokeTest,
-			},
-			IdempotencyKey: body.IdempotencyKey,
-			ArgsDigest:     argsDigest,
-		},
-		Status: appv1.ChangeRequestStatus{
-			Phase:             appv1.ChangeRequestPhasePending,
-			Requester:         session.Spec.Owner.User,
-			RequiredApprovers: 1,
-			ApprovalSnapshot:  snapshot,
-			Message:           "waiting for people to approve it",
-		},
-	}
-
-	if verdict := resourcegroup.ValidateEvidence(resourcegroup.EvidenceOfChange(change.Spec.Evidence, change.Spec.Targets)); !verdict.MayLand {
-		fail(c, http.StatusBadRequest, "%s", verdict.Reason)
-		return
-	}
-	pivotClient, err := pivot()
+	cli, err := pivot()
 	if err != nil {
-		fail(c, http.StatusInternalServerError, "%s", err.Error())
+		fail(c, 500, "%s", err.Error())
 		return
 	}
-	if err := pivotClient.Direct().Create(c.Request.Context(), change); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
-			fail(c, http.StatusInternalServerError, "creating the change request: %s", err.Error())
-			return
-		}
+	retryExisting := func() bool {
 		existing := &appv1.ChangeRequest{}
-		if getErr := pivotClient.Direct().Get(c.Request.Context(), types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, existing); getErr != nil {
-			fail(c, http.StatusInternalServerError, "reading the recorded change request: %s", getErr.Error())
-			return
+		err := cli.Direct().Get(ctx, clientKey(session.Namespace, name), existing)
+		if apierrors.IsNotFound(err) {
+			return false
 		}
-		if !agentapi.SameSubmission(existing.Spec.ArgsDigest, argsDigest) {
-			fail(c, http.StatusConflict, "the idempotency key %q was already used for a different change", body.IdempotencyKey)
-			return
+		if err != nil || !agentapi.SameSubmission(existing.Spec.ArgsDigest, argsDigest) || existing.Spec.SessionRef.UID != sessionUID || !sandbox.IsSealed(existing) {
+			fail(c, 409, "idempotency key already used or unavailable")
+			return true
+		}
+		if _, err := sandbox.ReadSnapshot(ctx, cli.Direct(), existing); err != nil {
+			fail(c, 409, "%s", err.Error())
+			return true
 		}
 		succeed(c, receiptBody(changeReceiptOf(existing)))
+		return true
+	}
+	if retryExisting() {
 		return
 	}
-
+	t, ok := sandboxTargetOf(c, appv1.ToolProposeChange)
+	if !ok {
+		return
+	}
+	lock, ok := lockSandbox(c, t)
+	if !ok {
+		return
+	}
+	defer releaseSandboxLock(c, lock)
+	if retryExisting() {
+		return
+	}
+	// The client may retry the same validated content with a different key.
+	// Serialize this check with submission, including controller initialization.
+	orders := &appv1.ChangeRequestList{}
+	if err := cli.Direct().List(ctx, orders, client.InNamespace(session.Namespace), client.MatchingLabels{constants.LabelSessionUID: sessionUID}); err != nil {
+		fail(c, 409, "cannot check for existing submissions: %s", err)
+		return
+	}
+	for i := range orders.Items {
+		order := &orders.Items[i]
+		if sandbox.IsSealed(order) && order.Spec.SessionRef.UID == sessionUID && order.Spec.ChangeSet.Digest == body.ChangeSet && order.Status.Phase != appv1.ChangeRequestPhaseRejected && order.Status.Phase != appv1.ChangeRequestPhaseCancelled {
+			fail(c, 409, "these changes were already submitted as %s", order.Name)
+			return
+		}
+	}
+	proof, err := readProof(ctx, t)
+	if err != nil || proof.ValidatedAt == nil || proof.Digest != body.ChangeSet || proof.Evidence.Digest != body.ChangeSet || proof.Evidence.SandboxUID != t.uid {
+		fail(c, 409, "the selected changes have no matching successful validation")
+		return
+	}
+	w, err := workspace(ctx, t)
+	if err != nil {
+		fail(c, 409, "%s", err.Error())
+		return
+	}
+	edits, digest, err := w.Select(proof.Keys)
+	if err != nil || digest != proof.Digest {
+		fail(c, 409, "replicas or dependencies changed; validate again")
+		return
+	}
+	group, err := GroupOfSession(ctx, &session)
+	if err != nil || group == nil || group.Status.Environment == "" {
+		fail(c, 409, "target group unavailable")
+		return
+	}
+	if err := executeEdits(ctx, session.Spec.Owner.User, group, edits, false); err != nil {
+		fail(c, 409, "%s", err.Error())
+		return
+	}
+	policy := &appv1.ChangeApprovalPolicy{}
+	err = cli.Direct().Get(ctx, clientKey(helmContentNamespace(), appv1.ChangeApprovalPolicyName), policy)
+	if apierrors.IsNotFound(err) {
+		policy = nil
+	} else if err != nil || resourcegroup.ValidateChangeApprovalPolicy(policy) != nil || policy.DeletionTimestamp != nil {
+		fail(c, 409, "cannot resolve final approvers")
+		return
+	}
+	environment := group.Status.Environment
+	snapshot := resourcegroup.ChangeApprovalSnapshot(policy, environment, digest, time.Now())
+	snapshot.RequiredApprovers = 1
+	if policy != nil {
+		users, configured := policy.Spec.FinalApprovers[environment]
+		if _, legacy := policy.Spec.RequiredApprovers[environment]; legacy && !configured {
+			fail(c, 409, "configure final approvers for this environment before submitting")
+			return
+		}
+		snapshot.FinalApprovers = users
+	}
+	var targets []appv1.ChangeTarget
+	for _, e := range edits {
+		targets = append(targets, e.Target)
+	}
+	if verdict := resourcegroup.ValidateEvidence(resourcegroup.EvidenceOfChange(proof.Evidence, targets)); !verdict.MayLand {
+		fail(c, 409, "%s", verdict.Reason)
+		return
+	}
+	change := &appv1.ChangeRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: session.Namespace, Labels: map[string]string{constants.LabelSessionUID: sessionUID}},
+		Spec: appv1.ChangeRequestSpec{GroupRef: session.Spec.GroupRef, SessionRef: appv1.ObjectRef{Namespace: session.Namespace, Name: session.Name, UID: sessionUID},
+			Source: appv1.ChangeSourceSandbox, Environment: environment, Targets: targets, Summary: body.Summary, ChangeSet: appv1.ChangeSet{Namespace: t.namespace, ConfigMapRef: body.ChangeSet, Digest: digest, SandboxUID: t.uid}, Evidence: proof.Evidence, IdempotencyKey: body.IdempotencyKey, ArgsDigest: argsDigest},
+		Status: appv1.ChangeRequestStatus{Phase: appv1.ChangeRequestPhasePending, Requester: session.Spec.Owner.User, RequiredApprovers: 1, ApprovalSnapshot: snapshot},
+	}
+	if err := sandbox.Seal(ctx, cli.Direct(), change, edits, w.Versions); err != nil {
+		fail(c, 409, "sealing change: %s", err.Error())
+		return
+	}
+	live := &appv1.AgentSession{}
+	if err := cli.Direct().Get(ctx, client.ObjectKeyFromObject(&session), live); err != nil || live.UID != session.UID || !liveSandbox(live) || live.Status.SandboxNamespaceUID != t.uid {
+		discardOrphan(ctx, cli.Direct(), change)
+		fail(c, 409, "session ended during submission")
+		return
+	}
+	current, err := workspace(ctx, t)
+	if err != nil {
+		discardOrphan(ctx, cli.Direct(), change)
+		fail(c, 409, "%s", err)
+		return
+	}
+	if _, latest, err := current.Select(proof.Keys); err != nil || latest != digest {
+		discardOrphan(ctx, cli.Direct(), change)
+		fail(c, 409, "sandbox changed while sealing")
+		return
+	}
+	if err := cli.Direct().Create(ctx, change); err != nil {
+		if retryExisting() {
+			return
+		}
+		discardOrphan(ctx, cli.Direct(), change)
+		fail(c, 409, "creating change: %s", err.Error())
+		return
+	}
+	// The API server ignores status on creation. The controller restores the
+	// original decision basis from the immutable record, including after cleanup.
+	if change.Status.Phase == "" {
+		change.Status.Phase = appv1.ChangeRequestPhasePending
+	}
 	succeedAccepted(c, receiptBody(changeReceiptOf(change)))
 }
 
@@ -456,6 +469,18 @@ func (h *Handler) getChangeRequest(c *gin.Context) {
 		fail(c, http.StatusForbidden, "%s", err.Error())
 		return
 	}
+	if sandbox.IsSealed(change) {
+		snap, err := readSealedChange(c.Request.Context(), change)
+		if err != nil {
+			fail(c, 409, "%s", err.Error())
+			return
+		}
+		succeed(c, struct {
+			*appv1.ChangeRequest
+			Changes []sandbox.Edit `json:"changes"`
+		}{change, snap.Edits})
+		return
+	}
 	succeed(c, change)
 }
 
@@ -481,6 +506,15 @@ func (h *Handler) approveChangeRequest(c *gin.Context) {
 			change.Status.Phase, appv1.ChangeRequestPhasePending)
 		return
 	}
+	if sandbox.IsSealed(change) {
+		if !authorizeChangeRequestAction(c, user, change, changeRequestSubresourceLand) {
+			return
+		}
+		if _, err := readSealedChange(c.Request.Context(), change); err != nil {
+			fail(c, 409, "%s", err.Error())
+			return
+		}
+	}
 	if change.Status.Requester == "" {
 		fail(c, http.StatusConflict, "the change request records no requester, so its approvals cannot be counted")
 		return
@@ -500,12 +534,19 @@ func (h *Handler) approveChangeRequest(c *gin.Context) {
 		if !awaitingApproval(current, user) {
 			return fmt.Errorf("change no longer awaits this approval")
 		}
+		if sandbox.IsSealed(current) {
+			current.Status.Phase = appv1.ChangeRequestPhaseAccepted
+		}
 		current.Status.Approvals = append(current.Status.Approvals, appv1.ApprovalRecord{User: user, At: metav1.Now()})
 		current.Status.Message = fmt.Sprintf("approved by %s", user)
 		return nil
 	})
 	if err != nil {
 		fail(c, http.StatusConflict, "recording the approval: %s", err.Error())
+		return
+	}
+	if sandbox.IsSealed(updated) {
+		landAuthorizedChange(c, updated, user)
 		return
 	}
 	if updated.Spec.Source == appv1.ChangeSourceSandbox {
@@ -568,7 +609,11 @@ func (h *Handler) decideChangeRequest(c *gin.Context, event resourcegroup.Change
 		return nil
 	})
 	if err != nil {
-		fail(c, http.StatusInternalServerError, "recording the decision: %s", err.Error())
+		code := http.StatusInternalServerError
+		if sandbox.IsSealed(change) {
+			code = http.StatusConflict
+		}
+		fail(c, code, "recording the decision: %s", err.Error())
 		return
 	}
 	succeedAccepted(c, receiptBody(changeReceiptOf(updated)))
@@ -601,6 +646,10 @@ func landAuthorizedChange(c *gin.Context, change *appv1.ChangeRequest, user stri
 	if !authorizeChangeRequestAction(c, user, change, changeRequestSubresourceLand) {
 		return
 	}
+	if sandbox.IsSealed(change) && (len(change.Status.Approvals) != 1 || change.Status.Approvals[0].User != user) {
+		fail(c, 403, "execution requires the deciding reviewer")
+		return
+	}
 	if change.Status.LandedBy != "" {
 		fail(c, http.StatusConflict, "the change was already landed by %s", change.Status.LandedBy)
 		return
@@ -624,8 +673,13 @@ func landAuthorizedChange(c *gin.Context, change *appv1.ChangeRequest, user stri
 	if change.Spec.Source == appv1.ChangeSourceSandbox {
 		if err := applyApprovedSandbox(c.Request.Context(), change); err != nil {
 			_, statusErr := mutateChangeRequestStatusChecked(c.Request.Context(), change, func(current *appv1.ChangeRequest) error {
+				recordSandboxTargets(current, err)
+				reason := "ExecutionFailed"
+				if result, ok := err.(*sandboxExecutionError); ok && result.Applied > 0 {
+					reason = "PartialSuccess"
+				}
 				current.Status.Message = "Sandbox execution failed; verify the targets before resubmission: " + err.Error()
-				meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: landingConditionType, Status: metav1.ConditionFalse, Reason: "ExecutionFailed", Message: current.Status.Message})
+				meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: landingConditionType, Status: metav1.ConditionFalse, Reason: reason, Message: current.Status.Message})
 				return nil
 			})
 			if statusErr != nil {
@@ -663,6 +717,7 @@ func landAuthorizedChange(c *gin.Context, change *appv1.ChangeRequest, user stri
 			return fmt.Errorf("the landing claim for %s was lost before the landing could be recorded", user)
 		}
 
+		recordSandboxTargets(current, nil)
 		current.Status.Phase = next
 		current.Status.LandedBy = user
 		message := fmt.Sprintf("landed by %s", user)
@@ -708,9 +763,7 @@ func landAuthorizedChange(c *gin.Context, change *appv1.ChangeRequest, user stri
 		return nil
 	})
 	if err != nil {
-		if helmOutcome == nil {
-			releaseChangeLandingClaim(c.Request.Context(), change, user)
-		} else {
+		if helmOutcome != nil {
 			// The member write ran before this status write. Audit the actual
 			// execution even though recording it failed, and keep the claim so
 			// a retry cannot execute it a second time.
@@ -739,6 +792,9 @@ func claimChangeLanding(ctx context.Context, change *appv1.ChangeRequest, user s
 		current := &appv1.ChangeRequest{}
 		if err := pivotClient.Direct().Get(ctx, types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, current); err != nil {
 			return err
+		}
+		if current.UID != change.UID {
+			return fmt.Errorf("the change request has been replaced")
 		}
 		if current.Status.LandedBy != "" {
 			return fmt.Errorf("the change was already landed by %s", current.Status.LandedBy)
@@ -780,6 +836,9 @@ func releaseChangeLandingClaim(ctx context.Context, change *appv1.ChangeRequest,
 		current := &appv1.ChangeRequest{}
 		if err := pivotClient.Direct().Get(ctx, types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, current); err != nil {
 			return err
+		}
+		if current.UID != change.UID {
+			return fmt.Errorf("the change request has been replaced")
 		}
 		if current.Status.LandedBy != "" {
 			return nil
@@ -859,6 +918,9 @@ func mutateChangeRequestStatusChecked(ctx context.Context, change *appv1.ChangeR
 		if err := pivotClient.Direct().Get(ctx, types.NamespacedName{Namespace: change.Namespace, Name: change.Name}, current); err != nil {
 			return err
 		}
+		if current.UID != change.UID {
+			return fmt.Errorf("the change request has been replaced")
+		}
 		if err := mutate(current); err != nil {
 			return err
 		}
@@ -895,6 +957,9 @@ func readChangeRequest(c *gin.Context, namespace, name string) (*appv1.ChangeReq
 func applyApprovedSandbox(ctx context.Context, c *appv1.ChangeRequest) error {
 	if !resourcegroup.ReviewChangeRequest(c).MayLand || len(c.Spec.Targets) == 0 {
 		return fmt.Errorf("missing approval or targets")
+	}
+	if sandbox.IsSealed(c) {
+		return applySealedSandbox(ctx, c)
 	}
 	cli, err := pivot()
 	if err != nil {

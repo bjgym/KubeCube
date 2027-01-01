@@ -57,7 +57,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 )
 
-// modTestDefaultApprovalRouter builds the standard sandbox session, a member
+// modTestDefaultApprovalRouter builds the standard ordinary session, a member
 // Deployment the session's group declares and a matching session policy whose
 // standing grant pre-approves scaling that Deployment. The optional rbac
 // callback replaces the live authorizer (nil allows alice's patch on the
@@ -1201,8 +1201,7 @@ func TestExecuteModificationRequestRechecksDefaultApprovalMembership(t *testing.
 		t.Fatalf("default-approved execution wrote after label drift: %+v", recorder.calls)
 	}
 
-	// The same request without a default approval is a human-approved flow, and
-	// the declaration re-check belongs only to the standing grant.
+	// A human decision cannot restore lost group membership either.
 	control := request.DeepCopy()
 	control.Status.DefaultApproval = nil
 	control.Status.RequiredAuthorityApprovers = 1
@@ -1210,10 +1209,10 @@ func TestExecuteModificationRequestRechecksDefaultApprovalMembership(t *testing.
 	control.Status.Consent = &appv1.ConsentRecord{User: testUser, Decision: appv1.ConsentDecisionApprove, At: started, Digest: control.Spec.RequestDigest}
 	control.Status.Approvals = []appv1.ApprovalRecord{{User: testUser, At: started, Digest: control.Spec.RequestDigest}}
 	controlResult := executeModificationRequest(control)
-	if controlResult.Phase != appv1.ModificationRequestPhaseApplied || controlResult.Outcome != appv1.ModificationExecutionOutcomeApplied {
-		t.Fatalf("non-default execution after label drift = %+v, want Applied", controlResult)
+	if controlResult.Phase != appv1.ModificationRequestPhaseFailed || !strings.Contains(controlResult.Message, "not a declared member") {
+		t.Fatalf("human-approved execution after label drift = %+v, want TARGET_CHANGED", controlResult)
 	}
-	if len(recorder.calls) != 1 || len(recorder.impersonations) != 1 || recorder.impersonations[0].UserName != testUser {
+	if len(recorder.calls) != 0 || len(recorder.impersonations) != 0 {
 		t.Fatalf("non-default execution writes = %+v impersonations = %+v", recorder.calls, recorder.impersonations)
 	}
 }

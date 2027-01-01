@@ -32,6 +32,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	replica "github.com/kubecube-io/kubecube/pkg/sandbox"
 	"net/http"
 	"strings"
 	"time"
@@ -58,6 +59,7 @@ import (
 // new one with the same name. The new session inherits the old session's
 // `spec.approval` block unless the request states its own.
 type createSessionRequest struct {
+	ReplicaUIDs       []string                      `json:"replicaUIDs,omitempty"`
 	PreviewOperations []appv1.SessionKindPermission `json:"previewOperations,omitempty"`
 	APIVersion        string                        `json:"apiVersion,omitempty"`
 	Kind              string                        `json:"kind,omitempty"`
@@ -231,15 +233,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 				}
 			}
 		}
-		if !grain && requested.Spec.Sandbox.TTL == nil && sandbox {
-			sandboxSpec.TTL = rebuildFrom.Spec.Sandbox.TTL
-		}
-		if !grain {
-			if err := permission.ValidateSandboxTTL(sandboxSpec.TTL, group.Spec.Agent.MaxSessionTTL); err != nil {
-				fail(c, http.StatusBadRequest, "%s", err.Error())
-				return
-			}
-		}
+
 	}
 
 	// Permission is checked, never widened: a resource-group create already
@@ -294,7 +288,7 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 			TTL:                     sessionTTL,
 		},
 	}
-	if rebuildFrom != nil {
+	if rebuildFrom != nil && !sandbox {
 		// A rebuild is the same session's successor: inherit the parts of the
 		// three-level model the new request left unstated. A request that names
 		// a new narrowing still wins; the scope identity is the same because the
@@ -346,6 +340,11 @@ func (h *Handler) createSessionForGroup(c *gin.Context, user string, group *appv
 		agentgrain.ApplyAddress(session, addr)
 	} else {
 		session.Spec.Sandbox = sandboxSpec
+		if sandbox {
+			if !setReplicaSelection(c, session, requested.ReplicaUIDs) {
+				return
+			}
+		}
 	}
 
 	if !validateSessionObjects(c, session) {
@@ -606,4 +605,30 @@ func validateTools(tools []appv1.ToolName) error {
 		}
 	}
 	return nil
+}
+
+func setReplicaSelection(c *gin.Context, s *appv1.AgentSession, ids []string) bool {
+	if !replica.IsolationAvailable(s.Spec.GroupRef.Cluster) {
+		fail(c, 403, "集群尚未确认沙箱网络和运行环境隔离，请联系管理员")
+		return false
+	}
+	if s.Annotations == nil {
+		s.Annotations = map[string]string{}
+	}
+	value := "*"
+	if ids != nil {
+		if len(ids) == 0 {
+			fail(c, http.StatusBadRequest, "choose at least one resource to replicate")
+			return false
+		}
+		for _, id := range ids {
+			if id == "" || strings.ContainsAny(id, ",*") {
+				fail(c, http.StatusBadRequest, "invalid replica UID")
+				return false
+			}
+		}
+		value = strings.Join(ids, ",")
+	}
+	s.Annotations[replica.ReplicaSelection] = value
+	return true
 }

@@ -45,7 +45,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/resourcegroup"
 )
 
-// approvalTestSession is the sandbox session every approval-chain test starts
+// approvalTestSession is the ordinary session every approval-chain test starts
 // from, with its owner, group and tool allowlist already established.
 func approvalTestSession() *appv1.AgentSession {
 	return modTestSession()
@@ -414,4 +414,33 @@ func decodeChangeApprovalPolicyAudit(t *testing.T, raw string) changeApprovalPol
 		t.Fatalf("decoding change approval policy audit %q: %v", raw, err)
 	}
 	return payload
+}
+
+func TestProjectLegacyChangeUsesSingleManualDecision(t *testing.T) {
+	session := approvalTestSession()
+	session.Spec.GroupRef = appv1.GroupRef{}
+	session.Spec.Scope = &appv1.SessionScope{Kind: appv1.SessionScopeKindProject, Ref: appv1.ScopeRef{Name: modTestProject, UID: "p-uid", Cluster: testCluster}}
+	session.Spec.Approval = &appv1.SessionApproval{DefaultAction: appv1.ApprovalActionChangeRequest}
+	project := &tenantv1.Project{ObjectMeta: metav1.ObjectMeta{Name: modTestProject, UID: "p-uid"}}
+	recorder, session := modTestPlatformWithSession(t, appv1.EnvironmentDev, modTestDeploymentIn(modTestNamespace, "web", 2), session, []client.Object{project}, nil)
+	withModificationRBAC(t, func(string, string, string, string) bool { return true })
+	router := newModificationAgentRouter(session)
+	submit := func() agentapi.Receipt {
+		result := submitModification(t, router, agentapi.ModificationActionScale, scaleBody("legacy-project", 3))
+		if result.Code != http.StatusAccepted {
+			t.Fatalf("submit: %d %s", result.Code, result.Body.String())
+		}
+		return decodeReceipt(t, result)
+	}
+	receipt := submit()
+	if receipt.Phase != string(appv1.ModificationRequestPhasePendingUser) || len(recorder.calls) != 0 {
+		t.Fatalf("legacy manual review: %+v", receipt)
+	}
+	result := perform(newManualRouter(), http.MethodPost, modificationPath(receipt.RequestID, "consent"), testUser, []byte(`{"decision":"approve"}`))
+	if result.Code != http.StatusOK || len(recorder.calls) != 1 {
+		t.Fatalf("consent: %d %s", result.Code, result.Body.String())
+	}
+	if replay := submit(); replay.RequestID != receipt.RequestID || replay.Phase != string(appv1.ModificationRequestPhaseApplied) || len(recorder.calls) != 1 {
+		t.Fatalf("unexpected replay: %+v", replay)
+	}
 }

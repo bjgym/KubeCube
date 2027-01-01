@@ -194,9 +194,8 @@ func validateSessionApproval(approval *appv1.SessionApproval) error {
 	return modification.ValidateApproval(approval)
 }
 
-// checkSessionTTL enforces the two independent lifetimes. Neither may exceed
-// the group's maximum, and the sandbox TTL is not a session TTL: a sandbox that
-// ends early leaves its session readable.
+// The session deadline governs the sandbox. Validate a stored legacy cap
+// as well, so editing cannot extend a previously shorter grant.
 func checkSessionTTL(ctx context.Context, client client.Client, session *appv1.AgentSession) error {
 	var max *metav1.Duration
 	scope, _ := session.EffectiveScope()

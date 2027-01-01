@@ -199,6 +199,11 @@ func PreviewTools(record *appv1.AgentSession, group *appv1.ResourceGroup, config
 		return configured
 	}
 	s := Session{Scoped: true, Scope: facts.Scope, Capabilities: facts.Capabilities, Permissions: record.Spec.Permissions, EnvironmentCapabilities: record.Spec.EnvironmentCapabilities, Tools: configured, business: EffectiveBusinessTools(&record.Spec), Mode: effectiveMode(record, facts), SandboxNamespaceUID: record.Status.SandboxNamespaceUID, SandboxExpiresAt: sandboxExpiryOf(record)}
+	// Preview checks the intended grant before a namespace can exist.
+	if record.WantsSandbox() && record.UID == "" && s.SandboxNamespaceUID == "" {
+		s.SandboxNamespaceUID = "preview"
+		s.Mode = ModeSandbox
+	}
 	out := make([]string, 0, len(configured))
 	tools := s.business
 	if group != nil {
@@ -214,7 +219,7 @@ func PreviewTools(record *appv1.AgentSession, group *appv1.ResourceGroup, config
 		if scope.IsEnvironmentTool(t.Name) {
 			continue
 		}
-		if record.WantsSandbox() && !SandboxToolAllowed(appv1.ToolName(t.Name), record.Spec.Selection != nil && record.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit) {
+		if record.WantsSandbox() && !SandboxToolAllowed(appv1.ToolName(t.Name), SandboxExternalRead(&record.Spec)) {
 			continue
 		}
 		if s.authorizeToolPermission(t) == nil && s.authorizeGrant(t) == nil {
@@ -222,6 +227,39 @@ func PreviewTools(record *appv1.AgentSession, group *appv1.ResourceGroup, config
 		}
 	}
 	return out
+}
+
+// SandboxExternalRead never interprets a missing or inherited selection as a grant.
+func SandboxExternalRead(spec *appv1.AgentSessionSpec) bool {
+	return spec.Selection != nil && spec.Selection.Mode == appv1.SessionSelectionModeExplicit && len(spec.Selection.Resources) > 0
+}
+
+// ConfigureSandbox derives the complete grant for API create, preview and edit.
+func ConfigureSandbox(spec *appv1.AgentSessionSpec) error {
+	if spec.Sandbox.Enabled == nil || !*spec.Sandbox.Enabled {
+		return nil
+	}
+	if spec.TTL != nil && spec.TTL.Duration <= 0 {
+		return fmt.Errorf("a sandbox needs a finite session lifetime")
+	}
+	if spec.AgentEnvGateway != nil {
+		return fmt.Errorf("a sandbox cannot access an environment gateway")
+	}
+	if !SandboxExternalRead(spec) {
+		spec.Selection = nil
+	}
+	spec.Sandbox.TTL = nil
+	spec.Approval = nil
+	spec.Permissions = nil
+	spec.EnvironmentCapabilities = nil
+	spec.Capabilities = []appv1.SessionCapability{appv1.SessionCapabilityKubernetes, appv1.SessionCapabilitySandbox}
+	spec.Tools = nil
+	for _, tool := range appv1.ToolNames() {
+		if SandboxToolAllowed(tool, SandboxExternalRead(spec)) {
+			spec.Tools = append(spec.Tools, tool)
+		}
+	}
+	return nil
 }
 
 // SandboxToolAllowed applies equally to discovery and the authenticated API.

@@ -88,6 +88,9 @@ func SessionClaimsOfWith(session *appv1.AgentSession, jti string, now time.Time,
 	if jti == "" {
 		return SessionClaims{}, fmt.Errorf("no token id was given, so the token could not be revoked")
 	}
+	if session.DeletionTimestamp != nil || session.WantsSandbox() && (session.Status.SandboxNamespaceUID == "" || !now.Before(sandboxExpiryOf(session))) {
+		return SessionClaims{}, fmt.Errorf("a live sandbox is required")
+	}
 	mode := effectiveMode(session, facts)
 	if mode != appv1.SessionModeReadOnly && mode != appv1.SessionModeSandbox {
 		return SessionClaims{}, fmt.Errorf("the session carries the unknown mode %q", mode)
@@ -184,10 +187,6 @@ func effectiveMode(session *appv1.AgentSession, facts scope.Facts) appv1.Session
 		}
 		return appv1.SessionModeReadOnly
 	}
-	// A scoped session's sandbox lifetime is independent of the session's.
-	// When the controller clears the sandbox UID the session stays usable for
-	// its non-sandbox capabilities; the token can only describe the sandbox
-	// that is actually present.
 	if session.Status.SandboxNamespaceUID == "" {
 		return appv1.SessionModeReadOnly
 	}

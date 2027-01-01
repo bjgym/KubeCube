@@ -218,8 +218,13 @@ func TestGuidedToolResults(t *testing.T) {
 		t.Fatal(group)
 	}
 	accepted := result("get_request", `{"kind":"ChangeRequest","requestId":"r5","phase":"Accepted","nextAction":"await"}`)
-	if len(accepted.Next) != 2 || !strings.Contains(accepted.Summary, "external execution") {
+	if len(accepted.Next) != 2 || !strings.Contains(accepted.Summary, "execution status") {
 		t.Fatal(accepted)
+	}
+	inspect := result("validate_change", `{"resources":[],"changes":[]}`)
+	verified := result("validate_change", `{"changeSet":"abc","evidence":{"digest":"abc"},"changes":[{"key":"ConfigMap/web"}]}`)
+	if !strings.Contains(inspect.Summary, "run_smoke_test") || !strings.Contains(verified.Summary, "propose_change") {
+		t.Fatal(inspect, verified)
 	}
 	auto := result("request_scale_workload", `{"kind":"ModificationRequest","requestId":"r6","phase":"Applied","approvalMode":"automatic","target":{"name":"selected"},"executor":"alice","nextAction":"done"}`)
 	if len(auto.Next) != 0 || !strings.Contains(auto.Summary, "alice") || auto.Details["approvalMode"] != "automatic" || object(auto.Details, "target")["name"] != "selected" {

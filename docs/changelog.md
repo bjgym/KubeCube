@@ -1,5 +1,7 @@
 # Unreleased
 
+- Resource group sessions can isolate business replicas, validate selected edits and submit an immutable change for a single final decision. Ordinary legacy non-Helm change rules require manual review. See [deployment and migration](session-sandbox.md).
+
 - Add the workspace Helm API for release inventory, guarded adoption, previews, independent approvals, execution and history. Support project grants for Git over HTTPS, indexed HTTPS Chart repositories, OCI and offline packages.
 
 # v1.8.9

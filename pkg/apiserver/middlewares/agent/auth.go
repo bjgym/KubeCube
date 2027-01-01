@@ -48,6 +48,7 @@ import (
 	"github.com/kubecube-io/kubecube/pkg/clients"
 	"github.com/kubecube-io/kubecube/pkg/mcp"
 	"github.com/kubecube-io/kubecube/pkg/permission"
+	"github.com/kubecube-io/kubecube/pkg/sandbox"
 	auditutils "github.com/kubecube-io/kubecube/pkg/utils/audit"
 	"github.com/kubecube-io/kubecube/pkg/utils/constants"
 	"github.com/kubecube-io/kubecube/pkg/utils/env"
@@ -116,9 +117,28 @@ func AgentAuth(objects permission.GroupObjectsFunc, groups permission.GroupFunc)
 			refuse(c)
 			return
 		}
+		if session.WantsSandbox() {
+			if session.Annotations[sandbox.ReplicaSelection] == "" {
+				// Pre-replica namespaces have no attested isolation or trusted baseline.
+				if ToolOf(c.Request.Method, c.Request.URL.Path) != appv1.ToolDestroySandbox {
+					refuse(c)
+					return
+				}
+			} else {
+				member := clients.Interface().Kubernetes(session.Spec.GroupRef.Cluster)
+				if member == nil || sandbox.CheckIsolation(c.Request.Context(), member.Direct(), session) != nil {
+					refuse(c)
+					return
+				}
+			}
+			session.Spec.Tools = nil
+			for _, name := range resolved.Tools {
+				session.Spec.Tools = append(session.Spec.Tools, appv1.ToolName(name))
+			}
+		}
 		if session.WantsSandbox() && c.Request.URL.Path != agentapi.SessionInfo() {
 			tool := ToolOf(c.Request.Method, c.Request.URL.Path)
-			selected := session.Spec.Selection != nil && session.Spec.Selection.Mode == appv1.SessionSelectionModeExplicit && len(session.Spec.Selection.Resources) > 0
+			selected := mcp.SandboxExternalRead(&session.Spec)
 			if !mcp.SandboxToolAllowed(tool, selected) || tool == appv1.ToolProposeChange && established.SandboxNamespaceUID != session.Status.SandboxNamespaceUID {
 				c.AbortWithStatus(http.StatusForbidden)
 				return

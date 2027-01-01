@@ -179,23 +179,15 @@ func aiAnalyzeTools() []appv1.ToolName {
 	}
 }
 
-// aiSandboxTools is what the trial preset offers: every tool except the
-// direct-operation class. A sandbox session may write its own disposable copy
-// and submit a change request or a modification request, but direct production
-// operations stay outside this preset whatever authorization an administrator
-// writes.
+// Workbench sandboxes start with no access to external resources.
 func aiSandboxTools() []appv1.ToolName {
-	out := make([]appv1.ToolName, 0, len(appv1.ToolNames()))
+	var tools []appv1.ToolName
 	for _, name := range appv1.ToolNames() {
-		if appv1.IsDeliveryTool(name) || appv1.IsVerificationTool(name) {
-			continue
+		if mcp.SandboxToolAllowed(name, false) {
+			tools = append(tools, name)
 		}
-		if permission.ClassOf(name) == permission.ClassOperation {
-			continue
-		}
-		out = append(out, name)
 	}
-	return out
+	return tools
 }
 
 // aiPresetOf resolves a preset name to its sandbox setting and tool list for
@@ -454,6 +446,24 @@ func (h *Handler) createAISession(c *gin.Context) {
 			Tools:   tools,
 		},
 	}
+	if sandbox {
+		if request.TTLSeconds == aiUnlimitedTTLSeconds {
+			fail(c, 400, "a sandbox requires a finite session lifetime")
+			return
+		}
+		scope := canonicalResourceGroupScope(group)
+		session.Spec.Scope = &scope
+		if err := mcp.ConfigureSandbox(&session.Spec); err != nil {
+			fail(c, 400, "%s", err)
+			return
+		}
+		if !setReplicaSelection(c, session, nil) {
+			return
+		}
+	}
+	if sandbox && request.TTLSeconds > 0 {
+		session.Spec.TTL = &metav1.Duration{Duration: time.Duration(request.TTLSeconds) * time.Second}
+	}
 	if request.TTLSeconds > 0 || request.TTLSeconds == aiUnlimitedTTLSeconds {
 		session.Annotations[aiTTLAnnotation] = strconv.FormatInt(request.TTLSeconds, 10)
 	}
@@ -679,7 +689,7 @@ func signAISessionToken(c *gin.Context, session *appv1.AgentSession, ttl time.Du
 		return "", session, fmt.Errorf("minting the token id: %w", err)
 	}
 	now := time.Now()
-	if ttl > 0 {
+	if ttl > 0 && !session.WantsSandbox() {
 		expiresAt := metav1.NewTime(now.Add(ttl))
 		session.Status.ExpiresAt = &expiresAt
 	}

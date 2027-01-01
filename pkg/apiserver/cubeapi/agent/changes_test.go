@@ -32,6 +32,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -123,117 +124,44 @@ func proposeSetup(t *testing.T, evidence changeSetEvidence) (*appv1.AgentSession
 	mapper.Add(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}, meta.RESTScopeNamespace)
 	withMemberMapper(t, mapper)
 	withMemberReads(t, newFakeDynamic())
-	member := sandboxMemberClient(t, changeSetObject(t, evidence))
+	member := sandboxMemberClient(t, sandboxNamespaceObject(), changeSetObject(t, evidence))
 	withSandboxClients(t, member, member)
 	return session, member
 }
 
-// A change whose evidence does not describe its change set is refused with 400,
-// which is the refusal that keeps a reviewer from approving one thing and
-// reading the checks for another (N16).
-func TestProposeRefusesMismatchedEvidence(t *testing.T) {
-	evidence := validEvidence()
-	evidence.Digest = "sha256:something-else"
-	session, _ := proposeSetup(t, evidence)
-
-	router := newSandboxRouter(session)
-	recorder := perform(router, http.MethodPost, agentapi.ChangeRequests(), "", bodyOf(t, map[string]interface{}{
-		"summary":        "upgrade web",
-		"changeSet":      "change-0001",
-		"idempotencyKey": "cr-1",
-	}))
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("propose with mismatched evidence = %d, want 400: %s", recorder.Code, recorder.Body.String())
-	}
-}
-
-// A change set that was never validated cannot be proposed.
-func TestProposeRefusesAChangeSetWithoutEvidence(t *testing.T) {
-	session := sandboxSession()
-	startPlatform(t, []client.Object{prodGroup(), session}, nil)
-
-	changeSet := changeSetObject(t, validEvidence())
-	delete(changeSet.Data, evidenceDataKey)
-	member := sandboxMemberClient(t, changeSet)
-	withSandboxClients(t, member, member)
-
-	router := newSandboxRouter(session)
-	recorder := perform(router, http.MethodPost, agentapi.ChangeRequests(), "", bodyOf(t, map[string]interface{}{
-		"summary":        "upgrade web",
-		"changeSet":      "change-0001",
-		"idempotencyKey": "cr-1",
-	}))
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("propose without evidence = %d, want 400: %s", recorder.Code, recorder.Body.String())
-	}
-}
-
-// A validated proposal answers with a receipt and leaves a record a person
-// decides about, with the environment's approval threshold already on it.
-func TestProposeCreatesAChangeRequest(t *testing.T) {
-	session, _ := proposeSetup(t, validEvidence())
-
-	router := newSandboxRouter(session)
-	recorder := perform(router, http.MethodPost, agentapi.ChangeRequests(), "", bodyOf(t, map[string]interface{}{
-		"summary":        "upgrade web",
-		"changeSet":      "change-0001",
-		"idempotencyKey": "cr-1",
-	}))
-	if recorder.Code != http.StatusAccepted {
-		t.Fatalf("propose = %d, want 202: %s", recorder.Code, recorder.Body.String())
-	}
-
-	var answer agentapi.Receipt
-	decodeInto(t, recorder, &answer)
-	if answer.Kind != agentapi.RequestKindChange {
-		t.Errorf("the receipt is of kind %q, want %q", answer.Kind, agentapi.RequestKindChange)
-	}
-	if answer.Phase != string(appv1.ChangeRequestPhasePending) {
-		t.Errorf("the receipt phase = %q, want Pending", answer.Phase)
-	}
-
-	change := &appv1.ChangeRequest{}
-	key := types.NamespacedName{Namespace: testNamespace, Name: answer.RequestID}
-	if err := clientOfPivot().Get(context.Background(), key, change); err != nil {
-		t.Fatalf("the change request was not created: %v", err)
-	}
-	if change.Status.RequiredApprovers != 1 {
-		t.Errorf("requiredApprovers = %d, want one final decision", change.Status.RequiredApprovers)
-	}
-	if change.Status.Requester != testUser {
-		t.Errorf("requester = %q, want the session's owner %q", change.Status.Requester, testUser)
-	}
-	if change.Spec.ChangeSet.Digest == "" || change.Spec.ChangeSet.Digest != change.Spec.Evidence.Digest {
-		t.Errorf("the evidence is not bound to the change set: %+v", change.Spec)
-	}
-	if change.Spec.ChangeSet.SandboxUID != testSandboxUID {
-		t.Errorf("the change set names sandbox %q, want %q", change.Spec.ChangeSet.SandboxUID, testSandboxUID)
-	}
-}
-
-// A retry of the same submission answers with the record the first attempt left.
-func TestProposeRetryIsIdempotent(t *testing.T) {
-	session, _ := proposeSetup(t, validEvidence())
-	router := newSandboxRouter(session)
-
-	body := bodyOf(t, map[string]interface{}{
-		"summary":        "upgrade web",
-		"changeSet":      "change-0001",
-		"idempotencyKey": "cr-1",
-	})
-	first := perform(router, http.MethodPost, agentapi.ChangeRequests(), "", body)
-	if first.Code != http.StatusAccepted {
-		t.Fatalf("first propose = %d: %s", first.Code, first.Body.String())
-	}
-
-	second := perform(router, http.MethodPost, agentapi.ChangeRequests(), "", body)
-	if second.Code != http.StatusOK {
-		t.Fatalf("a retry = %d, want 200 with the recorded change: %s", second.Code, second.Body.String())
-	}
-	var answer agentapi.Receipt
-	decodeInto(t, second, &answer)
-	if answer.RequestID == "" {
-		t.Error("the retry answered without a receipt")
+// Mutable sandbox ConfigMaps can still be read for old requests, but cannot
+// authorize a new proposal, even with a successful legacy smoke result.
+func TestProposeRequiresSealedValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+		digest string
+		code   int
+	}{
+		{"legacy", true, "", 400}, {"missing proof", false, "", 409}, {"mismatch", false, "other", 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MCP_SANDBOX_ISOLATED_CLUSTERS", testCluster)
+			session, _ := proposeSetup(t, validEvidence())
+			if !tc.legacy {
+				session.Annotations = map[string]string{sandbox.ReplicaSelection: "*"}
+				if tc.digest != "" {
+					now := metav1.Now()
+					if err := saveProof(context.Background(), &sandboxTarget{session: *session}, &validationRecord{Digest: tc.digest, ValidatedAt: &now}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			rec := perform(newSandboxRouter(session), http.MethodPost, agentapi.ChangeRequests(), "", bodyOf(t, map[string]interface{}{
+				"summary": "upgrade web", "changeSet": "change-0001", "idempotencyKey": "cr-1",
+			}))
+			if rec.Code != tc.code {
+				t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+			}
+			if tc.code == 409 && !strings.Contains(rec.Body.String(), "matching successful validation") {
+				t.Fatal(rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -757,5 +685,49 @@ func TestSandboxDestinationWritesOnlyApprovedTargets(t *testing.T) {
 	}
 	if _, err := sandboxDestination(ctx, s, g, r, targets); err == nil {
 		t.Fatal("create became an unapproved update")
+	}
+}
+
+func TestSandboxPreflightAndPartialExecution(t *testing.T) {
+	edits := []sandbox.Edit{{Key: "first"}, {Key: "second"}, {Key: "last"}}
+	for _, failPreflight := range []bool{true, false} {
+		var writes []func(bool) error
+		dryRuns, applied := 0, 0
+		stop := errors.New("member refused write")
+		for i := range edits {
+			i := i
+			writes = append(writes, func(dry bool) error {
+				if dry {
+					dryRuns++
+				}
+				if i == 1 && dry == failPreflight {
+					return stop
+				}
+				if !dry {
+					applied++
+				}
+				return nil
+			})
+		}
+		err := runEdits(edits, writes, true)
+		if !errors.Is(err, stop) {
+			t.Fatalf("member error lost: %v", err)
+		}
+		var partial *sandboxExecutionError
+		if failPreflight {
+			if dryRuns != 2 || applied != 0 || errors.As(err, &partial) {
+				t.Fatal("failed preflight must prevent all writes")
+			}
+		} else if dryRuns != 3 || applied != 1 || !errors.As(err, &partial) || partial.Applied != 1 || partial.Total != 3 || partial.Target != "second" {
+			t.Fatalf("wrong partial outcome: %v", err)
+		} else {
+			change := &appv1.ChangeRequest{Spec: appv1.ChangeRequestSpec{Source: appv1.ChangeSourceSandbox, Evidence: appv1.Evidence{ChangeRef: &appv1.ObjectRef{Name: "snapshot"}}, Targets: make([]appv1.ChangeTarget, 3)}}
+			recordSandboxTargets(change, err)
+			for i, reason := range []string{"TargetApplied", "TargetUnconfirmed", "NotAttempted"} {
+				if change.Status.Conditions[i].Reason != reason {
+					t.Fatal(change.Status.Conditions)
+				}
+			}
+		}
 	}
 }

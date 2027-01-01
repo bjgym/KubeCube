@@ -32,6 +32,7 @@ package agentsession
 import (
 	"context"
 	"fmt"
+	replica "github.com/kubecube-io/kubecube/pkg/sandbox"
 	"os"
 	"strings"
 	"time"
@@ -352,6 +353,19 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 			"the session names no cluster, so no sandbox can be created for it")
 	}
 
+	managed := session.Annotations[replica.ReplicaSelection] != ""
+	if managed && session.Status.ExpiresAt != nil && !replica.IsolationAvailable(cluster) {
+		if session.Status.SandboxNamespaceUID != "" {
+			return ctrl.Result{}, r.expire(ctx, session)
+		}
+		return ctrl.Result{RequeueAfter: groupLookupInterval}, r.holdSandbox(ctx, session, SandboxProvisioningCondition, "IsolationUnavailable", "Cluster network and runtime isolation must be verified before provisioning")
+	}
+	if managed && session.Status.ExpiresAt == nil {
+		status := session.Status
+		setSessionExpiry(session, group, now, &status)
+		status.SandboxExpiresAt = status.ExpiresAt.DeepCopy()
+		return ctrl.Result{Requeue: true}, r.writeStatus(ctx, client.ObjectKeyFromObject(session), status)
+	}
 	namespaceName := resourcegroup.SandboxNamespaceName(session.Name)
 
 	// The sandbox is labelled from the namespace of the group's space, because
@@ -377,10 +391,16 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 	sandbox, err := r.Sandbox.GetNamespace(ctx, cluster, namespaceName)
 	switch {
 	case isNotFound(err):
+		if managed && session.Status.SandboxNamespaceUID != "" {
+			return ctrl.Result{}, r.expire(ctx, session)
+		}
 		namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 			Name:   namespaceName,
 			Labels: resourcegroup.SandboxNamespaceLabels(tenant, project, string(session.UID)),
 		}}
+		if session.Annotations[replica.ReplicaSelection] != "" {
+			namespace.Labels["pod-security.kubernetes.io/enforce"] = "restricted"
+		}
 		if err := r.Sandbox.CreateNamespace(ctx, cluster, namespace); err != nil {
 			return ctrl.Result{}, fmt.Errorf("creating the sandbox namespace %q: %w", namespaceName, err)
 		}
@@ -403,6 +423,9 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 
 	status := session.Status
 	replaced := status.SandboxNamespaceUID != "" && status.SandboxNamespaceUID != string(sandbox.UID)
+	if managed && (replaced || sandbox.DeletionTimestamp != nil || sandbox.Labels["pod-security.kubernetes.io/enforce"] != "restricted") {
+		return ctrl.Result{}, r.expire(ctx, session)
+	}
 	if replaced {
 		// The sandbox the session was given is gone and its name was reused. The
 		// token issued against the old UID must stop verifying, which is what
@@ -459,10 +482,25 @@ func (r *Reconciler) ensureSandbox(ctx context.Context, session *appv1.AgentSess
 		return ctrl.Result{RequeueAfter: backoff}, nil
 	}
 
+	if session.Annotations[replica.ReplicaSelection] != "" {
+		state := session.DeepCopy()
+		state.Status = status
+		setSessionExpiry(session, group, now, &state.Status)
+		state.Status.SandboxExpiresAt = state.Status.ExpiresAt.DeepCopy()
+		if err := r.provisionReplicas(ctx, state, group); err != nil {
+			if recordErr := r.recordSandboxObjectsFailure(ctx, state, err); recordErr != nil {
+				return ctrl.Result{}, recordErr
+			}
+			return ctrl.Result{RequeueAfter: groupLookupInterval}, nil
+		}
+		status = state.Status
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: replica.Initialized, Status: metav1.ConditionTrue, Reason: "ReplicaBaselineCreated", Message: "Initial business replicas are recorded", ObservedGeneration: session.Generation})
+	}
 	status.Phase = appv1.SessionPhaseReady
 	status.ObservedGeneration = session.Generation
 	setSessionExpiry(session, group, now, &status)
 	status.SandboxExpiresAt = sandboxExpiresAtOf(session, status.ExpiresAt.Time, now)
+	status.ExpiresAt = status.SandboxExpiresAt.DeepCopy()
 	meta.RemoveStatusCondition(&status.Conditions, SandboxProvisioningCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxRBACPendingCondition)
 	meta.RemoveStatusCondition(&status.Conditions, SandboxObjectConflictCondition)
@@ -560,6 +598,12 @@ func (r *Reconciler) recordSandboxObjectsFailure(ctx context.Context, session *a
 // pass finds them and does nothing.
 func (r *Reconciler) ensureSandboxObjects(ctx context.Context, cluster, namespace, tenant, project string, group *appv1.ResourceGroup, session *appv1.AgentSession) error {
 	networkPolicy, err := r.sandboxNetworkPolicyFor(ctx, session, namespace)
+	if session.Annotations[replica.ReplicaSelection] != "" && err == nil {
+		if sandboxEgressAllowed() {
+			return fmt.Errorf("unrestricted sandbox egress must be disabled")
+		}
+		networkPolicy.Spec = replica.ReplicaNetwork()
+	}
 	if err != nil {
 		return err
 	}
@@ -846,12 +890,43 @@ func (r *Reconciler) sweepLock(ctx context.Context, cluster, namespace string) {
 // would keep its quota reserved and would still be labelled with a session that
 // no longer exists.
 func (r *Reconciler) destroySandbox(ctx context.Context, session *appv1.AgentSession) error {
+	if session.Annotations[replica.ReplicaSelection] != "" {
+		proof := replica.ProofKey(session)
+		if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: proof.Namespace, Name: proof.Name}})); err != nil {
+			return err
+		}
+		key := replica.BaselineKey(session)
+		if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}})); err != nil {
+			return err
+		}
+		if session.Status.SandboxNamespace == "" {
+			session.Status.SandboxNamespace = resourcegroup.SandboxNamespaceName(session.Name)
+		}
+	}
 	if session.Status.SandboxNamespace == "" || r.Sandbox == nil {
 		return nil
 	}
 	cluster := groupRefOfSession(session).Cluster
 	if cluster == "" {
 		return nil
+	}
+	if session.Annotations[replica.ReplicaSelection] != "" {
+		ns, err := r.Sandbox.GetNamespace(ctx, cluster, session.Status.SandboxNamespace)
+		if err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if ns.Labels[resourcegroup.SandboxLabel] != string(session.UID) || session.Status.SandboxNamespaceUID != "" && session.Status.SandboxNamespaceUID != string(ns.UID) {
+			return nil
+		}
+		mc, ok := r.Sandbox.(memberSandboxCluster)
+		if !ok {
+			return fmt.Errorf("member client unavailable")
+		}
+		member, _, err := mc.kube(cluster)
+		if err != nil {
+			return err
+		}
+		return client.IgnoreNotFound(member.Delete(ctx, ns, client.Preconditions{UID: &ns.UID}))
 	}
 	if err := r.Sandbox.DeleteNamespace(ctx, cluster, session.Status.SandboxNamespace); err != nil {
 		return fmt.Errorf("deleting the sandbox namespace %q: %w", session.Status.SandboxNamespace, err)
@@ -880,8 +955,23 @@ func isNotFound(err error) bool { return apierrors.IsNotFound(err) }
 
 func isAlreadyExists(err error) bool { return apierrors.IsAlreadyExists(err) }
 
-// setupSandboxCluster builds the production SandboxCluster. It is a function so
+// NewSandboxCluster builds the production SandboxCluster. It is a function so
 // that a test can hand the reconciler a double without a member cluster.
-func setupSandboxCluster() SandboxCluster {
+func NewSandboxCluster() SandboxCluster {
 	return memberSandboxCluster{Clients: clients.Interface()}
+}
+
+func (r *Reconciler) provisionReplicas(ctx context.Context, s *appv1.AgentSession, g *appv1.ResourceGroup) error {
+	mc, ok := r.Sandbox.(memberSandboxCluster)
+	if !ok {
+		return fmt.Errorf("member client unavailable")
+	}
+	member, _, err := mc.kube(g.Spec.Cluster)
+	if err != nil {
+		return err
+	}
+	if err := replica.CheckIsolation(ctx, member, s); err != nil {
+		return err
+	}
+	return replica.Provision(ctx, r.Client, member, s, g)
 }

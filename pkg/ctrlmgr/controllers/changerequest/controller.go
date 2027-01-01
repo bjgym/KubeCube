@@ -40,6 +40,7 @@ package changerequest
 import (
 	"context"
 	"fmt"
+	"github.com/kubecube-io/kubecube/pkg/sandbox"
 	"reflect"
 	"time"
 
@@ -109,7 +110,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 // observe decides whether the record may move, and writes the answer.
 func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (ctrl.Result, error) {
-	if terminal(change.Status.Phase) {
+	if terminal(change.Status.Phase) || sandbox.IsSealed(change) && change.Status.Phase == appv1.ChangeRequestPhaseAccepted {
 		return ctrl.Result{}, nil
 	}
 
@@ -153,6 +154,15 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 	}
 	meta.RemoveStatusCondition(&status.Conditions, GroupUnavailableCondition)
 
+	if sandbox.IsSealed(change) {
+		snap, err := sandbox.ReadSnapshot(ctx, r.Client, change)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		status.ApprovalSnapshot = snap.Approval
+		status.Requester = snap.Requester
+		status.RequiredApprovers = 1
+	}
 	snapshot := status.ApprovalSnapshot
 	if snapshot == nil {
 		var err error
@@ -167,7 +177,10 @@ func (r *Reconciler) observe(ctx context.Context, change *appv1.ChangeRequest) (
 		status.RequiredApprovers = 0
 	}
 
-	requester, reason, err := r.requesterOf(ctx, change)
+	requester := status.Requester
+	if !sandbox.IsSealed(change) {
+		requester, reason, err = r.requesterOf(ctx, change)
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -240,10 +253,9 @@ func (r *Reconciler) environmentOf(ctx context.Context, change *appv1.ChangeRequ
 	if source == "" {
 		source = appv1.ChangeSourceSandbox
 	}
-	// A non-sandbox change from a tenant or project session has no group to
-	// derive its level from; the API validated spec.environment, and the
-	// controller uses that same recorded level.
-	if source != appv1.ChangeSourceSandbox && change.Spec.Environment != "" {
+	// Initialize sealed decisions from the recorded destination even when the
+	// live group is unavailable. Execution still rechecks the group and environment.
+	if (sandbox.IsSealed(change) || source != appv1.ChangeSourceSandbox) && change.Spec.Environment != "" {
 		switch change.Spec.Environment {
 		case appv1.EnvironmentProd, appv1.EnvironmentStaging, appv1.EnvironmentDev:
 			return change.Spec.Environment, "", nil

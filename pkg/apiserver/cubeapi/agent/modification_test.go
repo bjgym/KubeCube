@@ -137,7 +137,8 @@ func modTestSession() *appv1.AgentSession {
 			GroupRef: appv1.GroupRef{
 				Name: testGroupName, UID: testGroupUID, Cluster: testCluster, Namespace: modTestNamespace,
 			},
-			Sandbox: appv1.SandboxSpec{Enabled: func() *bool { v := true; return &v }()},
+			Scope:        &appv1.SessionScope{Kind: appv1.SessionScopeKindResourceGroup, Ref: appv1.ScopeRef{Name: testGroupName, UID: testGroupUID, Cluster: testCluster, Namespace: modTestNamespace}},
+			Capabilities: []appv1.SessionCapability{appv1.SessionCapabilityKubernetes},
 			Tools: []appv1.ToolName{
 				appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage,
 				appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload,
@@ -226,7 +227,7 @@ func modTestSetSessionApproval(t *testing.T, session *appv1.AgentSession, approv
 
 func modTestPlatform(t *testing.T, environment appv1.Environment, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
 	t.Helper()
-	return modTestPlatformWithTarget(t, environment, modTestDeploymentIn(modTestNamespace, "web", 2), extraPivot, extraMember)
+	return modTestPlatformWithTarget(t, environment, modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), extraPivot, extraMember)
 }
 
 // modTestPlatformWithTarget is modTestPlatform with a caller-chosen base
@@ -237,7 +238,7 @@ func modTestPlatformWithTarget(t *testing.T, environment appv1.Environment, targ
 	return modTestPlatformWithSession(t, environment, target, modTestSession(), extraPivot, extraMember)
 }
 
-// modTestPlatformWithApproval seeds a ready sandbox session carrying the given
+// modTestPlatformWithApproval seeds a ready resource-group session carrying the given
 // spec.approval rules. There is no standalone session policy object: the rules
 // travel with the session.
 func modTestPlatformWithApproval(t *testing.T, environment appv1.Environment, target *appsv1.Deployment, approval *appv1.SessionApproval, extraPivot, extraMember []client.Object) (*writeRecorder, *appv1.AgentSession) {
@@ -805,7 +806,7 @@ func TestModificationSubmissionGuards(t *testing.T) {
 
 	// A readonly session cannot submit even if a tool name was granted.
 	readonly := modTestSession()
-	readonly.Spec.Sandbox.Enabled = nil
+	readonly.Spec.Capabilities = nil
 	recorder = submitModification(t, newModificationAgentRouter(readonly), agentapi.ModificationActionScale, scaleBody("readonly-1", 2))
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("readonly session submit = %d, want 403: %s", recorder.Code, recorder.Body.String())
@@ -819,7 +820,16 @@ func TestModificationSubmissionGuards(t *testing.T) {
 		t.Fatalf("session without the request tool = %d, want 403: %s", recorder.Code, recorder.Body.String())
 	}
 
-	// A not-Ready or non-sandbox session is refused.
+	// The same grant cannot be exercised from a sandbox.
+	isolated := modTestSession()
+	on := true
+	isolated.Spec.Sandbox.Enabled = &on
+	recorder = submitModification(t, newModificationAgentRouter(isolated), agentapi.ModificationActionScale, scaleBody("sandbox-deny", 3))
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("sandbox external modification = %d", recorder.Code)
+	}
+
+	// A not-Ready session is refused.
 	pending := modTestSession()
 	pending.Status.Phase = appv1.SessionPhasePending
 	recorder = submitModification(t, newModificationAgentRouter(pending), agentapi.ModificationActionScale, scaleBody("pending-1", 2))
@@ -922,7 +932,7 @@ func TestModificationDeadlineFollowsSessionDecisionTimeout(t *testing.T) {
 			session := modTestSession()
 			session.Spec.Approval = tc.approval
 			_, session = modTestPlatformWithSession(t, appv1.EnvironmentDev,
-				modTestDeploymentIn(modTestNamespace, "web", 2), session, tc.policy, nil)
+				modTestGroupMemberDeployment(modTestNamespace, "web", 2, modTestTargetUID), session, tc.policy, nil)
 			withModificationRBAC(t, func(user, verb, resource, namespace string) bool {
 				return user == testUser && verb == "patch" && resource == "deployments" && namespace == modTestNamespace
 			})

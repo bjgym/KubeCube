@@ -32,6 +32,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	replica "github.com/kubecube-io/kubecube/pkg/sandbox"
 	"net/http"
 	"time"
 
@@ -548,6 +549,25 @@ func (h *Handler) previewAgentSession(c *gin.Context) {
 	}
 	view := computeEffectivePermissions(c.Request.Context(), candidate, group, resolver, objects)
 	view.previewOperations(c.Request.Context(), candidate, group, resolver, requested.PreviewOperations)
+	if candidate.WantsSandbox() {
+		if !setReplicaSelection(c, candidate, requested.ReplicaUIDs) {
+			return
+		}
+		cli, err := sandboxPlatformClientOf(candidate.Spec.GroupRef.Cluster)
+		if err != nil {
+			fail(c, http.StatusBadGateway, "%s", err.Error())
+			return
+		}
+		view.Replicas, err = replica.Plan(c.Request.Context(), cli, group, candidate, "preview")
+		if err != nil {
+			fail(c, http.StatusBadGateway, "%s", err.Error())
+			return
+		}
+		for i := range view.Replicas {
+			view.Replicas[i].Original = nil
+			view.Replicas[i].Initial = nil
+		}
+	}
 	view.Preview = true
 	succeed(c, view)
 }

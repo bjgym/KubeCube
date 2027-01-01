@@ -152,6 +152,7 @@ func TestCreateAISessionResolvesPresetAndForcesOwner(t *testing.T) {
 }
 
 func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
+	t.Setenv("MCP_SANDBOX_ISOLATED_CLUSTERS", testCluster)
 	startPlatform(t, []client.Object{groupObject()}, nil)
 	withAuthorize(t, allowAll)
 
@@ -172,8 +173,7 @@ func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
 	}
 	for _, expected := range []appv1.ToolName{
 		appv1.ToolSandboxApply, appv1.ToolSandboxRollback, appv1.ToolRunSmokeTest, appv1.ToolProposeChange,
-		appv1.ToolValidateChange, appv1.ToolRequestScaleWorkload, appv1.ToolRequestSetContainerImage,
-		appv1.ToolRequestRestartWorkload, appv1.ToolRequestDeleteWorkload,
+		appv1.ToolValidateChange,
 	} {
 		if !tools[expected] {
 			t.Errorf("the sandbox preset lacks %q", expected)
@@ -186,10 +186,8 @@ func TestCreateAISessionSandboxOmitsDirectOperations(t *testing.T) {
 	}
 }
 
-// The modification request tools are sandbox-only submissions: the analyze
-// preset offers none of them, the sandbox preset offers all four, and direct
-// production operations stay outside the sandbox preset.
-func TestAIPresetsSplitTheModificationRequestTools(t *testing.T) {
+// Neither preset can file ordinary modification requests against production.
+func TestAIPresetsExcludeModificationRequestTools(t *testing.T) {
 	analyze := make(map[appv1.ToolName]bool)
 	for _, name := range aiAnalyzeTools() {
 		analyze[name] = true
@@ -203,8 +201,8 @@ func TestAIPresetsSplitTheModificationRequestTools(t *testing.T) {
 		if analyze[name] {
 			t.Errorf("the analyze preset carries %q, which only a sandbox session may submit", name)
 		}
-		if !sandbox[name] {
-			t.Errorf("the sandbox preset omits %q", name)
+		if sandbox[name] {
+			t.Errorf("the sandbox preset offers %q", name)
 		}
 	}
 	if !sandbox[appv1.ToolProposeChange] {

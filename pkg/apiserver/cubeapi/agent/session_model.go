@@ -108,6 +108,9 @@ func validateScopedSessionFields(spec *appv1.AgentSessionSpec) error {
 	if spec == nil {
 		return nil
 	}
+	if err := mcp.ConfigureSandbox(spec); err != nil {
+		return err
+	}
 	if err := mcp.ValidateGatewaySpec(spec); err != nil {
 		return err
 	}

@@ -138,9 +138,9 @@ func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, oper
 			continue
 		}
 		switch limit.Action {
-		case appv1.ApprovalActionDeny:
+		case appv1.ApprovalActionDeny, appv1.ApprovalActionForbidden:
 			return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: "group-limit", Reason: fmt.Sprintf("the group forbids the operation %s", operation)}
-		case appv1.ApprovalActionChangeRequest:
+		case appv1.ApprovalActionChangeRequest, appv1.ApprovalActionChange:
 			groupChange = true
 		case appv1.ApprovalActionManual:
 			groupManual = true
@@ -148,7 +148,7 @@ func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, oper
 	}
 	matched := sessionRuleMatches(constraints.Session, target, operation)
 	for i := range matched {
-		if matched[i].action == appv1.ApprovalActionDeny {
+		if matched[i].action == appv1.ApprovalActionDeny || matched[i].action == appv1.ApprovalActionForbidden {
 			rule := matched[i].snapshot()
 			return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: rule.Source, Reason: "a matching approval rule forbids this modification", Rule: &rule}
 		}
@@ -161,7 +161,7 @@ func DecideApproval(constraints ApprovalConstraints, target ApprovalTarget, oper
 	} else if constraints.Default != "" {
 		fallback = constraints.Default
 	}
-	if len(matched) == 0 && fallback == appv1.ApprovalActionDeny {
+	if len(matched) == 0 && (fallback == appv1.ApprovalActionDeny || fallback == appv1.ApprovalActionForbidden) {
 		return ApprovalDecision{Action: appv1.ApprovalActionDeny, Source: source, Reason: "the approval default forbids this modification"}
 	}
 
@@ -333,9 +333,9 @@ func operationMatchesOperation(rule, actual appv1.ApprovalOperation) bool {
 
 func actionRank(action appv1.ApprovalAction) int {
 	switch action {
-	case appv1.ApprovalActionDeny:
+	case appv1.ApprovalActionDeny, appv1.ApprovalActionForbidden:
 		return 0
-	case appv1.ApprovalActionChangeRequest:
+	case appv1.ApprovalActionChangeRequest, appv1.ApprovalActionChange:
 		return 1
 	case appv1.ApprovalActionManual:
 		return 2

@@ -163,11 +163,15 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 			case "Applied":
 				g.Summary += " Application recorded. Verify the target."
 			case "Accepted":
-				g.Summary += " Review complete. Await external execution and the recorded Applied outcome."
+				g.Summary += " Approved. Check the execution status and target before retrying. Only Applied confirms completion."
 			case "Rejected", "Cancelled":
 				g.Summary += " Closed. No application was confirmed."
 			default:
-				g.Summary += " Submission is separate from application. Follow reviewer and executor steps and verify the Applied phase."
+				if name == "propose_change" || s.Mode == ModeSandbox && !strings.HasPrefix(name, "helm_") {
+					g.Summary += " Final approval starts platform execution. Check for Applied or a recorded failure before taking further action."
+				} else {
+					g.Summary += " Submission is separate from application. Follow reviewer and executor steps and verify the Applied phase."
+				}
 			}
 			if name == "helm_rollback" {
 				g.Details["targetRevision"] = args["revision"]
@@ -320,10 +324,26 @@ func describeOutcome(s Session, name string, args, data map[string]any) guidance
 			}
 		}
 	case "validate_change":
+		if _, logs := data["logs"]; logs {
+			g.Summary = "Recent sandbox pod logs only. This is not a validation result."
+			break
+		}
+		if _, inspect := data["resources"]; inspect {
+			g.Summary = "Review the sandbox resources and formal changes. Restore unrelated edits, run run_smoke_test with selected Kind/name keys, then validate_change with that same selection."
+			break
+		}
+		if digest := value(data, "changeSet"); digest != "" && value(object(data, "evidence"), "digest") == digest && len(array(data, "changes")) > 0 {
+			g.Summary = "Selected changes verified. Pass this exact changeSet, a summary and a stable idempotencyKey to propose_change. Revalidate after any further edit."
+			break
+		}
 		answer := object(data, "answer")
 		g.Summary = fmt.Sprintf("Dry run %s, policy %s. Review violations and dryRunError, then validate the corrected manifests again.", value(answer, "dryRun"), value(answer, "policy"))
 		g.Details = map[string]any{"violations": data["violations"], "dryRunError": data["dryRunError"], "digest": object(data, "evidence")["digest"]}
 	case "sandbox_apply", "sandbox_rollback":
+		if value(data, "status") == "Deleted" {
+			g.Summary = "Deleted in the sandbox only. This does not propose deletion on the formal target."
+			break
+		}
 		id := value(data, "name")
 		if id == "" {
 			id = value(data, "changeSet")

@@ -100,6 +100,9 @@ func renderMember(c *gin.Context) {
 		return
 	}
 
+	if session.WantsSandbox() {
+		redactExternal(object)
+	}
 	rendered, err := renderOne(object, request.Values)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "rendering the %s %q: %s", gvk.Kind, name, err.Error())

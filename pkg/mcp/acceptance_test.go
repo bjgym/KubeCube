@@ -202,10 +202,7 @@ func TestAcceptance14ExpiredAndRevokedStopEveryFamily(t *testing.T) {
 	}
 }
 
-// A scoped session that loses its sandbox keeps its non-sandbox capabilities
-// and can still receive a token for them. Its old token cannot use a sandbox
-// recreated under another UID.
-func TestScopedSessionSandboxDecoupling(t *testing.T) {
+func TestScopedSessionSandboxRevocation(t *testing.T) {
 	sandboxExpiry := metav1.NewTime(time.Now().Add(time.Minute))
 	session := scopedMCPSession(nil,
 		[]appv1.SessionCapability{appv1.SessionCapabilityKubernetes, appv1.SessionCapabilitySandbox},
@@ -225,31 +222,23 @@ func TestScopedSessionSandboxDecoupling(t *testing.T) {
 		t.Fatalf("sandbox_apply with a live sandbox = %v, want it allowed", err)
 	}
 
+	session.Spec.Selection = nil
+	resolved, err = Resolve(session, established)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Authorize(mustTool(t, "get_resource")) == nil || resolved.Authorize(mustTool(t, "sandbox_apply")) != nil {
+		t.Fatal("clearing external reads must preserve internal writes only")
+	}
 	session.Status.SandboxNamespaceUID = ""
-	if _, err := SessionClaimsOf(session, "jti-after-expiry", time.Now()); err != nil {
-		t.Fatalf("a token for the non-sandbox capabilities after sandbox expiry: %v", err)
+	if _, err := SessionClaimsOf(session, "jti-after-expiry", time.Now()); err == nil {
+		t.Fatal("issued a token after sandbox expiry")
 	}
-	resolved, err = Resolve(session, established)
-	if err != nil {
-		t.Fatalf("Resolve after sandbox expiry: %v", err)
-	}
-	if err := resolved.Authorize(mustTool(t, "get_resource")); err != nil {
-		t.Errorf("get_resource after sandbox expiry = %v, want the session capability to remain", err)
-	}
-	if err := resolved.Authorize(mustTool(t, "sandbox_apply")); err == nil {
-		t.Error("sandbox_apply after sandbox expiry = nil, want a refusal")
-	}
-
-	session.Status.SandboxNamespaceUID = "sandbox-uid-2"
-	resolved, err = Resolve(session, established)
-	if err != nil {
-		t.Fatalf("Resolve after sandbox replacement: %v", err)
-	}
-	if err := resolved.Authorize(mustTool(t, "sandbox_apply")); err == nil {
-		t.Error("an old token's sandbox write on a recreated sandbox = nil, want a refusal")
-	}
-	if err := resolved.Authorize(mustTool(t, "get_resource")); err != nil {
-		t.Errorf("get_resource after sandbox replacement = %v, want it allowed", err)
+	for _, uid := range []string{"", "sandbox-uid-2"} {
+		session.Status.SandboxNamespaceUID = uid
+		if _, err := Resolve(session, established); err == nil {
+			t.Errorf("accepted a token after sandbox loss %q", uid)
+		}
 	}
 }
 
@@ -319,9 +308,7 @@ func TestEnvironmentToolsAreClassified(t *testing.T) {
 	}
 }
 
-// propose_change carries the non-sandbox path the platform's changes handler
-// reads: source, complete targets and validation evidence (including Helm
-// desired/hooks), while changeSet stays optional for those sources.
+// The server derives targets and evidence from a trusted validation.
 func TestProposeChangeSchemaOnlySandbox(t *testing.T) {
 	props := mustTool(t, "propose_change").InputSchema["properties"].(map[string]interface{})
 	if len(props) != 3 || props["changeSet"] == nil || props["summary"] == nil || props["idempotencyKey"] == nil {
@@ -329,7 +316,6 @@ func TestProposeChangeSchemaOnlySandbox(t *testing.T) {
 	}
 }
 
-// Sandbox tools expire independently of read-only selection.
 // Acceptance 18: a namespace-grain readonly workspace keeps its existing
 // restriction: the grain read tools are reachable and every sandbox, write and
 // request tool remains refused.
